@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=69", "wheel", "setuptools_scm[toml]>=8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ledgermigrate"
+dynamic = ["version"]
+description = "Standalone migration engine and historical benchmark lab for Ledgerwerk tools"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{name = "Ledgerwerk Contributors"}]
+keywords = ["migration", "ledger", "taskledger", "releaseledger", "archledger", "developer-tools"]
+dependencies = [
+  "typer>=0.12",
+  "click>=8.1",
+  "PyYAML>=6",
+  "packaging>=23",
+  "tomlkit>=0.13,<1",
+  "filelock>=3.16,<4",
+  "ledgercore>=0.6.1,<0.7.0",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+  "Topic :: Utilities",
+]
+
+[project.scripts]
+ledgermigrate = "ledgermigrate.launcher:main"
+
+[project.optional-dependencies]
+dev = [
+  "build",
+  "mypy",
+  "pytest",
+  "pytest-xdist",
+  "ruff",
+  "twine",
+  "types-PyYAML",
+]
+
+[project.urls]
+Homepage = "https://github.com/ledgerwerk/ledgermigrate"
+Repository = "https://github.com/ledgerwerk/ledgermigrate"
+Issues = "https://github.com/ledgerwerk/ledgermigrate/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ledgermigrate*"]
+
+[tool.setuptools.package-data]
+ledgermigrate = ["py.typed"]
+
+[tool.setuptools_scm]
+write_to = "ledgermigrate/_version.py"
+fallback_version = "0.0.0"
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers --strict-config"
+testpaths = ["tests"]
+markers = [
+  "integration: multi-layer migration tests",
+  "benchmark: historical-version benchmark tests",
+  "subprocess: tests that spawn external commands",
+  "git: tests that use git worktrees/tags",
+  "slow: intentionally slow tests",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.mypy]
+python_version = "3.11"
+strict = true

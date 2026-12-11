@@ -1,0 +1,14 @@
+# Add one exact, non-overlapping recipe for every supported historical tag.
+# The tagged Taskledger binary itself must create the source data.
+
+[[recipe]]
+name = "modern-task-create"
+versions = ">=0.8,<0.9"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+assertions = []
+
+# Intentionally no catch-all recipe. Missing version coverage must fail loudly so
+# an agent investigates the historical CLI instead of guessing.

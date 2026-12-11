@@ -1,0 +1,9 @@
+[[recipe]]
+name = "modern-release-create"
+versions = ">=0.5,<1"
+commands = [
+  ["releaseledger", "init"],
+  ["releaseledger", "release", "create", "9.9.9", "--title", "Migration benchmark"],
+  ["releaseledger", "entry", "add", "9.9.9", "--kind", "changed", "--summary", "Benchmark entry"],
+]
+assertions = []

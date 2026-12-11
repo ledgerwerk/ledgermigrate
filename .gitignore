@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+.ledgermigrate/
+.ledgermigrate-bench/
+ledgermigrate/_version.py
+context_ledgermigrate*.*

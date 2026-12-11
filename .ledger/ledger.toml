@@ -1,0 +1,18 @@
+schema_version = 3
+
+[project]
+uuid = "8a8e901e-85b2-4c4d-8a7c-cc77f2e436b2"
+name = "ledgermigrate"
+
+[ledgers.taskledger.mounts.data]
+storage = "external"
+root = "../ledger"
+
+[ledgers.taskledger.mounts.runtime]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.logs]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.indexes]
+storage = "cache"

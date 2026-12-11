@@ -1,0 +1,3 @@
+# Project-local Taskledger configuration.
+# Storage topology belongs to Ledgercore.
+config_version = 3
