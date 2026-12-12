@@ -21,5 +21,6 @@ def get_provider(name: str) -> ToolProvider:
         return _PROVIDERS[name]
     except KeyError as exc:
         raise KeyError(
-            f"Unknown migration provider {name!r}; choose from {', '.join(provider_names())}."
+            f"Unknown migration provider {name!r}; "
+            f"choose from {', '.join(provider_names())}."
         ) from exc

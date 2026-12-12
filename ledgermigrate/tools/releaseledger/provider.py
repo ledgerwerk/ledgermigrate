@@ -74,7 +74,8 @@ class ReleaseledgerProvider(ToolProvider):
                 self.name,
                 str(root),
                 "migration_required",
-                f"releaseledger:config-{config_version or 'unknown'}-layout-{layout_version or 'unknown'}",
+                f"releaseledger:config-{config_version or 'unknown'}-"
+                f"layout-{layout_version or 'unknown'}",
                 self.current_format,
                 {"config_version": config_version, "layout_version": layout_version},
                 tuple(sources),
@@ -96,7 +97,8 @@ class ReleaseledgerProvider(ToolProvider):
                 "releaseledger-legacy-to-current",
                 "releaseledger:legacy-project",
                 self.current_format,
-                "Port Releaseledger legacy/canonical storage migration and reliability recovery.",
+                "Port Releaseledger legacy/canonical storage migration "
+                "and reliability recovery.",
                 "unimplemented",
             ),
             # Keep wildcard-ish historical canonical variants explicit in provider

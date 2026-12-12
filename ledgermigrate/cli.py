@@ -112,7 +112,7 @@ def providers_command(as_json: bool = typer.Option(False, "--json")) -> None:
 @app.command("inspect")
 def inspect_command(
     tool: str = typer.Option(..., "--tool"),
-    project: Path = typer.Option(Path.cwd(), "--project"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     try:
@@ -129,8 +129,8 @@ def inspect_command(
 @app.command("plan")
 def plan_command(
     tool: str = typer.Option(..., "--tool"),
-    project: Path = typer.Option(Path.cwd(), "--project"),
-    output: Path | None = typer.Option(None, "--output"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
     input_values: list[str] = typer.Option(  # noqa: B008
         [], "--input", help="Provider input as KEY=VALUE."
     ),
@@ -162,7 +162,7 @@ def plan_command(
 @app.command("attribution-template")
 def attribution_template_command(
     tool: str = typer.Option(..., "--tool"),
-    project: Path = typer.Option(Path.cwd(), "--project"),  # noqa: B008
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
     output: Path = typer.Option(..., "--output"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -182,7 +182,7 @@ def attribution_template_command(
 
 @app.command("apply")
 def apply_command(
-    plan_path: Path = typer.Option(..., "--plan"),
+    plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     try:
@@ -198,7 +198,7 @@ def apply_command(
 @app.command("verify")
 def verify_command(
     tool: str = typer.Option(..., "--tool"),
-    project: Path = typer.Option(Path.cwd(), "--project"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     try:
@@ -220,7 +220,7 @@ def verify_command(
 @benchmark_app.command("tags")
 def benchmark_tags_command(
     tool: str = typer.Option(..., "--tool"),
-    repo: Path = typer.Option(..., "--repo"),
+    repo: Path = typer.Option(..., "--repo"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     get_provider(tool)
@@ -231,11 +231,11 @@ def benchmark_tags_command(
 @benchmark_app.command("run")
 def benchmark_run_command(
     tool: str = typer.Option(..., "--tool"),
-    repo: Path = typer.Option(..., "--repo"),
-    validator_repo: Path = typer.Option(..., "--validator-repo"),
+    repo: Path = typer.Option(..., "--repo"),  # noqa: B008
+    validator_repo: Path = typer.Option(..., "--validator-repo"),  # noqa: B008
     tag: str = typer.Option(..., "--tag"),
-    recipes: Path | None = typer.Option(None, "--recipes"),
-    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),
+    recipes: Path | None = typer.Option(None, "--recipes"),  # noqa: B008
+    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),  # noqa: B008
     keep: bool = typer.Option(False, "--keep"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -277,10 +277,10 @@ def benchmark_run_command(
 @benchmark_app.command("all")
 def benchmark_all_command(
     tool: str = typer.Option(..., "--tool"),
-    repo: Path = typer.Option(..., "--repo"),
-    validator_repo: Path = typer.Option(..., "--validator-repo"),
-    recipes: Path | None = typer.Option(None, "--recipes"),
-    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),
+    repo: Path = typer.Option(..., "--repo"),  # noqa: B008
+    validator_repo: Path = typer.Option(..., "--validator-repo"),  # noqa: B008
+    recipes: Path | None = typer.Option(None, "--recipes"),  # noqa: B008
+    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),  # noqa: B008
     keep: bool = typer.Option(False, "--keep"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:

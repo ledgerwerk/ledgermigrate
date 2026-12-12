@@ -15,7 +15,10 @@ def test_runtime_does_not_import_product_packages() -> None:
                 for item in node.names:
                     if item.name.split(".", 1)[0] in forbidden:
                         failures.append(f"{path}: import {item.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.split(".", 1)[0] in forbidden:
-                    failures.append(f"{path}: from {node.module} import ...")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.module.split(".", 1)[0] in forbidden
+            ):
+                failures.append(f"{path}: from {node.module} import ...")
     assert not failures, "\n".join(failures)

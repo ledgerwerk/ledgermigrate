@@ -192,7 +192,7 @@ def run_case(
             _assert_paths(workspace, recipe.assertions)
         status = "passed"
         message = "historical fixture migrated and current doctor passed"
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         status = "failed"
         message = str(exc)
     finally:

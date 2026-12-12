@@ -94,7 +94,8 @@ class ArchledgerProvider(ToolProvider):
                 "archledger-legacy-project-to-current",
                 "archledger:legacy-project",
                 self.current_format,
-                "Port project-layout, storage, identity and metadata migrations into ledgermigrate.",
+                "Port project-layout, storage, identity and metadata migrations "
+                "into ledgermigrate.",
                 "unimplemented",
             ),
         )
