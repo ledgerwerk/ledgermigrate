@@ -34,6 +34,56 @@ def _emit(value: object, as_json: bool) -> None:
             typer.echo(str(value))
 
 
+def _parse_plan_inputs(values: list[str], input_files: list[str]) -> dict[str, object]:
+    inputs: dict[str, object] = {}
+    for item in values:
+        key, separator, value = item.partition("=")
+        if not separator or not key or not value:
+            raise LedgerMigrateError(
+                "Plan inputs must use KEY=VALUE syntax.",
+                code="LEDGERMIGRATE_INVALID_PLAN_INPUT",
+                details={"input": item},
+            )
+        if key in inputs:
+            raise LedgerMigrateError(
+                f"Plan input {key!r} was provided more than once.",
+                code="LEDGERMIGRATE_DUPLICATE_PLAN_INPUT",
+                details={"key": key},
+            )
+        inputs[key] = value
+    for item in input_files:
+        key, separator, value = item.partition("=")
+        if not separator or not key or not value:
+            raise LedgerMigrateError(
+                "Plan file inputs must use KEY=PATH syntax.",
+                code="LEDGERMIGRATE_INVALID_PLAN_INPUT",
+                details={"input_file": item},
+            )
+        if key in inputs:
+            raise LedgerMigrateError(
+                f"Plan input {key!r} was provided more than once.",
+                code="LEDGERMIGRATE_DUPLICATE_PLAN_INPUT",
+                details={"key": key},
+            )
+        inputs[key] = str(Path(value).expanduser())
+    return inputs
+
+
+def _emit_error(error: LedgerMigrateError, as_json: bool) -> None:
+    if as_json:
+        _emit({"ok": False, "error": error.to_dict()}, True)
+        return
+    typer.echo(f"{error.code}: {error}", err=True)
+    for remediation in error.remediation:
+        typer.echo(f"Remediation: {remediation}", err=True)
+
+
+def _normalize_error(error: Exception, code: str) -> LedgerMigrateError:
+    if isinstance(error, LedgerMigrateError):
+        return error
+    return LedgerMigrateError(str(error), code=code)
+
+
 @app.callback()
 def root_callback(
     version: bool = typer.Option(False, "--version", help="Print version and exit."),
@@ -69,7 +119,10 @@ def inspect_command(
         result = inspect(get_provider(tool), project)
         _emit(result.to_dict(), as_json)
     except (LedgerMigrateError, KeyError) as exc:
-        typer.echo(str(exc), err=True)
+        _emit_error(
+            _normalize_error(exc, "LEDGERMIGRATE_UNKNOWN_TOOL"),
+            as_json,
+        )
         raise typer.Exit(2) from exc
 
 
@@ -78,10 +131,17 @@ def plan_command(
     tool: str = typer.Option(..., "--tool"),
     project: Path = typer.Option(Path.cwd(), "--project"),
     output: Path | None = typer.Option(None, "--output"),
+    input_values: list[str] = typer.Option(  # noqa: B008
+        [], "--input", help="Provider input as KEY=VALUE."
+    ),
+    input_files: list[str] = typer.Option(  # noqa: B008
+        [], "--input-file", help="Provider file input as KEY=PATH."
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     try:
-        plan = build_plan(get_provider(tool), project)
+        inputs = _parse_plan_inputs(input_values, input_files)
+        plan = build_plan(get_provider(tool), project, inputs=inputs)
         payload = plan.to_dict()
         if output is not None:
             write_json(output, payload)
@@ -89,10 +149,34 @@ def plan_command(
         if plan.blockers:
             raise typer.Exit(3)
     except LedgerMigrateError as exc:
-        typer.echo(f"{exc.code}: {exc}", err=True)
+        _emit_error(exc, as_json)
         raise typer.Exit(2) from exc
     except KeyError as exc:
-        typer.echo(str(exc), err=True)
+        error = LedgerMigrateError(
+            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
+@app.command("attribution-template")
+def attribution_template_command(
+    tool: str = typer.Option(..., "--tool"),
+    project: Path = typer.Option(Path.cwd(), "--project"),  # noqa: B008
+    output: Path = typer.Option(..., "--output"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        result = get_provider(tool).write_attribution_template(project, output)
+        _emit({"ok": True, **result}, as_json)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except KeyError as exc:
+        error = LedgerMigrateError(
+            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
+        )
+        _emit_error(error, as_json)
         raise typer.Exit(2) from exc
 
 
@@ -107,7 +191,7 @@ def apply_command(
         result = apply_plan(provider, plan)
         _emit(result.to_dict(), as_json)
     except LedgerMigrateError as exc:
-        typer.echo(f"{exc.code}: {exc}", err=True)
+        _emit_error(exc, as_json)
         raise typer.Exit(2) from exc
 
 
@@ -126,7 +210,10 @@ def verify_command(
         if detection.status != "current":
             raise typer.Exit(3)
     except (LedgerMigrateError, KeyError) as exc:
-        typer.echo(str(exc), err=True)
+        _emit_error(
+            _normalize_error(exc, "LEDGERMIGRATE_UNKNOWN_TOOL"),
+            as_json,
+        )
         raise typer.Exit(2) from exc
 
 
@@ -180,7 +267,10 @@ def benchmark_run_command(
         if result.status != "passed":
             raise typer.Exit(1)
     except (LedgerMigrateError, KeyError, ValueError, OSError) as exc:
-        typer.echo(str(exc), err=True)
+        _emit_error(
+            _normalize_error(exc, "LEDGERMIGRATE_BENCHMARK_FAILED"),
+            as_json,
+        )
         raise typer.Exit(2) from exc
 
 
@@ -248,5 +338,8 @@ def benchmark_all_command(
         if failed:
             raise typer.Exit(1)
     except (LedgerMigrateError, KeyError, ValueError, OSError) as exc:
-        typer.echo(str(exc), err=True)
+        _emit_error(
+            _normalize_error(exc, "LEDGERMIGRATE_BENCHMARK_FAILED"),
+            as_json,
+        )
         raise typer.Exit(2) from exc

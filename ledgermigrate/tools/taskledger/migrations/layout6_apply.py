@@ -1,0 +1,1691 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import yaml
+from ledgercore import parse_uuid7
+from ledgercore.atomic import atomic_write_text
+from ledgercore.frontmatter import read_front_matter_document, render_front_matter_text
+
+from ....errors import ApplyError, PlanError
+from ....io import write_json
+from ....models import MigrationPlan, StepApplyResult
+from ..context import TaskledgerContext
+from .layout6_attribution import (
+    ReviewedLayout6Attributions,
+    load_layout6_attribution_map_bytes,
+)
+from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
+from .layout6_identity_resolution import Layout6IdentityResolver
+from .layout6_mount_topology import (
+    PhysicalMountGroup,
+    backup_physical_mount_groups,
+    compose_physical_mount_stages,
+    copy_tree_checked,
+    discover_physical_mount_groups,
+    merge_tree,
+    path_digest,
+    physical_mount_stage_paths,
+)
+from .layout6_plan import _read_event_identity_history, _task_relationship_blockers
+from .layout6_primary import (
+    Layout6IntroductionAssessment,
+    Layout6PrimaryInventory,
+    collect_introductions,
+    collect_releases,
+    reconcile_duplicate_identities,
+    rewrite_task_metadata,
+    scan_layout6_tasks,
+)
+from .layout6_root_overlay import ROOT_OVERLAY_REF, root_overlay_namespace
+from .layout6_secondary_merge import (
+    Layout6EventAssessment,
+    Layout6SnapshotAssessment,
+    _merge_agent_logs,
+    _write_events,
+    _write_snapshots,
+    assess_events,
+    assess_snapshots,
+    collect_repo_registry,
+)
+
+_STAGE_PREFIX = ".taskledger-layout7-stage-"
+_LAYOUT7_RECEIPT_DIR = "migrations/layout6-to-layout7"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_text(value: object) -> str:
+    return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _mount_groups(context: TaskledgerContext) -> tuple[PhysicalMountGroup, ...]:
+    groups, blockers = discover_physical_mount_groups(
+        tuple(
+            (name, context.mounts[name])
+            for name in ("data", "logs", "runtime", "indexes")
+        )
+    )
+    if blockers:
+        raise ApplyError(
+            "Taskledger mount topology changed during apply.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"blockers": blockers},
+        )
+    return groups
+
+
+def _namespaces(context: TaskledgerContext) -> tuple[Layout6Namespace, ...]:
+    source = discover_layout6_source(
+        context.mounts["data"],
+        context.mounts["logs"],
+        context.mounts["indexes"],
+        context.mounts["runtime"],
+    )
+    overlay = root_overlay_namespace(
+        type(
+            "Mounts",
+            (),
+            {
+                "data_root": context.mounts["data"],
+                "logs_root": context.mounts["logs"],
+                "runtime_root": context.mounts["runtime"],
+                "indexes_root": context.mounts["indexes"],
+            },
+        )()
+    )
+    return tuple(sorted((*source.namespaces, overlay), key=lambda item: item.ref))
+
+
+def _migration_sources(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+) -> tuple[
+    tuple[Layout6Namespace, ...],
+    Layout6PrimaryInventory,
+    Layout6IntroductionAssessment,
+    dict[tuple[str, str], str],
+    dict[UUID, str],
+    Layout6IdentityResolver,
+    Layout6EventAssessment,
+    Layout6SnapshotAssessment,
+    bytes | None,
+]:
+    namespaces = _namespaces(context)
+    inventory = scan_layout6_tasks(namespaces, context.project_uuid)
+    introductions = collect_introductions(namespaces)
+    task_blockers, _, _ = reconcile_duplicate_identities(
+        inventory, introductions.id_map
+    )
+    _relationship_count, relationship_blockers = _task_relationship_blockers(
+        inventory, introductions.id_map
+    )
+    releases = collect_releases(namespaces, inventory.resolver)
+    event_history, history_blockers = _read_event_identity_history(
+        context.config_path.parent
+    )
+    blockers = [
+        *inventory.blockers,
+        *introductions.blockers,
+        *task_blockers,
+        *relationship_blockers,
+        *releases.blockers,
+        *history_blockers,
+    ]
+    if blockers:
+        raise ApplyError(
+            "Taskledger layout-6 sources changed or became invalid during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"blockers": blockers},
+        )
+    aliases = inventory.project_aliases
+    event_assessment = assess_events(
+        namespaces, inventory.resolver, aliases, event_history
+    )
+    snapshot_assessment = assess_snapshots(
+        namespaces, inventory.tasks, inventory.resolver, aliases
+    )
+    plan_inputs = plan.provider_data.get("plan_inputs")
+    if not isinstance(plan_inputs, dict):
+        raise ApplyError(
+            "Stored Taskledger plan inputs are invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    raw_map = plan_inputs.get("attribution_map_content")
+    raw_digest = plan_inputs.get("attribution_map_sha256")
+    reviewed: ReviewedLayout6Attributions | None = None
+    content: bytes | None = None
+    if raw_map is None:
+        if raw_digest is not None:
+            raise ApplyError(
+                "Stored Taskledger attribution digest has no content.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+    elif isinstance(raw_map, str) and isinstance(raw_digest, str):
+        content = raw_map.encode("utf-8")
+        if hashlib.sha256(content).hexdigest() != raw_digest:
+            raise ApplyError(
+                "Stored Taskledger attribution content digest is invalid.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+        reviewed = load_layout6_attribution_map_bytes(
+            content,
+            source_label="embedded reviewed layout-6 attribution map",
+            source_fingerprint=plan.source_fingerprint,
+            unresolved_events=event_assessment.unresolved_events,
+            unresolved_snapshots=snapshot_assessment.blockers,
+        )
+        event_assessment = assess_events(
+            namespaces, inventory.resolver, aliases, event_history, reviewed
+        )
+        snapshot_assessment = assess_snapshots(
+            namespaces,
+            inventory.tasks,
+            inventory.resolver,
+            aliases,
+            reviewed,
+        )
+    else:
+        raise ApplyError(
+            "Stored Taskledger attribution input is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    secondary_blockers = [*event_assessment.blockers, *snapshot_assessment.blockers]
+    if secondary_blockers:
+        raise ApplyError(
+            "Taskledger secondary-state attribution changed during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"blockers": secondary_blockers},
+        )
+    repo_content, repo_blockers, _ = collect_repo_registry(namespaces)
+    if repo_blockers:
+        raise ApplyError(
+            "Taskledger repository registry changed during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"blockers": repo_blockers},
+        )
+    return (
+        namespaces,
+        inventory,
+        introductions,
+        introductions.id_map,
+        aliases,
+        inventory.resolver,
+        event_assessment,
+        snapshot_assessment,
+        repo_content,
+    )
+
+
+def _copy_mount_extras(
+    context: TaskledgerContext,
+    namespaces: tuple[Layout6Namespace, ...],
+    stage_roots: dict[str, Path],
+) -> None:
+    data_excluded = {
+        "storage.yaml",
+        "state.toml",
+        "ledgers",
+        "checkouts",
+        "tasks",
+        "intros",
+        "releases",
+        "tombstones",
+        "repos.json",
+        "events",
+        "agent-logs",
+        "locks",
+        "workspace-snapshots",
+        "active-task.yaml",
+        "actor.yaml",
+        "harness.yaml",
+    }
+    runtime_excluded = {
+        "checkouts",
+        "locks",
+        "workspace-snapshots",
+        "active-task.yaml",
+        "actor.yaml",
+        "harness.yaml",
+    }
+    root_entries = (
+        (context.mounts["data"], stage_roots["data"], data_excluded),
+        (
+            context.mounts["logs"],
+            stage_roots["logs"],
+            {"ledgers", "events", "agent-logs"},
+        ),
+        (context.mounts["runtime"], stage_roots["runtime"], runtime_excluded),
+    )
+    grouped: dict[Path, tuple[Path, Path, set[str]]] = {}
+    for root, destination, excluded in root_entries:
+        item = grouped.setdefault(root.resolve(), (root, destination, set()))
+        item[2].update(excluded)
+    for root, destination, excluded in grouped.values():
+        if not root.exists():
+            continue
+        for entry in sorted(root.iterdir(), key=lambda item: item.name):
+            if entry.name not in excluded:
+                merge_tree(entry, destination / entry.name)
+
+    namespace_roots: dict[Path, tuple[Path, Path, set[str]]] = {}
+    for namespace in namespaces:
+        if namespace.ref == ROOT_OVERLAY_REF:
+            continue
+        for source_root, destination, excluded in (
+            (
+                namespace.data_dir,
+                stage_roots["data"],
+                {
+                    "tasks",
+                    "intros",
+                    "releases",
+                    "tombstones",
+                    "repos.json",
+                    "active-task.yaml",
+                },
+            ),
+            (namespace.logs_dir, stage_roots["logs"], {"events", "agent-logs"}),
+            (namespace.runtime_dir, stage_roots["runtime"], runtime_excluded),
+        ):
+            item = namespace_roots.setdefault(
+                source_root.resolve(), (source_root, destination, set())
+            )
+            item[2].update(excluded)
+    for source_root, destination, excluded in namespace_roots.values():
+        if not source_root.exists():
+            continue
+        for entry in sorted(source_root.iterdir(), key=lambda item: item.name):
+            if entry.name not in excluded:
+                merge_tree(entry, destination / entry.name)
+
+
+def _write_task_bundle(
+    task: Any,
+    destination: Path,
+    aliases: dict[UUID, str],
+    resolver: Layout6IdentityResolver,
+    introduction_map: dict[tuple[str, str], str],
+    blockers: list[dict[str, object]],
+) -> None:
+    for path in sorted(task.path.rglob("*")):
+        relative = path.relative_to(task.path)
+        target = destination / relative
+        if path.is_symlink():
+            blockers.append({"code": "symlink_source", "path": str(path)})
+            continue
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if path.suffix.lower() == ".md":
+            metadata, body = read_front_matter_document(path)
+            rewritten = rewrite_task_metadata(
+                metadata,
+                task=task,
+                aliases=aliases,
+                resolver=resolver,
+                introduction_map=introduction_map,
+                blockers=blockers,
+                path=path,
+                is_task_record=relative.as_posix() == "task.md",
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(target, render_front_matter_text(rewritten, body))
+        else:
+            merge_tree(path, target)
+
+
+def _trees_equal(left: Path, right: Path) -> bool:
+    def files(root: Path) -> dict[str, bytes]:
+        result: dict[str, bytes] = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                raise ApplyError(
+                    f"Staged task bundle contains a symlink: {path}.",
+                    code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+                )
+            if path.is_file():
+                result[path.relative_to(root).as_posix()] = path.read_bytes()
+        return result
+
+    return files(left) == files(right)
+
+
+def _write_introductions(
+    assessment: Layout6IntroductionAssessment, stage: Path
+) -> None:
+    written: set[str] = set()
+    for source in assessment.records:
+        target_id = assessment.id_map[(source.namespace.ref, str(source.record["id"]))]
+        target_slug = assessment.slug_map[
+            (source.namespace.ref, str(source.record["id"]))
+        ]
+        if target_id in written:
+            continue
+        written.add(target_id)
+        metadata, body = read_front_matter_document(source.path)
+        metadata = dict(metadata)
+        metadata["id"] = target_id
+        metadata["slug"] = target_slug
+        target = stage / "intros" / f"{target_id}.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, render_front_matter_text(metadata, body))
+
+
+def _release_filename(version: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
+        raise PlanError(f"Unsupported Taskledger release version: {version}")
+    return f"{version}.md"
+
+
+def _write_releases(
+    namespaces: tuple[Layout6Namespace, ...],
+    stage: Path,
+    resolver: Layout6IdentityResolver,
+    aliases: dict[UUID, str],
+) -> None:
+    written: set[str] = set()
+    for namespace in namespaces:
+        if not namespace.releases_dir.exists():
+            continue
+        for path in sorted(namespace.releases_dir.glob("*.md")):
+            if path.is_symlink():
+                raise ApplyError(
+                    f"Taskledger release source is a symlink: {path}.",
+                    code="TASKLEDGER_LAYOUT7_SOURCE_UNSAFE",
+                )
+            metadata, body = read_front_matter_document(path)
+            version = metadata.get("version")
+            task_id = metadata.get("boundary_task_id")
+            task_uuid = metadata.get("boundary_task_uuid")
+            if not isinstance(version, str) or not isinstance(task_id, str):
+                raise ApplyError(
+                    f"Taskledger release source is invalid: {path}.",
+                    code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+                )
+            resolution = resolver.resolve(
+                namespace.ref,
+                task_id,
+                task_uuid if isinstance(task_uuid, str) else None,
+            )
+            if resolution.task_uuid is None or resolution.task_uuid not in aliases:
+                raise ApplyError(
+                    f"Taskledger release boundary changed during staging: {path}.",
+                    code="LEDGERMIGRATE_STALE_PLAN",
+                )
+            if version in written:
+                continue
+            written.add(version)
+            updated = dict(metadata)
+            updated["boundary_task_id"] = aliases[resolution.task_uuid]
+            updated["boundary_task_uuid"] = str(resolution.task_uuid)
+            updated.setdefault("schema_version", 1)
+            updated.setdefault("object_type", "release")
+            updated.setdefault("file_version", "v2")
+            target = stage / "releases" / _release_filename(version)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(target, render_front_matter_text(updated, body))
+
+
+def _write_tombstones(
+    inventory: Layout6PrimaryInventory, aliases: dict[UUID, str], stage: Path
+) -> None:
+    written: set[object] = set()
+    for identity in inventory.identities:
+        if (
+            identity.state not in {"tombstone", "reserved"}
+            or identity.task_uuid in written
+        ):
+            continue
+        written.add(identity.task_uuid)
+        source = identity.tombstone or {}
+        reason = source.get(
+            "reason", "Task identity reservation preserved during layout migration."
+        )
+        created_at = source.get("created_at", "2000-01-01T00:00:00+00:00")
+        if not isinstance(reason, str) or not isinstance(created_at, str):
+            raise ApplyError(
+                f"Taskledger tombstone metadata is invalid: {identity.path}.",
+                code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            )
+        legacy_id = identity.legacy_task_id or str(aliases[identity.task_uuid])
+        values: dict[str, object] = {
+            "schema_version": 2,
+            "object_type": "task_identity_tombstone",
+            "task_uuid": str(identity.task_uuid),
+            "legacy_task_id": aliases[identity.task_uuid],
+            "source_legacy_task_id": legacy_id,
+            "reason": reason,
+            "created_at": created_at,
+            "source_ledger_ref": identity.namespace.ref,
+        }
+        for key in ("quarantined_path", "transaction_id"):
+            value = source.get(key)
+            if isinstance(value, str):
+                values[key] = value
+        lines = [
+            f"{key} = {json.dumps(value)}"
+            if isinstance(value, str)
+            else f"{key} = {value}"
+            for key, value in values.items()
+        ]
+        target = stage / "tombstones" / f"{identity.task_uuid}.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, "\n".join((*lines, "")))
+
+
+def _write_active_task(
+    selected: object,
+    aliases: dict[UUID, str],
+    runtime_stage: Path,
+) -> None:
+    if not isinstance(selected, dict):
+        return
+    task_uuid_value = selected.get("task_uuid")
+    if not isinstance(task_uuid_value, str):
+        raise ApplyError(
+            "Taskledger active-task decision has no UUID.",
+            code="TASKLEDGER_INVALID_PLAN",
+        )
+    try:
+        task_uuid = parse_uuid7(task_uuid_value)
+    except ValueError as exc:
+        raise ApplyError(
+            "Taskledger active-task decision has an invalid UUID.",
+            code="TASKLEDGER_INVALID_PLAN",
+        ) from exc
+    if task_uuid not in aliases:
+        raise ApplyError(
+            "Taskledger active-task decision references an unknown task.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    source_path = selected.get("path")
+    payload: dict[str, object] = {}
+    if isinstance(source_path, str) and Path(source_path).is_file():
+        loaded = yaml.safe_load(Path(source_path).read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ApplyError(
+                "Taskledger active-task source changed during staging.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        payload = loaded
+    payload.update(
+        {
+            "schema_version": 1,
+            "object_type": "active_task",
+            "file_version": "v2",
+            "task_id": aliases[task_uuid],
+            "task_uuid": str(task_uuid),
+            "activated_at": payload.get("activated_at")
+            if isinstance(payload.get("activated_at"), str)
+            else _now(),
+            "activated_by": payload.get("activated_by")
+            if isinstance(payload.get("activated_by"), dict)
+            else {
+                "actor_type": "agent",
+                "actor_name": "taskledger",
+                "role": None,
+                "tool": None,
+                "session_id": None,
+            },
+        }
+    )
+    payload.setdefault("reason", None)
+    payload.setdefault("previous_task_id", None)
+    target = runtime_stage / "active-task.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        target, yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    )
+
+
+def _write_runtime_controls(
+    source_summary: dict[str, Any], runtime_stage: Path
+) -> None:
+    choices = source_summary.get("runtime_control_choices", [])
+    if not isinstance(choices, list):
+        raise ApplyError(
+            "Taskledger runtime control evidence is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    for choice in choices:
+        if not isinstance(choice, dict):
+            raise ApplyError(
+                "Taskledger runtime control evidence is invalid.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+        name = choice.get("name")
+        raw_path = choice.get("selected_path")
+        if name not in {"actor.yaml", "harness.yaml"} or not isinstance(raw_path, str):
+            raise ApplyError(
+                "Taskledger runtime control choice is invalid.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+        source = Path(raw_path)
+        if source.is_symlink() or not source.is_file():
+            raise ApplyError(
+                f"Taskledger runtime control changed during staging: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        target = runtime_stage / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+
+
+def _write_indexes(data: Path, runtime: Path, indexes: Path) -> None:
+    generated_at = _now()
+    task_entries: list[dict[str, object]] = []
+    dependencies: list[dict[str, object]] = []
+    sidecars: dict[str, dict[str, object]] = {}
+    task_files = sorted((data / "tasks").glob("*/task.md"))
+    for path in task_files:
+        metadata, _body = read_front_matter_document(path)
+        task_id = metadata.get("id")
+        task_uuid = metadata.get("task_uuid")
+        if not isinstance(task_id, str) or not isinstance(task_uuid, str):
+            raise ApplyError(
+                f"Staged task record is missing identity metadata: {path}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            )
+        stat = path.stat()
+        task_entries.append(
+            {
+                "id": task_id,
+                "task_uuid": task_uuid,
+                "slug": metadata.get("slug", ""),
+                "title": metadata.get("title", ""),
+                "status_stage": metadata.get(
+                    "status_stage", metadata.get("status", "draft")
+                ),
+                "priority": metadata.get("priority"),
+                "labels": metadata.get("labels", []),
+                "owner": metadata.get("owner"),
+                "created_at": metadata.get("created_at", ""),
+                "updated_at": metadata.get("updated_at", ""),
+                "description_summary": metadata.get("description_summary"),
+                "latest_plan_version": metadata.get("latest_plan_version"),
+                "accepted_plan_version": metadata.get("accepted_plan_version"),
+                "latest_planning_run": metadata.get("latest_planning_run"),
+                "latest_implementation_run": metadata.get("latest_implementation_run"),
+                "latest_validation_run": metadata.get("latest_validation_run"),
+                "archived_at": metadata.get("archived_at"),
+                "closed_at": metadata.get("closed_at"),
+                "path": path.relative_to(data).as_posix(),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        )
+        requirements = metadata.get("requirements")
+        requirement_entries: list[dict[str, object]] = []
+        if isinstance(requirements, list):
+            for requirement in requirements:
+                if isinstance(requirement, str):
+                    requirement_entries.append(
+                        {"task_uuid": None, "task_id": requirement}
+                    )
+                elif isinstance(requirement, dict):
+                    ref = requirement.get(
+                        "required_task_id", requirement.get("task_id")
+                    )
+                    uuid = requirement.get(
+                        "required_task_uuid", requirement.get("task_uuid")
+                    )
+                    requirement_entries.append(
+                        {
+                            "task_uuid": uuid if isinstance(uuid, str) else None,
+                            "task_id": ref if isinstance(ref, str) else None,
+                        }
+                    )
+        dependencies.append(
+            {
+                "task_uuid": task_uuid,
+                "task_id": task_id,
+                "requirements": requirement_entries,
+            }
+        )
+        todos = metadata.get("todos")
+        todo_items = (
+            [item for item in todos if isinstance(item, dict)]
+            if isinstance(todos, list)
+            else []
+        )
+        done_count = sum(item.get("done") is True for item in todo_items)
+        first_open = next(
+            (item.get("id") for item in todo_items if item.get("done") is not True),
+            None,
+        )
+        key = task_uuid or task_id
+        sidecars[key] = {
+            "task_id": task_id,
+            "task_uuid": task_uuid,
+            "todos": {
+                "total": len(todo_items),
+                "done": done_count,
+                "open": len(todo_items) - done_count,
+                "first_open_id": first_open,
+            },
+            "questions": {"open": 0, "required_open": 0},
+            "handoffs": {"open": 0},
+            "reviews": {
+                "latest_implementation_run": metadata.get("latest_implementation_run"),
+                "has_review_for_latest_implementation_run": False,
+            },
+            "runs": {
+                "running": [],
+                "latest_implementation_status": None,
+                "latest_validation_status": None,
+            },
+            "locks": {
+                "has_lock": False,
+                "stage": None,
+                "run_id": None,
+                "expires_at": None,
+            },
+        }
+    indexes.mkdir(parents=True, exist_ok=True)
+    write_json(
+        indexes / "tasks.json",
+        {
+            "schema_version": 2,
+            "object_type": "task_index",
+            "generated_at": generated_at,
+            "entries": sorted(task_entries, key=lambda item: str(item["id"])),
+        },
+    )
+    write_json(
+        indexes / "task_sidecars.json",
+        {
+            "schema_version": 2,
+            "object_type": "task_sidecar_index",
+            "generated_at": generated_at,
+            "entries": sidecars,
+        },
+    )
+    introductions = []
+    for path in sorted((data / "intros").glob("*.md")):
+        metadata, _body = read_front_matter_document(path)
+        introductions.append(
+            {key: metadata.get(key) for key in ("id", "slug", "title")}
+        )
+    write_json(indexes / "introductions.json", introductions)
+    write_json(indexes / "dependencies.json", dependencies)
+    write_json(indexes / "active_locks.json", [])
+    (runtime / "locks").mkdir(parents=True, exist_ok=True)
+
+
+def _stage_digest(stage: Path, marker: Path) -> str:
+    files: list[dict[str, str]] = []
+    for path in sorted(stage.rglob("*")):
+        if path == marker:
+            continue
+        if path.is_symlink():
+            raise ApplyError(
+                f"Layout-7 stage contains a symlink: {path}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            )
+        if path.is_file():
+            files.append(
+                {
+                    "path": path.relative_to(stage).as_posix(),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+    return hashlib.sha256(
+        json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _verify_stage(stage: Path, expected_uuids: set[str]) -> None:
+    task_files = sorted((stage / "data" / "tasks").glob("*/task.md"))
+    actual_uuids = {path.parent.name for path in task_files}
+    if actual_uuids != expected_uuids:
+        raise ApplyError(
+            "Staged task UUID inventory does not match the reviewed plan.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            details={
+                "expected": sorted(expected_uuids),
+                "actual": sorted(actual_uuids),
+            },
+        )
+    aliases: set[str] = set()
+    for path in task_files:
+        try:
+            task_uuid = parse_uuid7(path.parent.name)
+            metadata, _body = read_front_matter_document(path)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ApplyError(
+                f"Staged task record is invalid: {path}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            ) from exc
+        task_id = metadata.get("id")
+        if (
+            metadata.get("object_type") != "task"
+            or metadata.get("task_uuid") != str(task_uuid)
+            or not isinstance(task_id, str)
+            or task_id in aliases
+        ):
+            raise ApplyError(
+                f"Staged task identity is invalid or duplicated: {path}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            )
+        aliases.add(task_id)
+    required_indexes = (
+        "tasks.json",
+        "task_sidecars.json",
+        "active_locks.json",
+        "dependencies.json",
+        "introductions.json",
+    )
+    if any(not (stage / "indexes" / name).is_file() for name in required_indexes):
+        raise ApplyError(
+            "Staged layout-7 indexes are incomplete.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+
+
+def _managed_replacements(plan_data: dict[str, Any]) -> dict[Path, str]:
+    target = plan_data.get("target")
+    replacements = (
+        target.get("managed_replacements") if isinstance(target, dict) else None
+    )
+    if not isinstance(replacements, list):
+        raise ApplyError(
+            "Taskledger migration plan has no managed replacement evidence.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    result: dict[Path, str] = {}
+    for item in replacements:
+        if not isinstance(item, dict):
+            continue
+        raw_path = item.get("managed_path")
+        digest = item.get("source_sha256")
+        if isinstance(raw_path, str) and isinstance(digest, str):
+            result[Path(raw_path)] = digest
+    return result
+
+
+def _assert_managed_targets_unchanged(plan_data: dict[str, Any]) -> None:
+    for path, digest in _managed_replacements(plan_data).items():
+        if path.is_symlink() or not path.exists() or path_digest(path) != digest:
+            raise ApplyError(
+                f"Managed Taskledger target changed after planning: {path}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"path": str(path), "expected_sha256": digest},
+            )
+
+
+def _publish_stage(
+    stage: Path,
+    root: Path,
+    managed_replacements: dict[Path, str],
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for source in sorted(stage.iterdir(), key=lambda item: item.name):
+        destination = root / source.name
+        expected_digest = managed_replacements.get(destination)
+        if destination.is_symlink():
+            raise ApplyError(
+                f"Taskledger target is a symlink: {destination}.",
+                code="TASKLEDGER_LAYOUT7_TARGET_CONFLICT",
+            )
+        if destination.exists():
+            current_digest = path_digest(destination)
+            if expected_digest is None:
+                if current_digest == path_digest(source):
+                    continue
+                raise ApplyError(
+                    f"Unmanaged Taskledger target would be overwritten: {destination}.",
+                    code="TASKLEDGER_LAYOUT7_TARGET_CONFLICT",
+                )
+            if current_digest != expected_digest:
+                raise ApplyError(
+                    f"Managed Taskledger target changed after planning: {destination}.",
+                    code="LEDGERMIGRATE_STALE_PLAN",
+                )
+            if current_digest == path_digest(source):
+                continue
+            if destination.is_dir():
+                shutil.rmtree(destination)
+            else:
+                destination.unlink()
+        elif expected_digest is not None:
+            raise ApplyError(
+                f"Managed Taskledger target disappeared after planning: {destination}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        copy_tree_checked(source, destination)
+
+
+def _remove_layout6_residue(context: TaskledgerContext) -> None:
+    for root, name in (
+        (context.mounts["data"], "ledgers"),
+        (context.mounts["data"], "state.toml"),
+        (context.mounts["logs"], "ledgers"),
+        (context.mounts["runtime"], "checkouts"),
+        (context.mounts["indexes"], "ledgers"),
+    ):
+        path = root / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+
+
+def _verify_layout7_metadata_and_residue(context: TaskledgerContext) -> list[str]:
+    errors: list[str] = []
+    metadata = context.storage_metadata
+    if context.layout_version != 7 or not isinstance(metadata, dict):
+        return ["storage.yaml does not declare layout 7"]
+    if metadata.get("storage_layout_version") != 7:
+        errors.append("storage layout version is not 7")
+    if metadata.get("record_schema_version") != 1:
+        errors.append("record schema version is not 1")
+    for root, name in (
+        (context.mounts["data"], "ledgers"),
+        (context.mounts["data"], "state.toml"),
+        (context.mounts["logs"], "ledgers"),
+        (context.mounts["runtime"], "checkouts"),
+        (context.mounts["indexes"], "ledgers"),
+    ):
+        path = root / name
+        if path.exists() or path.is_symlink():
+            errors.append(f"layout-6 residue remains: {path}")
+    return errors
+
+
+def _verify_layout7_directories(context: TaskledgerContext) -> list[str]:
+    errors: list[str] = []
+    for role, name in (
+        ("data", "tasks"),
+        ("data", "intros"),
+        ("data", "releases"),
+        ("data", "tombstones"),
+        ("logs", "events"),
+        ("logs", "agent-logs"),
+        ("runtime", "locks"),
+        ("runtime", "workspace-snapshots"),
+    ):
+        path = context.mounts[role] / name
+        if path.is_symlink() or not path.is_dir():
+            errors.append(f"managed directory is missing or unsafe: {path}")
+    if context.mounts["indexes"].is_symlink() or not context.mounts["indexes"].is_dir():
+        errors.append(
+            f"indexes directory is missing or unsafe: {context.mounts['indexes']}"
+        )
+    if context.storage_path.is_symlink():
+        errors.append(f"storage metadata is a symlink: {context.storage_path}")
+    for role, name in (
+        ("data", "repos.json"),
+        ("data", "migrations"),
+        ("runtime", "active-task.yaml"),
+        ("runtime", "actor.yaml"),
+        ("runtime", "harness.yaml"),
+    ):
+        path = context.mounts[role] / name
+        if path.is_symlink():
+            errors.append(f"managed target is a symlink: {path}")
+    return errors
+
+
+def _verify_layout7_tasks(context: TaskledgerContext) -> tuple[list[str], Path]:
+    errors: list[str] = []
+    tasks_dir = context.mounts["data"] / "tasks"
+    if tasks_dir.is_symlink() or not tasks_dir.is_dir():
+        return [
+            f"Taskledger tasks directory is missing or unsafe: {tasks_dir}"
+        ], tasks_dir
+    aliases: set[str] = set()
+    for task_dir in sorted(tasks_dir.iterdir()):
+        if task_dir.is_symlink() or not task_dir.is_dir():
+            errors.append(f"invalid task directory: {task_dir}")
+            continue
+        try:
+            task_uuid = parse_uuid7(task_dir.name)
+            task_path = task_dir / "task.md"
+            if task_path.is_symlink():
+                errors.append(f"task record is a symlink: {task_path}")
+                continue
+            task, _body = read_front_matter_document(task_path)
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append(f"unreadable task record {task_dir}: {exc}")
+            continue
+        task_id = task.get("id")
+        if (
+            task.get("object_type") != "task"
+            or task.get("task_uuid") != str(task_uuid)
+            or not isinstance(task_id, str)
+            or task_id in aliases
+        ):
+            errors.append(f"invalid or duplicate task identity: {task_path}")
+            continue
+        aliases.add(task_id)
+    return errors, tasks_dir
+
+
+def _verify_layout7_indexes(context: TaskledgerContext, tasks_dir: Path) -> list[str]:
+    errors: list[str] = []
+    indexes = context.mounts["indexes"]
+    if indexes.is_symlink() or not indexes.is_dir():
+        return [f"indexes directory is missing or unsafe: {indexes}"]
+    required: dict[str, tuple[type, int | None, str | None]] = {
+        "tasks.json": (dict, 2, "task_index"),
+        "task_sidecars.json": (dict, 2, "task_sidecar_index"),
+        "active_locks.json": (list, None, None),
+        "dependencies.json": (list, None, None),
+        "introductions.json": (list, None, None),
+    }
+    task_index: dict[str, Any] | None = None
+    for name, (root_type, schema, object_type) in required.items():
+        path = indexes / name
+        if path.is_symlink():
+            errors.append(f"index is a symlink: {path}")
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"index is invalid: {path}: {exc}")
+            continue
+        if not isinstance(value, root_type):
+            errors.append(f"index has an invalid root type: {path}")
+            continue
+        if schema is not None and (
+            not isinstance(value, dict)
+            or value.get("schema_version") != schema
+            or value.get("object_type") != object_type
+        ):
+            errors.append(f"index has an invalid schema: {path}")
+        if name == "tasks.json" and isinstance(value, dict):
+            task_index = value
+    if task_index is not None:
+        entries = task_index.get("entries")
+        if not isinstance(entries, list):
+            errors.append("task index entries are invalid")
+        else:
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(
+                    entry.get("path"), str
+                ):
+                    errors.append("task index contains an invalid entry")
+                    continue
+                task_path = (context.mounts["data"] / entry["path"]).resolve()
+                if (
+                    not task_path.is_relative_to(tasks_dir.resolve())
+                    or not task_path.is_file()
+                ):
+                    errors.append(f"task index path is invalid: {task_path}")
+                    continue
+                stat = task_path.stat()
+                if (
+                    entry.get("size") != stat.st_size
+                    or entry.get("mtime_ns") != stat.st_mtime_ns
+                ):
+                    errors.append(f"task index entry is stale: {task_path}")
+    dirty_names = {
+        "tasks.json": "task_index",
+        "task_sidecars.json": "sidecar_index",
+        "active_locks.json": "active_locks",
+        "dependencies.json": "dependencies",
+        "introductions.json": "introductions",
+    }
+    for filename, dirty_name in dirty_names.items():
+        if (indexes / f".{dirty_name}.dirty").exists():
+            errors.append(f"derived index is marked dirty: {filename}")
+    return errors
+
+
+def _verify_layout7_events(context: TaskledgerContext) -> list[str]:
+    errors: list[str] = []
+    event_root = context.mounts["logs"] / "events"
+    if event_root.is_symlink() or not event_root.is_dir():
+        return errors
+    for event_file in sorted(event_root.glob("*.ndjson")):
+        if event_file.is_symlink():
+            errors.append(f"event log is a symlink: {event_file}")
+            continue
+        try:
+            lines = event_file.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            errors.append(f"event log is unreadable: {event_file}: {exc}")
+            continue
+        for line_number, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as exc:
+                errors.append(f"invalid event {event_file}:{line_number}: {exc}")
+                continue
+            if not isinstance(payload, dict):
+                errors.append(f"invalid event {event_file}:{line_number}")
+            elif payload.get("task_id") == "*" and payload.get("task_uuid") is not None:
+                errors.append(
+                    f"global event carries task UUID: {event_file}:{line_number}"
+                )
+    return errors
+
+
+def _rebuild_committed_indexes(context: TaskledgerContext) -> None:
+    indexes = context.mounts["indexes"]
+    _write_indexes(context.mounts["data"], context.mounts["runtime"], indexes)
+    for name in (
+        "task_index",
+        "sidecar_index",
+        "active_locks",
+        "dependencies",
+        "introductions",
+    ):
+        marker = indexes / f".{name}.dirty"
+        if marker.is_symlink():
+            raise ApplyError(
+                f"Taskledger derived-index marker is a symlink: {marker}.",
+                code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            )
+        if marker.exists():
+            marker.unlink()
+
+
+def _verify_layout7(
+    context: TaskledgerContext, expected_plan_id: str | None = None
+) -> list[str]:
+    errors = _verify_layout7_metadata_and_residue(context)
+    errors.extend(_verify_layout7_directories(context))
+    task_errors, tasks_dir = _verify_layout7_tasks(context)
+    errors.extend(task_errors)
+    errors.extend(_verify_layout7_indexes(context, tasks_dir))
+    errors.extend(_verify_layout7_events(context))
+    if expected_plan_id is not None:
+        receipt = (
+            context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{expected_plan_id}.json"
+        )
+        if receipt.is_symlink() or not receipt.is_file():
+            errors.append(f"provider migration receipt is missing: {receipt}")
+    stage_parent = context.mounts["data"].parent
+    expected_stage = (
+        stage_parent / f"{_STAGE_PREFIX}{expected_plan_id[:12]}"
+        if expected_plan_id is not None
+        else None
+    )
+    for stage in stage_parent.glob(f"{_STAGE_PREFIX}*"):
+        if stage != expected_stage:
+            errors.append(f"unexpected layout migration stage remains: {stage}")
+    return errors
+
+
+def _revalidate(context: TaskledgerContext, plan: MigrationPlan, step: Any) -> None:
+    from ..provider import TaskledgerProvider
+
+    provider = TaskledgerProvider()
+    detection = provider.detect(context.project_root)
+    result = provider.revalidate_step_plan(
+        project_root=context.project_root,
+        detection=detection,
+        route=(step,),
+        provider_data=plan.provider_data,
+    )
+    if (
+        result.source_fingerprint != plan.source_fingerprint
+        or result.provider_data != plan.provider_data
+    ):
+        raise ApplyError(
+            "Taskledger sources changed during staging; regenerate the plan.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"planned_id": plan.plan_id},
+        )
+
+
+def _populate_layout7_stage(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    source_summary: dict[str, Any],
+    stage_base: Path,
+    expected_uuids: set[str],
+    selected_active: Any,
+) -> None:
+    stage_roots = {
+        name: stage_base / name for name in ("data", "logs", "runtime", "indexes")
+    }
+    for path in stage_roots.values():
+        path.mkdir()
+    (
+        namespaces,
+        inventory,
+        introductions,
+        introduction_map,
+        aliases,
+        resolver,
+        event_assessment,
+        snapshot_assessment,
+        repo_content,
+    ) = _migration_sources(context, plan)
+    actual_uuids = {str(task.task_uuid) for task in inventory.tasks}
+    if actual_uuids != expected_uuids:
+        raise ApplyError(
+            "Taskledger task inventory changed while staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    _copy_mount_extras(context, namespaces, stage_roots)
+    for role, name in (
+        ("data", "tasks"),
+        ("data", "intros"),
+        ("data", "releases"),
+        ("data", "tombstones"),
+        ("logs", "events"),
+        ("logs", "agent-logs"),
+        ("runtime", "locks"),
+        ("runtime", "workspace-snapshots"),
+    ):
+        (stage_roots[role] / name).mkdir(parents=True, exist_ok=True)
+    blockers: list[dict[str, object]] = []
+    seen_live: set[UUID] = set()
+    for task in inventory.tasks:
+        target = stage_roots["data"] / "tasks" / str(task.task_uuid)
+        if task.task_uuid in seen_live:
+            duplicate = (
+                stage_base / "duplicate" / task.namespace.ref / str(task.task_uuid)
+            )
+            duplicate.parent.mkdir(parents=True, exist_ok=True)
+            _write_task_bundle(
+                task, duplicate, aliases, resolver, introduction_map, blockers
+            )
+            if not _trees_equal(target, duplicate):
+                raise ApplyError(
+                    f"Divergent task copies for UUID {task.task_uuid}.",
+                    code="TASKLEDGER_LAYOUT7_IDENTITY_CONFLICT",
+                )
+            shutil.rmtree(duplicate.parent.parent, ignore_errors=True)
+            continue
+        seen_live.add(task.task_uuid)
+        target.mkdir(parents=True, exist_ok=True)
+        _write_task_bundle(task, target, aliases, resolver, introduction_map, blockers)
+    _write_introductions(introductions, stage_roots["data"])
+    _write_releases(namespaces, stage_roots["data"], resolver, aliases)
+    _write_tombstones(inventory, aliases, stage_roots["data"])
+    _write_events(event_assessment, stage_roots["logs"])
+    _write_snapshots(snapshot_assessment, stage_roots["runtime"])
+    _merge_agent_logs(namespaces, stage_roots["logs"])
+    _write_active_task(selected_active, aliases, stage_roots["runtime"])
+    _write_runtime_controls(source_summary, stage_roots["runtime"])
+    if repo_content is not None:
+        (stage_roots["data"] / "repos.json").write_bytes(repo_content)
+    if blockers:
+        raise ApplyError(
+            "Taskledger task relationships could not be rewritten.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            details={"blockers": blockers},
+        )
+    _write_indexes(stage_roots["data"], stage_roots["runtime"], stage_roots["indexes"])
+    _verify_stage(stage_base, expected_uuids)
+    groups = _mount_groups(context)
+    compose_physical_mount_stages(groups, stage_base)
+
+
+def _assert_stage_marker(stage: Path, plan_id: str) -> None:
+    marker = stage / "stage-complete.json"
+    if stage.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ApplyError(
+            f"Taskledger migration stage is missing or unsafe: {stage}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    try:
+        saved = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApplyError(
+            f"Taskledger migration stage marker is invalid: {marker}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        ) from exc
+    if (
+        not isinstance(saved, dict)
+        or saved.get("plan_id") != plan_id
+        or saved.get("stage_digest") != _stage_digest(stage, marker)
+    ):
+        raise ApplyError(
+            f"Taskledger migration stage does not match the plan: {stage}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+
+
+def _prepare_layout7_stage(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    source_summary: dict[str, Any],
+) -> tuple[Path, set[str], Any]:
+    stage_base = context.mounts["data"].parent / f"{_STAGE_PREFIX}{plan.plan_id[:12]}"
+    if stage_base.is_symlink():
+        raise ApplyError(
+            f"Taskledger migration stage is a symlink: {stage_base}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    stage_marker = stage_base / "stage-complete.json"
+    selected_active = source_summary.get("active_task_target")
+    raw_uuids = source_summary.get("live_task_uuids")
+    if not isinstance(raw_uuids, list) or not all(
+        isinstance(item, str) for item in raw_uuids
+    ):
+        raise ApplyError(
+            "Taskledger plan lacks the live task UUID inventory.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    expected_uuids = set(raw_uuids)
+    if stage_marker.is_file() and not stage_marker.is_symlink():
+        _assert_stage_marker(stage_base, plan.plan_id)
+        _verify_stage(stage_base, expected_uuids)
+        return stage_base, expected_uuids, selected_active
+    if stage_base.exists():
+        raise ApplyError(
+            f"Unverified Taskledger stage already exists: {stage_base}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    stage_base.mkdir(parents=True)
+    try:
+        _populate_layout7_stage(
+            context, plan, source_summary, stage_base, expected_uuids, selected_active
+        )
+        atomic_write_text(
+            stage_marker,
+            _json_text(
+                {
+                    "plan_id": plan.plan_id,
+                    "stage_digest": _stage_digest(stage_base, stage_marker),
+                }
+            ),
+        )
+    except Exception:
+        shutil.rmtree(stage_base, ignore_errors=True)
+        raise
+    return stage_base, expected_uuids, selected_active
+
+
+def _publish_layout7_roots(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    step: Any,
+    plan_data: dict[str, Any],
+    stage_base: Path,
+) -> tuple[dict[str, str], list[dict[str, Any]], list[str], dict[Path, str], list[str]]:
+    try:
+        _assert_stage_marker(stage_base, plan.plan_id)
+        _revalidate(context, plan, step)
+        _assert_managed_targets_unchanged(plan_data)
+        _assert_stage_marker(stage_base, plan.plan_id)
+    except ApplyError:
+        shutil.rmtree(stage_base, ignore_errors=True)
+        raise
+    groups = _mount_groups(context)
+    try:
+        backup_paths, physical_backups = backup_physical_mount_groups(
+            groups, plan.source_fingerprint
+        )
+    except PlanError as exc:
+        shutil.rmtree(stage_base, ignore_errors=True)
+        raise ApplyError(
+            str(exc),
+            code=exc.code,
+            details=exc.details,
+        ) from exc
+    try:
+        _revalidate(context, plan, step)
+        _assert_managed_targets_unchanged(plan_data)
+        _assert_stage_marker(stage_base, plan.plan_id)
+    except ApplyError:
+        shutil.rmtree(stage_base, ignore_errors=True)
+        raise
+    except PlanError as exc:
+        shutil.rmtree(stage_base, ignore_errors=True)
+        raise ApplyError(
+            "Taskledger sources changed after backup and before publication.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"backup_paths": backup_paths, "reason": str(exc)},
+        ) from exc
+    managed_replacements = _managed_replacements(plan_data)
+    published: list[str] = []
+    for group, staged_root in physical_mount_stage_paths(groups, stage_base):
+        if staged_root.is_symlink() or not staged_root.is_dir():
+            raise ApplyError(
+                f"Composed Taskledger stage is missing or unsafe: {staged_root}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+                details={"backup_paths": backup_paths},
+            )
+        try:
+            _publish_stage(staged_root, group.root, managed_replacements)
+        except ApplyError as exc:
+            raise ApplyError(
+                str(exc),
+                code=exc.code,
+                details={**exc.details, "backup_paths": backup_paths},
+            ) from exc
+        published.append(str(group.root))
+    target = plan_data.get("target")
+    deletions = target.get("managed_deletions") if isinstance(target, dict) else None
+    if not isinstance(deletions, list):
+        raise ApplyError(
+            "Taskledger managed deletion evidence is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    for raw_path in deletions:
+        if not isinstance(raw_path, str):
+            raise ApplyError(
+                "Taskledger managed deletion path is invalid.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+        path = Path(raw_path)
+        expected_digest = managed_replacements.get(path)
+        if (
+            path.is_symlink()
+            or expected_digest is None
+            or path_digest(path) != expected_digest
+        ):
+            raise ApplyError(
+                f"Managed Taskledger deletion target changed: {path}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"backup_paths": backup_paths},
+            )
+        path.unlink()
+    storage_path = context.storage_path
+    expected_storage_digest = managed_replacements.get(storage_path)
+    if (
+        expected_storage_digest is None
+        or path_digest(storage_path) != expected_storage_digest
+    ):
+        raise ApplyError(
+            "Taskledger storage metadata changed before layout-7 publication.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"backup_paths": backup_paths},
+        )
+    return backup_paths, physical_backups, published, managed_replacements, deletions
+
+
+def _finalize_layout7_migration(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    plan_data: dict[str, Any],
+    source_summary: dict[str, Any],
+    stage_base: Path,
+    expected_uuids: set[str],
+    selected_active: Any,
+    backup_paths: dict[str, str],
+    physical_backups: list[dict[str, Any]],
+    published: list[str],
+    deletions: list[str],
+) -> StepApplyResult:
+    storage_path = context.storage_path
+    previous_meta = context.storage_metadata
+    if not isinstance(previous_meta, dict):
+        raise ApplyError(
+            "Taskledger storage metadata is invalid.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+        )
+    created_with = previous_meta.get("created_with_taskledger")
+    created_at = previous_meta.get("created_at")
+    record_schema = previous_meta.get("record_schema_version")
+    if (
+        not isinstance(created_with, str)
+        or not isinstance(created_at, str)
+        or record_schema != 1
+    ):
+        raise ApplyError(
+            "Taskledger storage metadata is incomplete or has an unsupported schema.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+        )
+    now = _now()
+    updated_meta = {
+        "storage_layout_version": 7,
+        "record_schema_version": record_schema,
+        "created_with_taskledger": created_with,
+        "created_at": created_at,
+        "last_migrated_with_taskledger": "ledgermigrate",
+        "last_migrated_at": now,
+    }
+    provider_receipt = (
+        context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{plan.plan_id}.json"
+    )
+    target = plan_data.get("target")
+    receipt_value = {
+        "schema_version": 1,
+        "object_type": "taskledger_layout_migration",
+        "status": "complete",
+        "plan_id": plan.plan_id,
+        "source_layout_version": 6,
+        "target_layout_version": 7,
+        "source_fingerprint": plan.source_fingerprint,
+        "selected_source_ledger_ref": source_summary.get("selected_ledger_ref"),
+        "alias_mapping": source_summary.get("alias_mapping", []),
+        "introduction_remaps": source_summary.get("introduction_remaps", []),
+        "active_task_selection_rule": source_summary.get(
+            "active_task_selection_rule", []
+        ),
+        "runtime_control_choices": source_summary.get("runtime_control_choices", []),
+        "locks": source_summary.get("locks", {}),
+        "alias_collisions": source_summary.get("alias_collisions", []),
+        "root_overlay": source_summary.get("root_overlay", {}),
+        "active_task_candidates": source_summary.get("active_task_candidates", []),
+        "displaced_active_task_candidates": source_summary.get(
+            "displaced_active_task_candidates", []
+        ),
+        "ledger_refs": source_summary.get("ledger_refs", []),
+        "task_count": len(expected_uuids),
+        "active_task_target": selected_active,
+        "reviewed_attribution": source_summary.get("reviewed_attribution"),
+        "event_resolution_summary": source_summary.get("event_resolution_summary", {}),
+        "event_resolutions": source_summary.get("event_resolutions", []),
+        "workspace_snapshot_resolution_summary": source_summary.get(
+            "workspace_snapshot_resolution_summary", {}
+        ),
+        "workspace_snapshot_resolutions": source_summary.get(
+            "workspace_snapshot_resolutions", []
+        ),
+        "physical_mount_groups": plan_data.get("physical_mount_groups", []),
+        "physical_backups": physical_backups,
+        "backup_paths": backup_paths,
+        "managed_replacements": target.get("managed_replacements", [])
+        if isinstance(target, dict)
+        else [],
+        "managed_deletions": deletions,
+        "published_physical_roots": published,
+        "migration_timestamp": now,
+    }
+    if provider_receipt.is_symlink():
+        raise ApplyError(
+            f"Taskledger migration receipt is a symlink: {provider_receipt}.",
+            code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+            details={"backup_paths": backup_paths},
+        )
+    if provider_receipt.exists():
+        try:
+            prior = json.loads(provider_receipt.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ApplyError(
+                f"Taskledger migration receipt is unreadable: {provider_receipt}.",
+                code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+                details={"backup_paths": backup_paths},
+            ) from exc
+        if prior != receipt_value:
+            raise ApplyError(
+                (
+                    "Taskledger migration receipt conflicts with this plan: "
+                    f"{provider_receipt}."
+                ),
+                code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+                details={"backup_paths": backup_paths},
+            )
+    else:
+        atomic_write_text(provider_receipt, _json_text(receipt_value))
+    atomic_write_text(storage_path, yaml.safe_dump(updated_meta, sort_keys=False))
+    committed = TaskledgerContext(
+        project_root=context.project_root,
+        project_uuid=context.project_uuid,
+        config_path=context.config_path,
+        mounts=dict(context.mounts),
+        storage_path=storage_path,
+        storage_metadata=updated_meta,
+        layout_version=7,
+    )
+    _rebuild_committed_indexes(committed)
+    _remove_layout6_residue(committed)
+    errors = _verify_layout7(committed, plan.plan_id)
+    if errors:
+        raise ApplyError(
+            "Taskledger layout-7 post-publication verification failed.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            details={
+                "errors": errors,
+                "backup_paths": backup_paths,
+                "stage": str(stage_base),
+            },
+        )
+    shutil.rmtree(stage_base)
+    return StepApplyResult(
+        status="applied",
+        backup_paths=tuple(dict.fromkeys(backup_paths.values())),
+        provider_receipt_path=str(provider_receipt),
+        details={
+            "source_layout_version": 6,
+            "target_layout_version": 7,
+            "task_count": len(expected_uuids),
+            "physical_backups": physical_backups,
+            "published_physical_roots": published,
+        },
+    )
+
+
+def apply_layout6_to_layout7(migration_context: Any, step: Any) -> StepApplyResult:
+    from ..provider import _context_for_plan
+
+    plan: MigrationPlan = migration_context.plan
+    context = _context_for_plan(Path(plan.project_root))
+    plan_data = plan.provider_data.get("migration_plan")
+    source_summary = plan_data.get("source") if isinstance(plan_data, dict) else None
+    if not isinstance(plan_data, dict) or not isinstance(source_summary, dict):
+        raise ApplyError(
+            "Taskledger migration plan evidence is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    if plan_data.get("kind") != "taskledger_layout_migration_plan":
+        raise ApplyError(
+            "Taskledger migration plan kind is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    stage_base, expected_uuids, selected_active = _prepare_layout7_stage(
+        context, plan, source_summary
+    )
+    _verify_stage(stage_base, expected_uuids)
+    backup_paths, physical_backups, published, _managed, deletions = (
+        _publish_layout7_roots(context, plan, step, plan_data, stage_base)
+    )
+    return _finalize_layout7_migration(
+        context,
+        plan,
+        plan_data,
+        source_summary,
+        stage_base,
+        expected_uuids,
+        selected_active,
+        backup_paths,
+        physical_backups,
+        published,
+        deletions,
+    )
+
+
+def cleanup_completed_stage(context: TaskledgerContext, plan: MigrationPlan) -> None:
+    stage = context.mounts["data"].parent / f"{_STAGE_PREFIX}{plan.plan_id[:12]}"
+    if not stage.exists() and not stage.is_symlink():
+        return
+    marker = stage / "stage-complete.json"
+    if stage.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ApplyError(
+            f"Completed Taskledger stage is unsafe: {stage}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    try:
+        saved = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApplyError(
+            f"Completed Taskledger stage is invalid: {marker}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        ) from exc
+    if (
+        not isinstance(saved, dict)
+        or saved.get("plan_id") != plan.plan_id
+        or saved.get("stage_digest") != _stage_digest(stage, marker)
+    ):
+        raise ApplyError(
+            f"Completed Taskledger stage does not match the plan: {stage}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    plan_data = plan.provider_data.get("migration_plan")
+    source = plan_data.get("source") if isinstance(plan_data, dict) else None
+    raw_uuids = source.get("live_task_uuids") if isinstance(source, dict) else None
+    if not isinstance(raw_uuids, list) or not all(
+        isinstance(item, str) for item in raw_uuids
+    ):
+        raise ApplyError(
+            "Taskledger plan lacks the live task UUID inventory.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    _verify_stage(stage, set(raw_uuids))
+    shutil.rmtree(stage)
+
+
+def verify_taskledger_layout7(context: TaskledgerContext) -> list[str]:
+    return _verify_layout7(context)
+
+
+def matching_layout7_receipt(
+    context: TaskledgerContext, plan: MigrationPlan
+) -> Path | None:
+    path = context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{plan.plan_id}.json"
+    if (
+        path.is_symlink()
+        or path.parent.is_symlink()
+        or path.parent.parent.is_symlink()
+        or not path.is_file()
+    ):
+        return None
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    plan_data = plan.provider_data.get("migration_plan")
+    source = plan_data.get("source") if isinstance(plan_data, dict) else None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("plan_id") != plan.plan_id
+        or receipt.get("status") != "complete"
+        or receipt.get("source_fingerprint") != plan.source_fingerprint
+        or receipt.get("source_layout_version") != 6
+        or receipt.get("target_layout_version") != 7
+        or not isinstance(source, dict)
+        or receipt.get("reviewed_attribution") != source.get("reviewed_attribution")
+    ):
+        return None
+    inputs = plan.provider_data.get("plan_inputs")
+    if isinstance(inputs, dict):
+        digest = inputs.get("attribution_map_sha256")
+        reviewed = receipt.get("reviewed_attribution")
+        if digest is None and reviewed is not None:
+            return None
+        if digest is not None and (
+            not isinstance(reviewed, dict) or reviewed.get("content_sha256") != digest
+        ):
+            return None
+        active_input = inputs.get("active_task")
+        target = receipt.get("active_task_target")
+        target_uuid = target.get("task_uuid") if isinstance(target, dict) else None
+        if active_input == "clear" and target_uuid is not None:
+            return None
+        if (
+            isinstance(active_input, str)
+            and active_input != "clear"
+            and target_uuid != active_input
+        ):
+            return None
+    return path

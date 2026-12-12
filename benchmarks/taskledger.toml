@@ -1,14 +1,31 @@
 # Add one exact, non-overlapping recipe for every supported historical tag.
 # The tagged Taskledger binary itself must create the source data.
+# Tag source declares layout 6 from v0.7.0 through v0.8.6. v0.6.11 remains
+# layout 5, and v0.8.7 starts layout 7, so they are intentionally outside.
 
 [[recipe]]
-name = "modern-task-create"
-versions = ">=0.8,<0.9"
+name = "layout6-task-create-0.7"
+versions = ">=0.7,<0.8"
 commands = [
   ["taskledger", "init"],
   ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
 ]
-assertions = []
+assertions = [
+  "contains-glob:../ledger/taskledger/*/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:../home/.local/share/ledgerwerk/taskledger/*/logs/events/*.ndjson:task.created",
+]
+
+[[recipe]]
+name = "layout6-task-create-0.8"
+versions = ">=0.8,<0.8.7"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+assertions = [
+  "contains-glob:../ledger/taskledger/*/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:../home/.local/share/ledgerwerk/taskledger/*/logs/events/*.ndjson:task.created",
+]
 
 # Intentionally no catch-all recipe. Missing version coverage must fail loudly so
 # an agent investigates the historical CLI instead of guessing.

@@ -1,0 +1,570 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from ledgercore import uuid7
+
+from ledgermigrate.engine import apply_plan, build_plan
+from ledgermigrate.errors import ApplyError, PlanError
+from ledgermigrate.tools.taskledger import provider as provider_module
+from ledgermigrate.tools.taskledger.context import (
+    TaskledgerContext,
+    fingerprint_mounts,
+)
+from ledgermigrate.tools.taskledger.migrations import layout6_apply as apply_module
+from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
+from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
+
+_PROJECT_UUID = "5c7db1cc-1b4e-4ab8-9d8a-f270695846ad"
+
+
+def _context(
+    tmp_path: Path, monkeypatch: Any, *, co_located: bool = False
+) -> TaskledgerContext:
+    project = tmp_path / "project"
+    project.mkdir()
+    roles = ("data", "logs", "runtime", "indexes")
+    if co_located:
+        shared = tmp_path / "shared-mount"
+        mounts = {
+            name: shared if name != "indexes" else tmp_path / "external-indexes"
+            for name in roles
+        }
+    else:
+        mounts = {name: tmp_path / f"external-{name}" for name in roles}
+    for mount in set(mounts.values()):
+        mount.mkdir()
+    storage = mounts["data"] / "storage.yaml"
+    storage.write_text(
+        "storage_layout_version: 6\n"
+        "record_schema_version: 1\n"
+        "created_with_taskledger: test\n"
+        "created_at: '2026-01-01T00:00:00+00:00'\n",
+        encoding="utf-8",
+    )
+    context = TaskledgerContext(
+        project_root=project,
+        project_uuid=_PROJECT_UUID,
+        config_path=project / ".ledger" / "taskledger" / "config.toml",
+        mounts=mounts,
+        storage_path=storage,
+        storage_metadata={
+            "storage_layout_version": 6,
+            "record_schema_version": 1,
+            "created_with_taskledger": "test",
+            "created_at": "2026-01-01T00:00:00+00:00",
+        },
+        layout_version=6,
+    )
+
+    def load_context(_root: Path) -> TaskledgerContext:
+        metadata = yaml.safe_load(storage.read_text(encoding="utf-8"))
+        return replace(
+            context,
+            storage_metadata=metadata,
+            layout_version=metadata.get("storage_layout_version"),
+        )
+
+    monkeypatch.setattr(provider_module, "load_taskledger_context", load_context)
+    return context
+
+
+def _write_task(context: TaskledgerContext, task_id: str = "task-0001") -> str:
+    task_uuid = str(uuid7())
+    path = context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid / "task.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "object_type: task\n"
+        f"id: {task_id}\n"
+        f"title: {task_id}\n"
+        f"slug: {task_id}\n"
+        "status_stage: draft\n"
+        "---\n"
+        "Task body.\n",
+        encoding="utf-8",
+    )
+    return task_uuid
+
+
+def test_layout6_plan_is_deterministic_and_read_only(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    provider = TaskledgerProvider()
+    before = fingerprint_mounts(context.mounts)
+
+    first = build_plan(provider, context.project_root)
+    second = build_plan(provider, context.project_root)
+
+    assert first.plan_id == second.plan_id
+    assert first.source_fingerprint == second.source_fingerprint
+    assert first.backup_mode == "provider"
+    assert first.provider_data["migration_plan"]["source"]["layout_version"] == 6
+    assert before == fingerprint_mounts(context.mounts)
+    assert not list(tmp_path.glob("*.layout6-backup-*"))
+
+
+def test_active_task_input_is_normalized_and_bound_to_plan_id(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context)
+    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
+    active_path.parent.mkdir(parents=True)
+    active_path.write_text(
+        yaml.safe_dump(
+            {
+                "object_type": "active_task",
+                "schema_version": 1,
+                "file_version": "v2",
+                "task_id": "task-0001",
+                "task_uuid": task_uuid,
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = TaskledgerProvider()
+
+    automatic = build_plan(provider, context.project_root)
+    cleared = build_plan(
+        provider, context.project_root, inputs={"active_task": "clear"}
+    )
+    explicit = build_plan(
+        provider, context.project_root, inputs={"active_task": task_uuid}
+    )
+
+    automatic_source = automatic.provider_data["migration_plan"]["source"]
+    cleared_source = cleared.provider_data["migration_plan"]["source"]
+    explicit_source = explicit.provider_data["migration_plan"]["source"]
+    assert automatic.plan_id != cleared.plan_id
+    assert cleared.plan_id != explicit.plan_id
+    assert (
+        automatic_source["active_task_target"]["selected_by"] == "selected_ledger_ref"
+    )
+    assert cleared_source["active_task_target"] is None
+    assert explicit_source["active_task_target"]["selected_by"] == "explicit"
+
+
+def test_unknown_inputs_and_invalid_attribution_paths_are_rejected(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    provider = TaskledgerProvider()
+
+    with pytest.raises(PlanError, match="unknown inputs") as unknown:
+        build_plan(provider, context.project_root, inputs={"guess": "value"})
+    assert unknown.value.code == "LEDGERMIGRATE_UNKNOWN_PLAN_INPUT"
+
+    in_mount = context.mounts["data"] / "review.yaml"
+    in_mount.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(PlanError) as mounted:
+        build_plan(
+            provider,
+            context.project_root,
+            inputs={"attribution_map": str(in_mount)},
+        )
+    assert mounted.value.code == "TASKLEDGER_ATTRIBUTION_MAP_IN_MOUNT"
+
+    target = tmp_path / "review.yaml"
+    target.write_text("{}\n", encoding="utf-8")
+    symlink = tmp_path / "review-link.yaml"
+    symlink.symlink_to(target)
+    with pytest.raises(PlanError) as linked:
+        build_plan(
+            provider,
+            context.project_root,
+            inputs={"attribution_map": str(symlink)},
+        )
+    assert linked.value.code == "TASKLEDGER_INVALID_ATTRIBUTION_MAP_INPUT"
+
+
+def test_embedded_attribution_content_changes_plan_identity(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    provider = TaskledgerProvider()
+    baseline = build_plan(provider, context.project_root)
+    source_fingerprint = baseline.source_fingerprint
+    content = (
+        "schema_version: 1\n"
+        "kind: taskledger_layout6_to_layout7_attribution\n"
+        f"source_fingerprint: {source_fingerprint}\n"
+        "events: []\n"
+        "workspace_snapshots: []\n"
+    )
+    reviewed_file = tmp_path / "review.yaml"
+    reviewed_file.write_text(content, encoding="utf-8")
+    first = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_file)},
+    )
+    reviewed_file.write_text(content + "# reviewed\n", encoding="utf-8")
+    second = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_file)},
+    )
+
+    assert first.source_fingerprint == second.source_fingerprint == source_fingerprint
+    assert first.plan_id != second.plan_id
+    embedded = first.provider_data["plan_inputs"]["attribution_map_content"]
+    assert embedded == content
+    expected_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    assert (
+        first.provider_data["plan_inputs"]["attribution_map_sha256"] == expected_digest
+    )
+
+
+def test_stale_layout6_source_is_rejected_before_mutation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    changed_source = context.mounts["data"] / "additional-source.txt"
+    changed_source.write_text("changed\n", encoding="utf-8")
+
+    with pytest.raises(ApplyError) as stale:
+        apply_plan(provider, plan)
+
+    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert not list(tmp_path.glob("*.layout6-backup-*"))
+
+
+def test_active_lock_produces_an_actionable_blocked_plan(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    lock_path = context.mounts["runtime"] / "locks" / "active.yaml"
+    lock_path.parent.mkdir()
+    lock_path.write_text(
+        yaml.safe_dump(
+            {
+                "object_type": "lock",
+                "schema_version": 1,
+                "file_version": "v2",
+                "stage": "implementing",
+                "lock_id": "lock-1",
+                "task_id": "task-0001",
+                "run_id": "run-1",
+                "created_at": "2025-01-01T00:00:00Z",
+                "reason": "active test lock",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plan = build_plan(TaskledgerProvider(), context.project_root)
+    blockers = plan.provider_data["migration_plan"]["blockers"]
+    lock_blocker = next(
+        item for item in blockers if item["code"] == "locks_block_migration"
+    )
+
+    assert lock_blocker["active_count"] == 1
+    assert lock_blocker["active"] == [str(lock_path)]
+
+
+def test_attribution_template_is_written_outside_mounts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    output = tmp_path / "review-template.yaml"
+    before = fingerprint_mounts(context.mounts)
+
+    result = TaskledgerProvider().write_attribution_template(
+        context.project_root, output
+    )
+
+    assert result["output"] == str(output)
+    assert result["source_fingerprint"]
+    assert output.is_file()
+    assert before == fingerprint_mounts(context.mounts)
+    with pytest.raises(PlanError) as inside:
+        TaskledgerProvider().write_attribution_template(
+            context.project_root, context.mounts["data"] / "review.yaml"
+        )
+    assert inside.value.code == "TASKLEDGER_ATTRIBUTION_TEMPLATE_IN_MOUNT"
+    dangling_output = tmp_path / "dangling-template.yaml"
+    dangling_output.symlink_to(tmp_path / "missing-template.yaml")
+    with pytest.raises(PlanError) as linked_output:
+        TaskledgerProvider().write_attribution_template(
+            context.project_root, dangling_output
+        )
+    assert linked_output.value.code == "TASKLEDGER_ATTRIBUTION_TEMPLATE_SYMLINK"
+
+
+def test_reviewed_event_attribution_template_is_exact_and_source_bound(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    first_uuid = _write_task(context, "task-0042")
+    _write_task(context, "task-0042")
+    event_path = (
+        context.mounts["logs"] / "ledgers" / "main" / "events" / "2026-11-13.ndjson"
+    )
+    event_path.parent.mkdir(parents=True)
+    event = {
+        "schema_version": 1,
+        "object_type": "event",
+        "file_version": "v2",
+        "event_id": "evt-ambiguous-1",
+        "ts": "2026-11-13T04:05:06+00:00",
+        "event": "task.updated",
+        "task_id": "task-0042",
+        "actor": {"actor_type": "agent", "actor_name": "test"},
+        "harness": None,
+        "data": {},
+    }
+    event_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+    provider = TaskledgerProvider()
+    blocked = build_plan(provider, context.project_root)
+    assert any(
+        item["code"] == "ambiguous_task_alias_reference"
+        for item in blocked.provider_data["migration_plan"]["blockers"]
+    )
+
+    template_path = tmp_path / "attribution-template.yaml"
+    template_result = provider.write_attribution_template(
+        context.project_root, template_path
+    )
+    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+    assert template_result["event_decision_count"] == 1
+    assert template["events"][0]["event_id"] == "evt-ambiguous-1"
+    template["events"][0]["task_uuid"] = first_uuid
+    reviewed_path = tmp_path / "reviewed-attribution.yaml"
+    reviewed_path.write_text(yaml.safe_dump(template), encoding="utf-8")
+
+    reviewed = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    source = reviewed.provider_data["migration_plan"]["source"]
+    assert source["unresolved_events"] == []
+    assert source["reviewed_attribution"]["event_decision_count"] == 1
+    assert not any(
+        item["code"] == "ambiguous_task_alias_reference"
+        for item in reviewed.provider_data["migration_plan"]["blockers"]
+    )
+    original_event = event_path.read_bytes()
+    event_path.write_bytes(original_event + b"\n")
+    with pytest.raises(ApplyError) as stale_apply:
+        apply_plan(provider, reviewed)
+    assert stale_apply.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    with pytest.raises(PlanError, match="source fingerprint is stale"):
+        build_plan(
+            provider,
+            context.project_root,
+            inputs={"attribution_map": str(reviewed_path)},
+        )
+
+    event_path.write_bytes(original_event)
+    original_mount_digests = {
+        str(mount): path_digest(mount) for mount in context.mounts.values()
+    }
+    applied = apply_plan(provider, reviewed)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    step_details = applied.details["step_results"][0]["details"]
+    for backup in step_details["physical_backups"]:
+        assert (
+            path_digest(Path(backup["backup"]))
+            == original_mount_digests[backup["root"]]
+        )
+    repeated = apply_plan(provider, reviewed)
+    assert repeated.status == "already_applied"
+    assert repeated.provider_receipt_path == applied.provider_receipt_path
+
+
+def test_event_identity_history_uses_only_effective_transactions(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context, "task-0042")
+    _write_task(context, "task-0042")
+    event_path = (
+        context.mounts["logs"] / "ledgers" / "main" / "events" / "2026-11-13.ndjson"
+    )
+    event_path.parent.mkdir(parents=True)
+    event = {
+        "schema_version": 1,
+        "object_type": "event",
+        "file_version": "v2",
+        "event_id": "evt-history-1",
+        "ts": "2026-11-13T04:05:06+00:00",
+        "event": "task.updated",
+        "task_id": "task-0042",
+        "actor": {"actor_type": "agent", "actor_name": "test"},
+        "harness": None,
+        "data": {},
+    }
+    event_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+    transaction_id = str(uuid7())
+    ledger_dir = context.config_path.parent
+    history_path = (
+        ledger_dir / "_recovery" / "event-identity-history" / f"{transaction_id}.json"
+    )
+    history_path.parent.mkdir(parents=True)
+    history_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "object_type": "task_event_identity_attribution",
+                "status": "complete",
+                "transaction_id": transaction_id,
+                "plan_id": "a" * 64,
+                "completed_at": "2026-11-13T04:05:06+00:00",
+                "prior_receipt_sha256": "b" * 64,
+                "mappings": [
+                    {
+                        "event_id": "evt-history-1",
+                        "task_uuid": task_uuid,
+                        "task_id_at_recovery": "task-0001",
+                        "source_legacy_task_id": "task-0042",
+                        "basis": "before_candidate_creation",
+                    }
+                ],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    provider = TaskledgerProvider()
+
+    completed = build_plan(provider, context.project_root)
+    completed_source = completed.provider_data["migration_plan"]["source"]
+    assert completed_source["unresolved_events"] == []
+    assert completed_source["event_resolutions"][0]["history_basis"] == (
+        "before_candidate_creation"
+    )
+
+    archive = (
+        ledger_dir / "_recovery" / "mixed-layout-journals" / f"{transaction_id}.json"
+    )
+    archive.parent.mkdir(parents=True)
+    archive.write_text(
+        json.dumps({"transaction_id": transaction_id, "status": "rolled_back"}),
+        encoding="utf-8",
+    )
+    rolled_back = build_plan(provider, context.project_root)
+    rolled_back_source = rolled_back.provider_data["migration_plan"]["source"]
+
+    assert rolled_back.plan_id != completed.plan_id
+    assert rolled_back_source["event_identity_history"] == []
+    assert rolled_back_source["unresolved_events"][0]["event_id"] == "evt-history-1"
+
+
+def test_apply_revalidates_sources_after_staging_before_publishing(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context)
+    task_path = (
+        context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid / "task.md"
+    )
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_revalidate = apply_module._revalidate
+    changed = False
+
+    def change_after_staging(*args: Any) -> None:
+        nonlocal changed
+        if not changed:
+            task_path.write_text(
+                task_path.read_text(encoding="utf-8") + "\nchanged\n",
+                encoding="utf-8",
+            )
+            changed = True
+        original_revalidate(*args)
+
+    monkeypatch.setattr(apply_module, "_revalidate", change_after_staging)
+    with pytest.raises(ApplyError) as stale:
+        apply_plan(provider, plan)
+
+    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert changed
+    assert not (context.mounts["data"] / "tasks").exists()
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+    assert not list(tmp_path.glob("external-*.layout6-backup-*"))
+    metadata = yaml.safe_load(context.storage_path.read_text())
+    assert metadata["storage_layout_version"] == 6
+
+
+def test_apply_publishes_a_colocated_physical_root_once(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch, co_located=True)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    assert not plan.blockers
+    published_roots: list[Path] = []
+    original_publish = apply_module._publish_stage
+
+    def record_publish(stage: Path, root: Path, managed: dict[Path, str]) -> None:
+        published_roots.append(root.resolve())
+        original_publish(stage, root, managed)
+
+    monkeypatch.setattr(apply_module, "_publish_stage", record_publish)
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    expected_roots = sorted(
+        {path.resolve() for path in context.mounts.values()},
+        key=lambda path: path.as_posix(),
+    )
+    assert published_roots == expected_roots
+    assert provider.verify_local(context.project_root).status == "current"
+
+
+def test_apply_does_not_overwrite_unmanaged_targets(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    unmanaged = context.mounts["data"] / "0-unmanaged.txt"
+    unmanaged.write_text("original", encoding="utf-8")
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_revalidate = apply_module._revalidate
+    tampered = False
+
+    def tamper_staged_unmanaged(*args: Any) -> None:
+        nonlocal tampered
+        if not tampered:
+            stage = next(tmp_path.glob(".taskledger-layout7-stage-*"))
+            groups = apply_module._mount_groups(context)
+            staged_root = next(
+                root
+                for _group, root in apply_module.physical_mount_stage_paths(
+                    groups, stage
+                )
+            )
+            staged_file = staged_root / unmanaged.name
+            staged_file.write_text("different", encoding="utf-8")
+            marker_path = stage / "stage-complete.json"
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            marker["stage_digest"] = apply_module._stage_digest(stage, marker_path)
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+            tampered = True
+        original_revalidate(*args)
+
+    monkeypatch.setattr(apply_module, "_revalidate", tamper_staged_unmanaged)
+    with pytest.raises(ApplyError) as conflict:
+        apply_plan(provider, plan)
+
+    assert conflict.value.code == "TASKLEDGER_LAYOUT7_TARGET_CONFLICT"
+    assert conflict.value.details["backup_paths"]
+    assert unmanaged.read_text(encoding="utf-8") == "original"
+    assert not (context.mounts["data"] / "tasks").exists()
+    metadata = yaml.safe_load(context.storage_path.read_text(encoding="utf-8"))
+    assert metadata["storage_layout_version"] == 6

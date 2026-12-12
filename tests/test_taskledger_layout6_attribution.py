@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+import yaml
+from ledgercore import uuid7
+
+from ledgermigrate.errors import PlanError
+from ledgermigrate.tools.taskledger.migrations.layout6_attribution import (
+    ReviewedLayout6Attributions,
+    load_layout6_attribution_map,
+    load_layout6_attribution_map_bytes,
+    render_layout6_attribution_template,
+    write_layout6_attribution_template,
+)
+
+_SOURCE_FINGERPRINT = "a" * 64
+_EVENT_HASH = "b" * 64
+_SNAPSHOT_HASH = "c" * 64
+_SNAPSHOT_REF = "workspace-snapshots/task-0003/run-0003.workspace-snapshot.json"
+_FIRST_UUID = str(uuid7())
+_SECOND_UUID = str(uuid7())
+
+
+def _unresolved_events() -> list[dict[str, object]]:
+    return [
+        {
+            "code": "ambiguous_task_alias_reference",
+            "source_ledger_ref": "clean-start",
+            "relative_path": "2026-11-13.ndjson",
+            "line_number": 7,
+            "event_id": "evt-ambiguous-1",
+            "raw_sha256": _EVENT_HASH,
+            "stored_task_id": "task-0001",
+            "timestamp": "2026-11-13T04:05:06+00:00",
+            "event": "task.updated",
+            "candidate_task_uuids": [_FIRST_UUID, _SECOND_UUID],
+            "candidates": [
+                {
+                    "task_uuid": _FIRST_UUID,
+                    "claim_strengths": ["authoritative_legacy"],
+                    "source_paths": ["/source/tasks/one/task.md"],
+                },
+                {
+                    "task_uuid": _SECOND_UUID,
+                    "claim_strengths": ["inventory_alias"],
+                    "source_paths": ["/source/tasks/two/task.md"],
+                },
+            ],
+        }
+    ]
+
+
+def _unresolved_snapshots() -> list[dict[str, object]]:
+    return [
+        {
+            "code": "ambiguous_workspace_snapshot_owner",
+            "source_ledger_ref": "clean-start",
+            "relative_path": "task-0003/run-0003.workspace-snapshot.json",
+            "source_sha256": _SNAPSHOT_HASH,
+            "legacy_task_id": "task-0003",
+            "candidate_task_uuids": [_FIRST_UUID, _SECOND_UUID],
+            "referenced_by": [
+                {
+                    "owner_task_uuid": _FIRST_UUID,
+                    "run_path": "/source/tasks/one/runs/run-0003.md",
+                    "workspace_snapshot_ref": _SNAPSHOT_REF,
+                },
+                {
+                    "owner_task_uuid": _SECOND_UUID,
+                    "run_path": "/source/tasks/two/runs/run-0003.md",
+                    "workspace_snapshot_ref": _SNAPSHOT_REF,
+                },
+            ],
+            "candidates": [
+                {"task_uuid": _FIRST_UUID, "claim_strengths": ["authoritative_legacy"]},
+                {"task_uuid": _SECOND_UUID, "claim_strengths": ["inventory_alias"]},
+            ],
+        }
+    ]
+
+
+def _map_payload() -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "kind": "taskledger_layout6_to_layout7_attribution",
+        "source_fingerprint": _SOURCE_FINGERPRINT,
+        "events": [
+            {
+                "source_ledger_ref": "clean-start",
+                "relative_path": "2026-11-13.ndjson",
+                "event_id": "evt-ambiguous-1",
+                "raw_sha256": _EVENT_HASH,
+                "task_uuid": _FIRST_UUID,
+            }
+        ],
+        "workspace_snapshots": [
+            {
+                "source_ledger_ref": "clean-start",
+                "relative_path": "task-0003/run-0003.workspace-snapshot.json",
+                "source_sha256": _SNAPSHOT_HASH,
+                "task_uuid": _SECOND_UUID,
+            }
+        ],
+    }
+
+
+def _load_map(
+    tmp_path: Path,
+    payload: dict[str, object],
+    *,
+    fingerprint: str = _SOURCE_FINGERPRINT,
+) -> ReviewedLayout6Attributions:
+    path = tmp_path / "attributions.yaml"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return load_layout6_attribution_map(
+        path,
+        source_fingerprint=fingerprint,
+        unresolved_events=_unresolved_events(),
+        unresolved_snapshots=_unresolved_snapshots(),
+    )
+
+
+def test_layout6_attribution_loader_normalizes_and_hashes_reviewed_decisions(
+    tmp_path: Path,
+) -> None:
+    payload = _map_payload()
+    contents = json.dumps(payload).encode()
+    loaded = _load_map(tmp_path, payload)
+
+    assert loaded.source_fingerprint == _SOURCE_FINGERPRINT
+    assert loaded.content_sha256 == hashlib.sha256(contents).hexdigest()
+    assert loaded.events[0].task_uuid == UUID(_FIRST_UUID)
+    assert loaded.workspace_snapshots[0].task_uuid == UUID(_SECOND_UUID)
+    assert loaded.summary()["event_decision_count"] == 1
+    assert loaded.summary()["snapshot_decision_count"] == 1
+
+
+def test_layout6_attribution_bytes_loader_uses_shared_validation(
+    tmp_path: Path,
+) -> None:
+    payload = _map_payload()
+    contents = json.dumps(payload).encode("utf-8")
+    path_loaded = _load_map(tmp_path, payload)
+    bytes_loaded = load_layout6_attribution_map_bytes(
+        contents,
+        source_label="embedded map",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        unresolved_events=_unresolved_events(),
+        unresolved_snapshots=_unresolved_snapshots(),
+    )
+
+    assert bytes_loaded.summary() == path_loaded.summary()
+
+
+def test_layout6_attribution_loader_rejects_unknown_fields(tmp_path: Path) -> None:
+    payload = _map_payload()
+    payload["extra"] = "not allowed"
+
+    with pytest.raises(PlanError) as error:
+        _load_map(tmp_path, payload)
+
+    assert error.value.code == "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("schema_version", 2), ("schema_version", True), ("kind", "wrong")],
+)
+def test_layout6_attribution_loader_rejects_unsupported_schema(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    payload = _map_payload()
+    payload[field] = value
+
+    with pytest.raises(PlanError) as error:
+        _load_map(tmp_path, payload)
+
+    assert error.value.code == "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("relative_path", "../events.ndjson"),
+        ("relative_path", "/events.ndjson"),
+        ("relative_path", "events\\2026-11-13.ndjson"),
+        ("relative_path", "C:events.ndjson"),
+        ("raw_sha256", "not-a-hash"),
+    ],
+)
+def test_layout6_attribution_loader_rejects_invalid_event_locators_and_hashes(
+    tmp_path: Path,
+    field: str,
+    value: str,
+) -> None:
+    payload = _map_payload()
+    event = payload["events"][0]
+    event[field] = value
+
+    with pytest.raises(PlanError) as error:
+        _load_map(tmp_path, payload)
+
+    assert error.value.code == "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
+
+
+def test_layout6_attribution_loader_rejects_non_v7_and_non_candidate_uuids(
+    tmp_path: Path,
+) -> None:
+    payload = _map_payload()
+    payload["events"][0]["task_uuid"] = str(
+        UUID("00000000-0000-0000-0000-000000000001")
+    )
+
+    with pytest.raises(PlanError, match="UUIDv7"):
+        _load_map(tmp_path, payload)
+
+    payload = _map_payload()
+    payload["events"][0]["task_uuid"] = str(uuid7())
+    with pytest.raises(PlanError, match="not a current candidate"):
+        _load_map(tmp_path, payload)
+
+
+def test_layout6_attribution_loader_rejects_duplicate_event_and_snapshot_keys(
+    tmp_path: Path,
+) -> None:
+    payload = _map_payload()
+    payload["events"].append(copy.deepcopy(payload["events"][0]))
+    with pytest.raises(PlanError, match="repeats event"):
+        _load_map(tmp_path, payload)
+
+    payload = _map_payload()
+    payload["workspace_snapshots"].append(
+        copy.deepcopy(payload["workspace_snapshots"][0])
+    )
+    with pytest.raises(PlanError, match="repeats a workspace snapshot"):
+        _load_map(tmp_path, payload)
+
+
+def test_layout6_attribution_loader_rejects_stale_source_fingerprint(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(PlanError, match="source fingerprint is stale"):
+        _load_map(tmp_path, _map_payload(), fingerprint="d" * 64)
+
+
+def test_layout6_attribution_loader_rejects_symlink_map(tmp_path: Path) -> None:
+    target = tmp_path / "target.yaml"
+    target.write_text(json.dumps(_map_payload()), encoding="utf-8")
+    link = tmp_path / "attributions.yaml"
+    link.symlink_to(target)
+
+    with pytest.raises(PlanError, match="regular file") as error:
+        load_layout6_attribution_map(
+            link,
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            unresolved_events=_unresolved_events(),
+            unresolved_snapshots=_unresolved_snapshots(),
+        )
+
+    assert error.value.code == "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
+
+
+def test_layout6_attribution_loader_rejects_stale_records_and_wrong_scope(
+    tmp_path: Path,
+) -> None:
+    payload = _map_payload()
+    payload["events"][0]["raw_sha256"] = "d" * 64
+    with pytest.raises(PlanError, match="currently unresolved event"):
+        _load_map(tmp_path, payload)
+
+    payload = _map_payload()
+    payload["workspace_snapshots"][0]["source_ledger_ref"] = "main"
+    with pytest.raises(PlanError, match="currently unresolved snapshot"):
+        _load_map(tmp_path, payload)
+
+
+def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
+    events = _unresolved_events()
+    events.append(
+        {
+            **events[0],
+            "event_id": "evt-ambiguous-2",
+            "line_number": 8,
+        }
+    )
+    rendered = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT,
+        events,
+        _unresolved_snapshots(),
+    )
+    payload = yaml.safe_load(rendered)
+
+    assert len(payload["events"]) == 2
+    assert [row["event_id"] for row in payload["events"]] == [
+        "evt-ambiguous-1",
+        "evt-ambiguous-2",
+    ]
+    assert all(row["task_uuid"] == "" for row in payload["events"])
+    assert len(payload["workspace_snapshots"]) == 1
+    assert payload["workspace_snapshots"][0]["task_uuid"] == ""
+    assert "claim_strengths" in rendered
+    assert "run-0003.md" in rendered
+    assert _EVENT_HASH in rendered
+    assert _SNAPSHOT_HASH in rendered
+
+
+def test_layout6_attribution_template_is_deterministic_and_read_only() -> None:
+    events = _unresolved_events()
+    snapshots = _unresolved_snapshots()
+    original_events = copy.deepcopy(events)
+    original_snapshots = copy.deepcopy(snapshots)
+
+    rendered = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT, events, snapshots
+    )
+    reordered = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT, list(reversed(events)), list(reversed(snapshots))
+    )
+
+    assert rendered == reordered
+    assert events == original_events
+    assert snapshots == original_snapshots
+
+
+def test_layout6_attribution_template_writer_never_overwrites(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "attributions.yaml"
+    write_layout6_attribution_template(path, "schema_version: 1\n")
+    assert path.read_text(encoding="utf-8") == "schema_version: 1\n"
+
+    with pytest.raises(PlanError, match="already exists"):
+        write_layout6_attribution_template(path, "schema_version: 2\n")

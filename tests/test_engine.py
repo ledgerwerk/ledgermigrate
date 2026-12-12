@@ -48,7 +48,7 @@ def test_layout6_plan_is_deterministic_and_blocked(tmp_path: Path) -> None:
     assert first.blockers
     with pytest.raises(ApplyError) as captured:
         apply_plan(provider, first)
-    assert captured.value.code == "LEDGERMIGRATE_STEP_UNIMPLEMENTED"
+    assert captured.value.code == "LEDGERMIGRATE_MIGRATION_BLOCKED"
 
 
 def test_stale_plan_is_rejected(tmp_path: Path) -> None:

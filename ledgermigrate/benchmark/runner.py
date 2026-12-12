@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -7,6 +8,8 @@ import subprocess
 import venv
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TextIO
+from unittest.mock import patch
 
 from ..engine import apply_plan, build_plan
 from ..registry import get_provider
@@ -19,7 +22,7 @@ def _run(
     *,
     cwd: Path,
     env: dict[str, str],
-    log,
+    log: TextIO,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     rendered = [str(part) for part in command]
@@ -27,6 +30,7 @@ def _run(
     log.flush()
     result = subprocess.run(
         rendered,
+        check=False,
         cwd=cwd,
         env=env,
         text=True,
@@ -53,6 +57,21 @@ def _venv_bin(venv_root: Path) -> Path:
     return _venv_python(venv_root).parent
 
 
+def _case_environment(case_root: Path) -> dict[str, str]:
+    home = case_root / "home"
+    home.mkdir(parents=True)
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+        }
+    )
+    return env
+
+
 def _make_venv(path: Path) -> Path:
     venv.EnvBuilder(with_pip=True, clear=True).create(path)
     return _venv_python(path)
@@ -72,6 +91,17 @@ def _assert_paths(workspace: Path, assertions: tuple[str, ...]) -> None:
             if needle not in path.read_text(encoding="utf-8"):
                 raise RuntimeError(
                     f"Benchmark assertion failed: {path} does not contain {needle!r}"
+                )
+        elif expression.startswith("contains-glob:"):
+            _, pattern, needle = expression.split(":", 2)
+            matches = sorted(Path(path) for path in glob.glob(str(workspace / pattern)))
+            if not any(
+                path.is_file() and needle in path.read_text(encoding="utf-8")
+                for path in matches
+            ):
+                raise RuntimeError(
+                    "Benchmark assertion failed: no file matching "
+                    f"{pattern!r} contains {needle!r}"
                 )
         else:
             raise RuntimeError(f"Unknown benchmark assertion: {expression}")
@@ -99,6 +129,7 @@ def run_case(
         shutil.rmtree(case_root)
     case_root.mkdir(parents=True)
 
+    case_env = _case_environment(case_root)
     try:
         add_worktree(repo, tag, source)
         workspace.mkdir()
@@ -117,24 +148,26 @@ def run_case(
                 env=os.environ.copy(),
                 log=log,
             )
-            old_env = os.environ.copy()
+            old_env = case_env.copy()
             old_env["PATH"] = (
                 str(_venv_bin(old_venv)) + os.pathsep + old_env.get("PATH", "")
             )
             for command in recipe.commands:
                 _run(command, cwd=workspace, env=old_env, log=log)
 
-            detection_before = provider.detect(workspace)
-            log.write(
-                "detection_before="
-                + json.dumps(detection_before.to_dict(), sort_keys=True)
-                + "\n"
-            )
-            plan = build_plan(provider, workspace)
-            log.write("plan=" + json.dumps(plan.to_dict(), sort_keys=True) + "\n")
-            result = apply_plan(provider, plan)
-            log.write("apply=" + json.dumps(result.to_dict(), sort_keys=True) + "\n")
-
+            with patch.dict(os.environ, case_env):
+                detection_before = provider.detect(workspace)
+                log.write(
+                    "detection_before="
+                    + json.dumps(detection_before.to_dict(), sort_keys=True)
+                    + "\n"
+                )
+                plan = build_plan(provider, workspace)
+                log.write("plan=" + json.dumps(plan.to_dict(), sort_keys=True) + "\n")
+                result = apply_plan(provider, plan)
+                log.write(
+                    "apply=" + json.dumps(result.to_dict(), sort_keys=True) + "\n"
+                )
             validator_python = _make_venv(current_venv)
             _run(
                 [
@@ -149,7 +182,7 @@ def run_case(
                 env=os.environ.copy(),
                 log=log,
             )
-            validator_env = os.environ.copy()
+            validator_env = case_env.copy()
             validator_env["PATH"] = (
                 str(_venv_bin(current_venv))
                 + os.pathsep

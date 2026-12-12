@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from ledgercore import parse_ledger_manifest_v3, write_ledger_manifest
+
+from ledgermigrate.engine import build_plan
+from ledgermigrate.tools.taskledger import provider as provider_module
+from ledgermigrate.tools.taskledger.context import (
+    TaskledgerContext,
+    load_taskledger_context,
+)
+from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
+
+
+def _write_canonical_project(project_root: Path) -> None:
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {
+                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
+                "name": "migration-fixture",
+            },
+            "ledgers": {
+                "taskledger": {
+                    "mounts": {
+                        "data": {"storage": "external", "root": "../external-data"},
+                        "logs": {"storage": "external", "root": "../external-logs"},
+                        "runtime": {
+                            "storage": "external",
+                            "root": "../external-runtime",
+                        },
+                        "indexes": {
+                            "storage": "external",
+                            "root": "../external-indexes",
+                        },
+                    }
+                }
+            },
+        }
+    )
+    write_ledger_manifest(project_root / ".ledger" / "ledger.toml", manifest)
+
+
+def test_ledgercore_resolved_external_mounts_detect_layouts(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_canonical_project(project)
+
+    context = load_taskledger_context(project)
+
+    assert context is not None
+    assert context.project_uuid == "081c7c05-2d10-42b7-9b37-3d814c2f400a"
+    assert context.config_path == project / ".ledger" / "taskledger" / "config.toml"
+    assert context.mounts["data"] != project / ".ledger" / "taskledger" / "data"
+    assert len(set(context.mounts.values())) == 4
+    assert not (project / ".ledger" / "ledger.local.toml").exists()
+
+    context.mounts["data"].mkdir(parents=True)
+    storage = context.storage_path
+    provider = TaskledgerProvider()
+    for version, expected_status in ((6, "migration_required"), (7, "current")):
+        storage.write_text(
+            yaml.safe_dump(
+                {
+                    "storage_layout_version": version,
+                    "record_schema_version": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        detection = provider.detect(project)
+        assert detection.status == expected_status
+        assert detection.format_id == f"taskledger:layout-{version}"
+        assert detection.details["mounts"]["data"] == str(context.mounts["data"])
+        assert detection.details["storage_meta"] == str(storage)
+        plan = build_plan(provider, project)
+        assert plan.source_fingerprint.startswith("sha256:")
+        if version == 6:
+            assert plan.backup_mode == "provider"
+            assert plan.blockers
+        else:
+            assert plan.backup_mode == "engine"
+            assert plan.steps == ()
+
+
+def test_detection_retains_colocated_mount_roles(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    storage = shared / "storage.yaml"
+    storage.write_text(
+        "storage_layout_version: 6\nrecord_schema_version: 1\n",
+        encoding="utf-8",
+    )
+    context = TaskledgerContext(
+        project_root=project,
+        project_uuid="081c7c05-2d10-42b7-9b37-3d814c2f400a",
+        config_path=project / ".ledger" / "taskledger" / "config.toml",
+        mounts={name: shared for name in ("data", "logs", "runtime", "indexes")},
+        storage_path=storage,
+        storage_metadata={"storage_layout_version": 6, "record_schema_version": 1},
+        layout_version=6,
+    )
+    monkeypatch.setattr(
+        provider_module, "load_taskledger_context", lambda root: context
+    )
+
+    detection = TaskledgerProvider().detect(project)
+
+    assert detection.status == "migration_required"
+    assert detection.details["mounts"] == {
+        name: str(shared) for name in ("data", "logs", "runtime", "indexes")
+    }
+    assert detection.source_paths == (str(shared),) * 4
+
+
+def test_canonical_project_without_taskledger_registration_is_not_taskledger(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {"uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a"},
+            "ledgers": {},
+        }
+    )
+    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
+
+    assert load_taskledger_context(project) is None
+    assert TaskledgerProvider().detect(project).status == "not_found"
