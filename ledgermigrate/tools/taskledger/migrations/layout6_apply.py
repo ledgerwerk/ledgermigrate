@@ -20,7 +20,9 @@ from ....models import MigrationPlan, StepApplyResult
 from ..context import TaskledgerContext
 from .layout6_attribution import (
     ReviewedLayout6Attributions,
+    ReviewedLayout6TaskIdentityGroup,
     load_layout6_attribution_map_bytes,
+    load_layout6_task_identity_groups_bytes,
 )
 from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
 from .layout6_identity_resolution import Layout6IdentityResolver
@@ -45,6 +47,8 @@ from .layout6_primary import (
     collect_introductions,
     collect_releases,
     reconcile_duplicate_identities,
+    reviewable_task_identity_groups,
+    reviewed_task_identity_reallocations,
     rewrite_task_metadata,
     scan_layout6_tasks,
 )
@@ -174,15 +178,65 @@ def _migration_sources(
     bytes | None,
 ]:
     namespaces = _namespaces(context)
+    plan_inputs = plan.provider_data.get("plan_inputs")
+    if not isinstance(plan_inputs, dict):
+        raise ApplyError(
+            "Stored Taskledger plan inputs are invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    raw_map = plan_inputs.get("attribution_map_content")
+    raw_digest = plan_inputs.get("attribution_map_sha256")
+    content: bytes | None = None
+    if raw_map is None:
+        if raw_digest is not None:
+            raise ApplyError(
+                "Stored Taskledger attribution digest has no content.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+    elif isinstance(raw_map, str) and isinstance(raw_digest, str):
+        content = raw_map.encode("utf-8")
+        if hashlib.sha256(content).hexdigest() != raw_digest:
+            raise ApplyError(
+                "Stored Taskledger attribution content digest is invalid.",
+                code="LEDGERMIGRATE_INVALID_PLAN",
+            )
+    else:
+        raise ApplyError(
+            "Stored Taskledger attribution input is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
     completed_receipt_recovery = plan_completed_receipt_recovery(
         namespaces, context.project_uuid, project_root=context.project_root
     )
     reallocated_task_uuids = {
         item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
     }
-    inventory = scan_layout6_tasks(
+    initial_inventory = scan_layout6_tasks(
         namespaces, context.project_uuid, reallocated_task_uuids
     )
+    task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+    reviewed_task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...] = ()
+    inventory = initial_inventory
+    if content is not None:
+        reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
+            content,
+            source_label="embedded reviewed layout-6 attribution map",
+            source_fingerprint=plan.source_fingerprint,
+            task_identity_candidates=task_identity_candidates,
+        )
+        if reviewed_task_identity_groups:
+            identity_reallocations, uuid_alias_mappings = (
+                reviewed_task_identity_reallocations(
+                    initial_inventory,
+                    [decision.to_dict() for decision in reviewed_task_identity_groups],
+                )
+            )
+            inventory = scan_layout6_tasks(
+                namespaces,
+                context.project_uuid,
+                {**reallocated_task_uuids, **identity_reallocations},
+                uuid_alias_mappings,
+            )
     introductions = collect_introductions(namespaces)
     task_blockers, _, _ = reconcile_duplicate_identities(
         inventory, introductions.id_map
@@ -233,36 +287,21 @@ def _migration_sources(
     snapshot_assessment = assess_snapshots(
         namespaces, inventory.tasks, inventory.resolver, aliases
     )
-    plan_inputs = plan.provider_data.get("plan_inputs")
-    if not isinstance(plan_inputs, dict):
-        raise ApplyError(
-            "Stored Taskledger plan inputs are invalid.",
-            code="LEDGERMIGRATE_INVALID_PLAN",
-        )
-    raw_map = plan_inputs.get("attribution_map_content")
-    raw_digest = plan_inputs.get("attribution_map_sha256")
     reviewed: ReviewedLayout6Attributions | None = None
-    content: bytes | None = None
-    if raw_map is None:
-        if raw_digest is not None:
-            raise ApplyError(
-                "Stored Taskledger attribution digest has no content.",
-                code="LEDGERMIGRATE_INVALID_PLAN",
-            )
-    elif isinstance(raw_map, str) and isinstance(raw_digest, str):
-        content = raw_map.encode("utf-8")
-        if hashlib.sha256(content).hexdigest() != raw_digest:
-            raise ApplyError(
-                "Stored Taskledger attribution content digest is invalid.",
-                code="LEDGERMIGRATE_INVALID_PLAN",
-            )
+    if content is not None:
         reviewed = load_layout6_attribution_map_bytes(
             content,
             source_label="embedded reviewed layout-6 attribution map",
             source_fingerprint=plan.source_fingerprint,
             unresolved_events=event_assessment.unresolved_events,
             unresolved_snapshots=snapshot_assessment.blockers,
+            task_identity_candidates=task_identity_candidates,
         )
+        if reviewed.task_identity_groups != reviewed_task_identity_groups:
+            raise ApplyError(
+                "Reviewed task identity decisions changed during staging.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
         event_assessment = assess_events(
             namespaces, inventory.resolver, aliases, event_history, reviewed
         )
@@ -272,11 +311,6 @@ def _migration_sources(
             inventory.resolver,
             aliases,
             reviewed,
-        )
-    else:
-        raise ApplyError(
-            "Stored Taskledger attribution input is invalid.",
-            code="LEDGERMIGRATE_INVALID_PLAN",
         )
     secondary_blockers = [*event_assessment.blockers, *snapshot_assessment.blockers]
     if secondary_blockers:

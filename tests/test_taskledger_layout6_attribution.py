@@ -15,6 +15,7 @@ from ledgermigrate.tools.taskledger.migrations.layout6_attribution import (
     ReviewedLayout6Attributions,
     load_layout6_attribution_map,
     load_layout6_attribution_map_bytes,
+    load_layout6_task_identity_groups_bytes,
     render_layout6_attribution_template,
     write_layout6_attribution_template,
 )
@@ -170,7 +171,7 @@ def test_layout6_attribution_loader_rejects_unknown_fields(tmp_path: Path) -> No
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("schema_version", 2), ("schema_version", True), ("kind", "wrong")],
+    [("schema_version", 3), ("schema_version", True), ("kind", "wrong")],
 )
 def test_layout6_attribution_loader_rejects_unsupported_schema(
     tmp_path: Path,
@@ -304,12 +305,98 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
         "evt-ambiguous-2",
     ]
     assert all(row["task_uuid"] == "" for row in payload["events"])
+    assert payload["schema_version"] == 2
+    assert payload["task_identity_groups"] == []
     assert len(payload["workspace_snapshots"]) == 1
     assert payload["workspace_snapshots"][0]["task_uuid"] == ""
     assert "claim_strengths" in rendered
     assert "run-0003.md" in rendered
     assert _EVENT_HASH in rendered
     assert _SNAPSHOT_HASH in rendered
+
+
+def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+    candidates = [
+        {
+            "task_id": "task-0001",
+            "candidate_sources": [
+                {"source_ledger_ref": "feature", "task_uuid": _SECOND_UUID},
+                {"source_ledger_ref": "main", "task_uuid": _FIRST_UUID},
+            ],
+            "candidate_task_uuids": [_FIRST_UUID, _SECOND_UUID],
+            "candidates": [
+                {
+                    "source_ledger_ref": "feature",
+                    "task_uuid": _SECOND_UUID,
+                    "slug": "task-0001",
+                    "title": "task-0001",
+                    "source_path": "/feature/task.md",
+                },
+                {
+                    "source_ledger_ref": "main",
+                    "task_uuid": _FIRST_UUID,
+                    "slug": "task-0001",
+                    "title": "task-0001",
+                    "source_path": "/main/task.md",
+                },
+            ],
+        }
+    ]
+    rendered = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT,
+        _unresolved_events(),
+        _unresolved_snapshots(),
+        candidates,
+    )
+    payload = yaml.safe_load(rendered)
+    assert payload["schema_version"] == 2
+    assert payload["task_identity_groups"][0]["canonical_task_uuid"] == ""
+
+    empty_decisions = load_layout6_attribution_map_bytes(
+        rendered.encode("utf-8"),
+        source_label="template",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        unresolved_events=_unresolved_events(),
+        unresolved_snapshots=_unresolved_snapshots(),
+        task_identity_candidates=candidates,
+    )
+    assert empty_decisions.events == ()
+    assert empty_decisions.workspace_snapshots == ()
+    assert empty_decisions.task_identity_groups == ()
+    assert (
+        load_layout6_task_identity_groups_bytes(
+            rendered.encode("utf-8"),
+            source_label="template",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            task_identity_candidates=candidates,
+        )
+        == ()
+    )
+
+    payload["task_identity_groups"][0]["canonical_task_uuid"] = _FIRST_UUID
+    reviewed = yaml.safe_dump(payload).encode("utf-8")
+    loaded = load_layout6_attribution_map_bytes(
+        reviewed,
+        source_label="reviewed map",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        unresolved_events=_unresolved_events(),
+        unresolved_snapshots=_unresolved_snapshots(),
+        task_identity_candidates=candidates,
+    )
+    assert loaded.task_identity_groups[0].task_id == "task-0001"
+    assert loaded.task_identity_groups[0].canonical_task_uuid == UUID(_FIRST_UUID)
+
+    payload["task_identity_groups"][0]["candidate_sources"][0]["task_uuid"] = str(
+        uuid7()
+    )
+    with pytest.raises(PlanError) as error:
+        load_layout6_task_identity_groups_bytes(
+            yaml.safe_dump(payload).encode("utf-8"),
+            source_label="stale candidate map",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            task_identity_candidates=candidates,
+        )
+    assert error.value.code == "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
 
 
 def test_layout6_attribution_template_is_deterministic_and_read_only() -> None:

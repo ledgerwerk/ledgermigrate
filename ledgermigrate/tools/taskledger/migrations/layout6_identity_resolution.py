@@ -34,7 +34,11 @@ class TaskReferenceResolution:
 class Layout6IdentityResolver:
     """Resolve legacy aliases without promoting native display IDs to identity."""
 
-    def __init__(self, claims: tuple[AliasClaim, ...]) -> None:
+    def __init__(
+        self,
+        claims: tuple[AliasClaim, ...],
+        uuid_alias_mappings: dict[tuple[str, UUID], UUID] | None = None,
+    ) -> None:
         self.claims = tuple(
             sorted(
                 claims,
@@ -48,6 +52,7 @@ class Layout6IdentityResolver:
             )
         )
         grouped: dict[tuple[str, str], list[AliasClaim]] = {}
+        self.uuid_alias_mappings = dict(uuid_alias_mappings or {})
         for claim in self.claims:
             grouped.setdefault((claim.source_scope, claim.alias), []).append(claim)
         self._claims_by_alias = {
@@ -106,20 +111,19 @@ class Layout6IdentityResolver:
         task_uuid: str | None,
     ) -> TaskReferenceResolution:
         parsed_uuid: UUID | None = None
-        if task_uuid is None and task_id:
+        candidate_reference = task_uuid if task_uuid is not None else task_id
+        candidate_uuid: UUID | None = None
+        if candidate_reference:
             try:
-                candidate_uuid = parse_uuid7(task_id)
+                candidate_uuid = parse_uuid7(candidate_reference)
             except ValueError:
                 candidate_uuid = None
-            if candidate_uuid in self.known_uuids:
-                parsed_uuid = candidate_uuid
-        if task_uuid:
-            try:
-                candidate_uuid = parse_uuid7(task_uuid)
-            except ValueError:
-                candidate_uuid = None
-            if candidate_uuid in self.known_uuids:
-                parsed_uuid = candidate_uuid
+        if candidate_uuid is not None:
+            resolved_uuid = self.uuid_alias_mappings.get(
+                (source_scope, candidate_uuid), candidate_uuid
+            )
+            if resolved_uuid in self.known_uuids:
+                parsed_uuid = resolved_uuid
         if parsed_uuid is not None:
             if not task_id:
                 return TaskReferenceResolution(

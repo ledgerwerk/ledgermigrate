@@ -21,6 +21,7 @@ from ..context import TaskledgerContext
 from .layout6_attribution import (
     ReviewedLayout6Attributions,
     load_layout6_attribution_map_bytes,
+    load_layout6_task_identity_groups_bytes,
     render_layout6_attribution_template,
     write_layout6_attribution_template,
 )
@@ -40,6 +41,8 @@ from .layout6_primary import (
     collect_introductions,
     collect_releases,
     reconcile_duplicate_identities,
+    reviewable_task_identity_groups,
+    reviewed_task_identity_reallocations,
     scan_layout6_tasks,
     task_bundle_fingerprint,
 )
@@ -627,6 +630,7 @@ def _layout6_source_summary(
     event_identity_history: dict[str, dict[str, object]],
     control_choices: list[dict[str, object]],
     control_warnings: list[dict[str, object]],
+    task_identity_candidates: list[dict[str, object]],
 ) -> tuple[dict[str, object], list[object]]:
     alias_mapping = [
         {
@@ -659,10 +663,11 @@ def _layout6_source_summary(
         if item.get("code") == "ambiguous_workspace_snapshot_owner"
     ]
     attribution_remediation = None
-    if reviewable_events or reviewable_snapshots:
+    if reviewable_events or reviewable_snapshots or task_identity_candidates:
         attribution_remediation = {
             "event_count": len(reviewable_events),
             "workspace_snapshot_count": len(reviewable_snapshots),
+            "task_identity_group_count": len(task_identity_candidates),
             "template_command": (
                 "ledgermigrate attribution-template --tool taskledger "
                 "--project PROJECT --output PATH"
@@ -674,6 +679,7 @@ def _layout6_source_summary(
     summary: dict[str, object] = {
         "layout_version": 6,
         "source_fingerprint": source_fingerprint,
+        "reviewable_task_identity_groups": task_identity_candidates,
         "reviewed_attribution": (
             attribution_data.summary() if attribution_data is not None else None
         ),
@@ -848,9 +854,31 @@ def build_layout6_provider_plan(
     reallocated_task_uuids = {
         item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
     }
-    inventory = scan_layout6_tasks(
+    initial_inventory = scan_layout6_tasks(
         namespaces, context.project_uuid, reallocated_task_uuids
     )
+    task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+    inventory = initial_inventory
+    if attribution_map_content is not None:
+        reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
+            attribution_map_content,
+            source_label="embedded reviewed layout-6 attribution map",
+            source_fingerprint=source_fingerprint,
+            task_identity_candidates=task_identity_candidates,
+        )
+        if reviewed_task_identity_groups:
+            identity_reallocations, uuid_alias_mappings = (
+                reviewed_task_identity_reallocations(
+                    initial_inventory,
+                    [decision.to_dict() for decision in reviewed_task_identity_groups],
+                )
+            )
+            inventory = scan_layout6_tasks(
+                namespaces,
+                context.project_uuid,
+                {**reallocated_task_uuids, **identity_reallocations},
+                uuid_alias_mappings,
+            )
     blockers.extend(inventory.blockers)
     blockers.extend(
         {
@@ -935,6 +963,7 @@ def build_layout6_provider_plan(
             source_fingerprint=source_fingerprint,
             unresolved_events=event_assessment.unresolved_events,
             unresolved_snapshots=snapshot_assessment.blockers,
+            task_identity_candidates=task_identity_candidates,
         )
         secondary = _inspect_secondary_state(
             namespaces,
@@ -994,6 +1023,7 @@ def build_layout6_provider_plan(
         attribution_data=attribution_data,
         root_overlay=root_overlay,
         event_identity_history=event_history,
+        task_identity_candidates=task_identity_candidates,
         control_choices=control_choices,
         control_warnings=control_warnings,
     )
@@ -1127,11 +1157,14 @@ def write_layout6_attribution_template_for_context(
     source_fingerprint = source_data.get("source_fingerprint")
     unresolved_events = source_data.get("unresolved_events", [])
     unresolved_snapshots = source_data.get("unresolved_workspace_snapshots", [])
+    task_identity_candidates = source_data.get("reviewable_task_identity_groups", [])
     output_path = output.expanduser().resolve(strict=False)
     if not isinstance(source_fingerprint, str):
         raise PlanError("Taskledger source fingerprint is missing.")
-    if not isinstance(unresolved_events, list) or not isinstance(
-        unresolved_snapshots, list
+    if (
+        not isinstance(unresolved_events, list)
+        or not isinstance(unresolved_snapshots, list)
+        or not isinstance(task_identity_candidates, list)
     ):
         raise PlanError("Taskledger attribution evidence is invalid.")
     raw_output = output.expanduser()
@@ -1150,7 +1183,10 @@ def write_layout6_attribution_template_for_context(
                 details={"output": str(output_path), "mount": str(managed_root)},
             )
     template = render_layout6_attribution_template(
-        source_fingerprint, unresolved_events, unresolved_snapshots
+        source_fingerprint,
+        unresolved_events,
+        unresolved_snapshots,
+        task_identity_candidates,
     )
     write_layout6_attribution_template(output_path, template)
     return {
@@ -1166,4 +1202,5 @@ def write_layout6_attribution_template_for_context(
             for row in unresolved_snapshots
             if isinstance(row, dict)
         ),
+        "task_identity_group_count": len(task_identity_candidates),
     }

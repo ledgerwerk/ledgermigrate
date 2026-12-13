@@ -54,15 +54,16 @@ def _load_yaml_object_bytes(
     return data
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _KIND = "taskledger_layout6_to_layout7_attribution"
-_TOP_LEVEL_KEYS = {
+_TOP_LEVEL_KEYS_V1 = {
     "schema_version",
     "kind",
     "source_fingerprint",
     "events",
     "workspace_snapshots",
 }
+_TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
 _EVENT_KEYS = {
     "source_ledger_ref",
     "relative_path",
@@ -76,6 +77,8 @@ _SNAPSHOT_KEYS = {
     "source_sha256",
     "task_uuid",
 }
+_TASK_IDENTITY_KEYS = {"task_id", "candidate_sources", "canonical_task_uuid"}
+_CANDIDATE_SOURCE_KEYS = {"source_ledger_ref", "task_uuid"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,12 +116,30 @@ class ReviewedLayout6SnapshotAttribution:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedLayout6TaskIdentityGroup:
+    task_id: str
+    candidate_sources: tuple[tuple[str, UUID], ...]
+    canonical_task_uuid: UUID
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "task_id": self.task_id,
+            "candidate_sources": [
+                {"source_ledger_ref": source_ref, "task_uuid": str(task_uuid)}
+                for source_ref, task_uuid in self.candidate_sources
+            ],
+            "canonical_task_uuid": str(self.canonical_task_uuid),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedLayout6Attributions:
     schema_version: int
     source_fingerprint: str
     content_sha256: str
     events: tuple[ReviewedLayout6EventAttribution, ...]
     workspace_snapshots: tuple[ReviewedLayout6SnapshotAttribution, ...]
+    task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...]
 
     def summary(self) -> dict[str, object]:
         return {
@@ -127,9 +148,13 @@ class ReviewedLayout6Attributions:
             "source_fingerprint": self.source_fingerprint,
             "event_decision_count": len(self.events),
             "snapshot_decision_count": len(self.workspace_snapshots),
+            "task_identity_decision_count": len(self.task_identity_groups),
             "events": [item.to_dict() for item in self.events],
             "workspace_snapshots": [
                 item.to_dict() for item in self.workspace_snapshots
+            ],
+            "task_identity_groups": [
+                item.to_dict() for item in self.task_identity_groups
             ],
         }
 
@@ -269,6 +294,9 @@ def _load_event_decisions(
             )
         seen_event_keys.add(event_key)
         unresolved = event_index.get((source_ref, relative_path, event_id, raw_sha256))
+        raw_task_uuid = row.get("task_uuid")
+        if raw_task_uuid is None or raw_task_uuid == "":
+            continue
         if unresolved is None:
             raise layout_attribution_error(
                 "Event attribution does not match a currently unresolved event.",
@@ -279,7 +307,7 @@ def _load_event_decisions(
                     "raw_sha256": raw_sha256,
                 },
             )
-        task_uuid = _parse_uuid7(row.get("task_uuid"), "event task_uuid")
+        task_uuid = _parse_uuid7(raw_task_uuid, "event task_uuid")
         if task_uuid not in _candidate_uuids(unresolved, "event"):
             raise layout_attribution_error(
                 "Event attribution task_uuid is not a current candidate.",
@@ -327,6 +355,9 @@ def _load_snapshot_decisions(
             )
         seen_snapshot_keys.add(snapshot_key)
         unresolved = snapshot_index.get((source_ref, relative_path, source_sha256))
+        raw_task_uuid = row.get("task_uuid")
+        if raw_task_uuid is None or raw_task_uuid == "":
+            continue
         if unresolved is None:
             raise layout_attribution_error(
                 "Snapshot attribution does not match a currently unresolved snapshot.",
@@ -336,7 +367,7 @@ def _load_snapshot_decisions(
                     "source_sha256": source_sha256,
                 },
             )
-        task_uuid = _parse_uuid7(row.get("task_uuid"), "snapshot task_uuid")
+        task_uuid = _parse_uuid7(raw_task_uuid, "snapshot task_uuid")
         if task_uuid not in _candidate_uuids(unresolved, "snapshot"):
             raise layout_attribution_error(
                 "Snapshot attribution task_uuid is not a current candidate.",
@@ -357,40 +388,115 @@ def _load_snapshot_decisions(
     return snapshots
 
 
-def load_layout6_attribution_map(
-    path: Path,
-    *,
-    source_fingerprint: str,
-    unresolved_events: Sequence[dict[str, object]],
-    unresolved_snapshots: Sequence[dict[str, object]],
-) -> ReviewedLayout6Attributions:
-    if path.is_symlink() or not path.is_file():
-        raise layout_attribution_error(
-            f"Reviewed layout-6 attribution map must be a regular file: {path}."
+def _parse_task_identity_sources(
+    raw_sources: object, field: str
+) -> tuple[tuple[str, UUID], ...]:
+    if not isinstance(raw_sources, list):
+        raise layout_attribution_error(f"Attribution {field} must be a list.")
+    sources: list[tuple[str, UUID]] = []
+    for raw_source in raw_sources:
+        if (
+            not isinstance(raw_source, dict)
+            or set(raw_source) != _CANDIDATE_SOURCE_KEYS
+        ):
+            raise layout_attribution_error(
+                f"Each {field} entry must contain only source_ledger_ref and task_uuid."
+            )
+        sources.append(
+            (
+                _require_source_ref(raw_source.get("source_ledger_ref")),
+                _parse_uuid7(raw_source.get("task_uuid"), f"{field} task_uuid"),
+            )
         )
-    try:
-        contents = path.read_bytes()
-    except OSError as exc:
+    if len(set(sources)) != len(sources):
         raise layout_attribution_error(
-            f"Cannot read reviewed layout-6 attribution map {path}: {exc}."
-        ) from exc
-    return load_layout6_attribution_map_bytes(
-        contents,
-        source_label=str(path),
-        source_fingerprint=source_fingerprint,
-        unresolved_events=unresolved_events,
-        unresolved_snapshots=unresolved_snapshots,
-    )
+            f"Attribution {field} repeats a source identity."
+        )
+    return tuple(sorted(sources, key=lambda item: (item[0], item[1].int)))
 
 
-def load_layout6_attribution_map_bytes(
+def _load_task_identity_groups(
+    raw_groups: object,
+    task_identity_candidates: Sequence[dict[str, object]],
+) -> list[ReviewedLayout6TaskIdentityGroup]:
+    if not isinstance(raw_groups, list):
+        raise layout_attribution_error(
+            "Attribution task_identity_groups must be a list."
+        )
+    candidates_by_task_id: dict[str, tuple[tuple[str, UUID], ...]] = {}
+    for candidate in task_identity_candidates:
+        task_id = candidate.get("task_id")
+        if not isinstance(task_id, str):
+            raise layout_attribution_error(
+                "Current task identity candidates are malformed."
+            )
+        sources = _parse_task_identity_sources(
+            candidate.get("candidate_sources"), "current candidate_sources"
+        )
+        candidates_by_task_id[task_id] = sources
+
+    decisions: list[ReviewedLayout6TaskIdentityGroup] = []
+    seen_task_ids: set[str] = set()
+    for raw_group in raw_groups:
+        if not isinstance(raw_group, dict) or set(raw_group) != _TASK_IDENTITY_KEYS:
+            raise layout_attribution_error(
+                "Each task identity group must contain only task_id, "
+                "candidate_sources, and canonical_task_uuid."
+            )
+        task_id = raw_group.get("task_id")
+        if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:
+            raise layout_attribution_error(
+                "Attribution task identity task_id is invalid."
+            )
+        if task_id in seen_task_ids:
+            raise layout_attribution_error(
+                f"Reviewed layout-6 attribution map repeats task identity {task_id!r}."
+            )
+        seen_task_ids.add(task_id)
+        current_sources = candidates_by_task_id.get(task_id)
+        if current_sources is None:
+            raise layout_attribution_error(
+                "Task identity group does not match a current candidate group.",
+                details={"task_id": task_id},
+            )
+        sources = _parse_task_identity_sources(
+            raw_group.get("candidate_sources"), "task identity candidate_sources"
+        )
+        if sources != current_sources:
+            raise layout_attribution_error(
+                "Task identity candidates do not match the current source inventory.",
+                details={"task_id": task_id},
+            )
+        raw_canonical = raw_group.get("canonical_task_uuid")
+        if raw_canonical is None or raw_canonical == "":
+            continue
+        canonical_task_uuid = _parse_uuid7(
+            raw_canonical, "task identity canonical_task_uuid"
+        )
+        if canonical_task_uuid not in {task_uuid for _, task_uuid in sources}:
+            raise layout_attribution_error(
+                "Task identity canonical_task_uuid is not a current candidate.",
+                details={
+                    "task_id": task_id,
+                    "canonical_task_uuid": str(canonical_task_uuid),
+                },
+            )
+        decisions.append(
+            ReviewedLayout6TaskIdentityGroup(
+                task_id=task_id,
+                candidate_sources=sources,
+                canonical_task_uuid=canonical_task_uuid,
+            )
+        )
+    return sorted(decisions, key=lambda item: item.task_id)
+
+
+def _load_attribution_payload(
     contents: bytes,
     *,
     source_label: str,
     source_fingerprint: str,
-    unresolved_events: Sequence[dict[str, object]],
-    unresolved_snapshots: Sequence[dict[str, object]],
-) -> ReviewedLayout6Attributions:
+) -> tuple[dict[str, object], int]:
     try:
         payload = _load_yaml_object_bytes(
             contents, "reviewed layout-6 attribution map", source_label
@@ -399,18 +505,19 @@ def load_layout6_attribution_map_bytes(
         raise layout_attribution_error(
             f"Reviewed layout-6 attribution map is invalid YAML: {source_label}."
         ) from exc
-    if set(payload) != _TOP_LEVEL_KEYS:
-        raise layout_attribution_error(
-            "Reviewed layout-6 attribution map fields do not match its schema."
-        )
     version = payload.get("schema_version")
     if (
         not isinstance(version, int)
         or isinstance(version, bool)
-        or version != _SCHEMA_VERSION
+        or version not in {1, 2}
     ):
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map schema_version is unsupported."
+        )
+    expected_keys = _TOP_LEVEL_KEYS_V1 if version == 1 else _TOP_LEVEL_KEYS_V2
+    if set(payload) != expected_keys:
+        raise layout_attribution_error(
+            "Reviewed layout-6 attribution map fields do not match its schema."
         )
     if payload.get("kind") != _KIND:
         raise layout_attribution_error(
@@ -432,7 +539,72 @@ def load_layout6_attribution_map_bytes(
                 "map_source_fingerprint": map_fingerprint,
             },
         )
+    return payload, version
 
+
+def load_layout6_task_identity_groups_bytes(
+    contents: bytes,
+    *,
+    source_label: str,
+    source_fingerprint: str,
+    task_identity_candidates: Sequence[dict[str, object]],
+) -> tuple[ReviewedLayout6TaskIdentityGroup, ...]:
+    payload, version = _load_attribution_payload(
+        contents,
+        source_label=source_label,
+        source_fingerprint=source_fingerprint,
+    )
+    if version == 1:
+        return ()
+    return tuple(
+        _load_task_identity_groups(
+            payload.get("task_identity_groups"), task_identity_candidates
+        )
+    )
+
+
+def load_layout6_attribution_map(
+    path: Path,
+    *,
+    source_fingerprint: str,
+    unresolved_events: Sequence[dict[str, object]],
+    unresolved_snapshots: Sequence[dict[str, object]],
+    task_identity_candidates: Sequence[dict[str, object]] = (),
+) -> ReviewedLayout6Attributions:
+    if path.is_symlink() or not path.is_file():
+        raise layout_attribution_error(
+            f"Reviewed layout-6 attribution map must be a regular file: {path}."
+        )
+    try:
+        contents = path.read_bytes()
+    except OSError as exc:
+        raise layout_attribution_error(
+            f"Cannot read reviewed layout-6 attribution map {path}: {exc}."
+        ) from exc
+    return load_layout6_attribution_map_bytes(
+        contents,
+        source_label=str(path),
+        source_fingerprint=source_fingerprint,
+        unresolved_events=unresolved_events,
+        unresolved_snapshots=unresolved_snapshots,
+        task_identity_candidates=task_identity_candidates,
+    )
+
+
+def load_layout6_attribution_map_bytes(
+    contents: bytes,
+    *,
+    source_label: str,
+    source_fingerprint: str,
+    unresolved_events: Sequence[dict[str, object]],
+    unresolved_snapshots: Sequence[dict[str, object]],
+    task_identity_candidates: Sequence[dict[str, object]] = (),
+) -> ReviewedLayout6Attributions:
+    payload, version = _load_attribution_payload(
+        contents,
+        source_label=source_label,
+        source_fingerprint=source_fingerprint,
+    )
     raw_events = payload.get("events")
     raw_snapshots = payload.get("workspace_snapshots")
     if not isinstance(raw_events, list) or not isinstance(raw_snapshots, list):
@@ -443,8 +615,15 @@ def load_layout6_attribution_map_bytes(
     snapshot_index = _unresolved_snapshot_index(unresolved_snapshots)
     events = _load_event_decisions(raw_events, event_index)
     snapshots = _load_snapshot_decisions(raw_snapshots, snapshot_index)
+    task_identity_groups = (
+        _load_task_identity_groups(
+            payload.get("task_identity_groups"), task_identity_candidates
+        )
+        if version == 2
+        else []
+    )
     return ReviewedLayout6Attributions(
-        schema_version=_SCHEMA_VERSION,
+        schema_version=version,
         source_fingerprint=source_fingerprint,
         content_sha256=hashlib.sha256(contents).hexdigest(),
         events=tuple(
@@ -468,6 +647,7 @@ def load_layout6_attribution_map_bytes(
                 ),
             )
         ),
+        task_identity_groups=tuple(task_identity_groups),
     )
 
 
@@ -479,19 +659,70 @@ def _yaml_string(value: object) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
+def _render_task_identity_groups(
+    task_identity_candidates: Sequence[dict[str, object]],
+) -> list[str]:
+    groups = sorted(
+        task_identity_candidates,
+        key=lambda group: _comment(group.get("task_id")),
+    )
+    if not groups:
+        return ["  []"]
+    lines: list[str] = []
+    for group in groups:
+        lines.extend(
+            [
+                f"  - task_id: {_yaml_string(group.get('task_id', ''))}",
+                "    candidate_sources:",
+            ]
+        )
+        sources = group.get("candidate_sources")
+        if isinstance(sources, list):
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                source_ref = _yaml_string(source.get("source_ledger_ref", ""))
+                source_uuid = _yaml_string(source.get("task_uuid", ""))
+                lines.extend(
+                    [
+                        f"      - source_ledger_ref: {source_ref}",
+                        f"        task_uuid: {source_uuid}",
+                    ]
+                )
+        lines.append('    canonical_task_uuid: ""')
+        lines.append("    # candidate task records:")
+        candidates = group.get("candidates")
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                lines.append(
+                    "    # - source: "
+                    f"{_comment(candidate.get('source_ledger_ref'))}; task_uuid: "
+                    f"{_comment(candidate.get('task_uuid'))}; slug: "
+                    f"{_comment(candidate.get('slug'))}; title: "
+                    f"{_comment(candidate.get('title'))}; path: "
+                    f"{_comment(candidate.get('source_path'))}"
+                )
+    return lines
+
+
 def render_layout6_attribution_template(
     source_fingerprint: str,
     unresolved_events: Sequence[dict[str, object]],
     unresolved_snapshots: Sequence[dict[str, object]],
+    task_identity_candidates: Sequence[dict[str, object]] = (),
 ) -> str:
     if not _is_source_fingerprint(source_fingerprint):
         raise layout_attribution_error("Source fingerprint is invalid.")
     lines = [
-        "schema_version: 1",
+        "schema_version: 2",
         f"kind: {_yaml_string(_KIND)}",
         f"source_fingerprint: {_yaml_string(source_fingerprint)}",
-        "events:",
+        "task_identity_groups:",
     ]
+    lines.extend(_render_task_identity_groups(task_identity_candidates))
+    lines.append("events:")
     events = sorted(
         (
             row

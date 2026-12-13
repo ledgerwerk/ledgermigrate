@@ -75,9 +75,21 @@ def _context(
     return context
 
 
-def _write_task(context: TaskledgerContext, task_id: str = "task-0001") -> str:
+def _write_task(
+    context: TaskledgerContext,
+    task_id: str = "task-0001",
+    *,
+    ledger_ref: str = "main",
+) -> str:
     task_uuid = str(uuid7())
-    path = context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid / "task.md"
+    path = (
+        context.mounts["data"]
+        / "ledgers"
+        / ledger_ref
+        / "tasks"
+        / task_uuid
+        / "task.md"
+    )
     path.parent.mkdir(parents=True)
     path.write_text(
         "---\n"
@@ -92,6 +104,49 @@ def _write_task(context: TaskledgerContext, task_id: str = "task-0001") -> str:
         encoding="utf-8",
     )
     return task_uuid
+
+
+def _write_task_event(
+    context: TaskledgerContext,
+    ledger_ref: str,
+    event_id: str,
+    task_uuid: str | None = None,
+) -> Path:
+    path = (
+        context.mounts["logs"] / "ledgers" / ledger_ref / "events" / "2026-11-13.ndjson"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    event = {
+        "schema_version": 1,
+        "object_type": "event",
+        "file_version": "v2",
+        "event_id": event_id,
+        "ts": "2026-11-13T04:05:06+00:00",
+        "event": "task.updated",
+        "task_id": "task-0001",
+        "actor": {"actor_type": "agent", "actor_name": "test"},
+        "harness": None,
+        "data": {},
+    }
+    if task_uuid is not None:
+        event["task_uuid"] = task_uuid
+    path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _review_task_identity_template(
+    context: TaskledgerContext,
+    provider: TaskledgerProvider,
+    tmp_path: Path,
+    canonical_task_uuid: str,
+) -> tuple[dict[str, object], Path]:
+    template_path = tmp_path / "identity-template.yaml"
+    result = provider.write_attribution_template(context.project_root, template_path)
+    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+    template["task_identity_groups"][0]["canonical_task_uuid"] = canonical_task_uuid
+    reviewed_path = tmp_path / "reviewed-identity-map.yaml"
+    reviewed_path.write_text(yaml.safe_dump(template), encoding="utf-8")
+    return result, reviewed_path
 
 
 def test_layout6_plan_is_deterministic_and_read_only(
@@ -300,6 +355,93 @@ def test_attribution_template_is_written_outside_mounts(
             context.project_root, dangling_output
         )
     assert linked_output.value.code == "TASKLEDGER_ATTRIBUTION_TEMPLATE_SYMLINK"
+
+
+def test_reviewed_cross_namespace_task_identity_merge_deduplicates_equal_history(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    canonical_task_uuid = _write_task(context, "task-0001")
+    feature_task_uuid = _write_task(context, "task-0001", ledger_ref="feature")
+    _write_task_event(context, "main", "evt-cross-namespace-1")
+    _write_task_event(
+        context,
+        "feature",
+        "evt-cross-namespace-1",
+        task_uuid=feature_task_uuid,
+    )
+    provider = TaskledgerProvider()
+
+    blocked = build_plan(provider, context.project_root)
+    assert any(
+        item["code"] == "duplicate_event_id"
+        for item in blocked.provider_data["migration_plan"]["blockers"]
+    )
+
+    template_result, reviewed_path = _review_task_identity_template(
+        context, provider, tmp_path, canonical_task_uuid
+    )
+    assert template_result["task_identity_group_count"] == 1
+    reviewed = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    migration_plan = reviewed.provider_data["migration_plan"]
+    source = migration_plan["source"]
+    assert migration_plan["blockers"] == []
+    assert source["reviewed_attribution"]["task_identity_decision_count"] == 1
+    assert any(
+        item["event_id"] == "evt-cross-namespace-1"
+        for item in source["event_deduplications"]
+    )
+    assert any(
+        item["kind"] == "task_bundle" for item in source["task_bundle_deduplications"]
+    )
+
+    applied = apply_plan(provider, reviewed)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert len(list((context.mounts["data"] / "tasks").iterdir())) == 1
+    migrated_events = context.mounts["logs"] / "events" / "2026-11-13.ndjson"
+    event_rows = migrated_events.read_text(encoding="utf-8").splitlines()
+    assert len(event_rows) == 1
+    assert json.loads(event_rows[0])["event_id"] == "evt-cross-namespace-1"
+
+
+def test_reviewed_task_identity_merge_keeps_divergent_bundles_blocked(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    canonical_task_uuid = _write_task(context, "task-0001")
+    feature_uuid = _write_task(context, "task-0001", ledger_ref="feature")
+    feature_task = (
+        context.mounts["data"]
+        / "ledgers"
+        / "feature"
+        / "tasks"
+        / feature_uuid
+        / "task.md"
+    )
+    feature_task.write_text(
+        feature_task.read_text(encoding="utf-8") + "Divergent content.\n",
+        encoding="utf-8",
+    )
+    _write_task_event(context, "main", "evt-divergent-namespace-1")
+    _write_task_event(context, "feature", "evt-divergent-namespace-1")
+    provider = TaskledgerProvider()
+    _template_result, reviewed_path = _review_task_identity_template(
+        context, provider, tmp_path, canonical_task_uuid
+    )
+
+    reviewed = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    blockers = reviewed.provider_data["migration_plan"]["blockers"]
+    assert any(blocker["code"] == "divergent_task_uuid" for blocker in blockers)
+    assert not any(blocker["code"] == "duplicate_event_id" for blocker in blockers)
 
 
 def test_reviewed_event_attribution_template_is_exact_and_source_bound(

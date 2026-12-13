@@ -176,6 +176,36 @@ def test_duplicate_task_bundles_dedupe_only_when_semantically_equal(
     assert blockers[0]["code"] == "divergent_task_uuid"
 
 
+def test_duplicate_task_bundles_normalize_unquoted_yaml_timestamps(
+    tmp_path: Path,
+) -> None:
+    main = _namespace(tmp_path, "main")
+    feature = _namespace(tmp_path, "feature")
+    task_uuid = uuid7()
+    main_task = _write_task(main, task_uuid, task_id="task-0001")
+    feature_task = _write_task(feature, task_uuid, task_id="task-0001")
+    change = (
+        "---\n"
+        "schema_version: 1\n"
+        "object_type: change\n"
+        "change_id: change-0001\n"
+        "task_id: task-0001\n"
+        "timestamp: 2026-06-13T08:12:11Z\n"
+        "---\n"
+        "Updated the task.\n"
+    )
+    for task_path in (main_task, feature_task):
+        changes = task_path.parent / "changes"
+        changes.mkdir()
+        (changes / "change-0001.md").write_text(change, encoding="utf-8")
+
+    inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+    blockers, deduplications, _ = reconcile_duplicate_identities(inventory, {})
+
+    assert blockers == []
+    assert deduplications[0]["kind"] == "task_bundle"
+
+
 def test_introductions_deduplicate_semantically_and_block_same_scope_conflicts(
     tmp_path: Path,
 ) -> None:

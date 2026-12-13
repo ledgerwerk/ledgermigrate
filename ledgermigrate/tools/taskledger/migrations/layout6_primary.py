@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from uuid import UUID
 
@@ -94,8 +95,18 @@ class Layout6ReleaseAssessment:
 
 
 def _json_hash(value: object) -> str:
+    def normalize_date(value: object) -> str:
+        if isinstance(value, date):
+            return value.isoformat()
+        raise TypeError(f"Unsupported JSON value: {type(value).__name__}.")
+
     return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=normalize_date,
+        ).encode("utf-8")
     ).hexdigest()
 
 
@@ -399,6 +410,7 @@ def scan_layout6_tasks(
     namespaces: tuple[Layout6Namespace, ...],
     project_uuid: str,
     reallocated_task_uuids: dict[Path, UUID] | None = None,
+    uuid_alias_mappings: dict[tuple[str, UUID], UUID] | None = None,
 ) -> Layout6PrimaryInventory:
     identities: list[Layout6IdentitySource] = []
     tasks: list[Layout6TaskSource] = []
@@ -415,7 +427,7 @@ def scan_layout6_tasks(
         identities.extend(namespace_identities)
         tasks.extend(namespace_tasks)
 
-    resolver = Layout6IdentityResolver(tuple(claims))
+    resolver = Layout6IdentityResolver(tuple(claims), uuid_alias_mappings)
     ordered_uuids = sorted(
         {identity.task_uuid for identity in identities}, key=lambda item: item.int
     )
@@ -433,6 +445,98 @@ def scan_layout6_tasks(
         project_aliases=project_aliases,
         blockers=tuple(blockers),
     )
+
+
+def reviewable_task_identity_groups(
+    inventory: Layout6PrimaryInventory,
+) -> list[dict[str, object]]:
+    tasks_by_id: dict[str, list[Layout6TaskSource]] = {}
+    for task in inventory.tasks:
+        tasks_by_id.setdefault(task.task_id, []).append(task)
+
+    groups: list[dict[str, object]] = []
+    for task_id, tasks in sorted(tasks_by_id.items()):
+        tasks = sorted(
+            tasks,
+            key=lambda item: (item.namespace.ref, item.task_uuid.int, str(item.path)),
+        )
+        source_counts: dict[str, int] = {}
+        for task in tasks:
+            source_counts[task.namespace.ref] = (
+                source_counts.get(task.namespace.ref, 0) + 1
+            )
+        candidate_uuids = {task.task_uuid for task in tasks}
+        if (
+            len(source_counts) < 2
+            or any(count != 1 for count in source_counts.values())
+            or len(candidate_uuids) < 2
+        ):
+            continue
+        groups.append(
+            {
+                "task_id": task_id,
+                "candidate_sources": [
+                    {
+                        "source_ledger_ref": task.namespace.ref,
+                        "task_uuid": str(task.task_uuid),
+                    }
+                    for task in tasks
+                ],
+                "candidate_task_uuids": sorted(
+                    str(task_uuid) for task_uuid in candidate_uuids
+                ),
+                "candidates": [
+                    {
+                        "source_ledger_ref": task.namespace.ref,
+                        "task_uuid": str(task.task_uuid),
+                        "slug": task.metadata.get("slug"),
+                        "title": task.metadata.get("title"),
+                        "source_path": str(task.path),
+                    }
+                    for task in tasks
+                ],
+            }
+        )
+    return groups
+
+
+def reviewed_task_identity_reallocations(
+    inventory: Layout6PrimaryInventory,
+    decisions: list[dict[str, object]],
+) -> tuple[dict[Path, UUID], dict[tuple[str, UUID], UUID]]:
+    reallocated: dict[Path, UUID] = {}
+    uuid_alias_mappings: dict[tuple[str, UUID], UUID] = {}
+    for decision in decisions:
+        task_id = decision.get("task_id")
+        raw_canonical = decision.get("canonical_task_uuid")
+        raw_sources = decision.get("candidate_sources")
+        if (
+            not isinstance(task_id, str)
+            or not isinstance(raw_canonical, str)
+            or not isinstance(raw_sources, list)
+        ):
+            raise TypeError("Reviewed task identity decision is malformed.")
+        canonical_task_uuid = parse_uuid7(raw_canonical)
+        sources: set[tuple[str, UUID]] = set()
+        for source in raw_sources:
+            if not isinstance(source, dict):
+                raise TypeError("Reviewed task identity source is malformed.")
+            source_ref = source.get("source_ledger_ref")
+            source_uuid = source.get("task_uuid")
+            if not isinstance(source_ref, str) or not isinstance(source_uuid, str):
+                raise TypeError("Reviewed task identity source is malformed.")
+            sources.add((source_ref, parse_uuid7(source_uuid)))
+        matched_sources: set[tuple[str, UUID]] = set()
+        for task in inventory.tasks:
+            source_key = (task.namespace.ref, task.task_uuid)
+            if task.task_id == task_id and source_key in sources:
+                matched_sources.add(source_key)
+                if task.task_uuid != canonical_task_uuid:
+                    reallocated[task.path] = canonical_task_uuid
+                    uuid_alias_mappings[source_key] = canonical_task_uuid
+        if matched_sources != sources:
+            raise TypeError("Reviewed task identity sources changed during planning.")
+    return reallocated, uuid_alias_mappings
 
 
 _RELATIONSHIP_FIELDS = {
