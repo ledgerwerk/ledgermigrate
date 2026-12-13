@@ -1,0 +1,1624 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import subprocess
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import tomlkit
+import yaml
+from filelock import FileLock
+from ledgercore import parse_uuid7
+from ledgercore.atomic import atomic_write_text
+from ledgercore.frontmatter import read_front_matter_document, render_front_matter_text
+
+from ....errors import ApplyError, PlanError
+from ....models import MigrationContext, ProviderPlanResult, StepApplyResult
+from ..context import (
+    TaskledgerContext,
+    fingerprint_mounts,
+    load_taskledger_context,
+)
+from .layout6_mount_topology import (
+    backup_physical_mount_groups,
+    discover_physical_mount_groups,
+)
+
+_JOURNAL_RELATIVE_PATH = Path("migrations/taskledger-layout5-to-layout6.json")
+_UUID7_EPOCH_MS = 946_684_800_000
+_UUID7_RANDOM_BITS = 74
+_GAP_CREATED_AT = "2000-01-01T00:00:00+00:00"
+_GAP_REASON = "unrecorded legacy allocation slot preserved during migration"
+_RELATION_FIELDS = (
+    "parent_task_id",
+    "boundary_task_id",
+    "required_task_id",
+    "previous_task_id",
+    "related_task_id",
+    "task_id",
+)
+
+
+def _legacy_task_number(value: object) -> int | None:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"task-(\d{4,})", value)
+    if match is None:
+        return None
+    number = int(match.group(1))
+    return number if number > 0 and value == f"task-{number:04d}" else None
+
+
+def _deterministic_legacy_task_uuid(
+    *, project_uuid: str, ledger_ref: str, legacy_task_id: str, created_at: str
+) -> str:
+    number = _legacy_task_number(legacy_task_id)
+    if number is None or not ledger_ref.strip() or not created_at.strip():
+        raise ValueError(f"Invalid legacy task identity: {legacy_task_id!r}.")
+    project = str(UUID(project_uuid))
+    timestamp_ms = _UUID7_EPOCH_MS + number
+    if timestamp_ms >= 1 << 48:
+        raise ValueError("Legacy task number exceeds UUIDv7 timestamp capacity.")
+    seed = f"{project}\0{ledger_ref}\0{legacy_task_id}\0{created_at}".encode()
+    entropy = int.from_bytes(hashlib.sha256(seed).digest(), "big") & (
+        (1 << _UUID7_RANDOM_BITS) - 1
+    )
+    rand_a = entropy >> 62
+    rand_b = entropy & ((1 << 62) - 1)
+    value = (timestamp_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
+    return str(parse_uuid7(UUID(int=value)))
+
+
+def _timestamp(value: object) -> str:
+    if isinstance(value, date):
+        result = value.isoformat()
+    elif isinstance(value, str):
+        result = value
+    else:
+        raise TypeError("Task created_at is missing or invalid.")
+    if not result.strip():
+        raise ValueError("Task created_at is missing or invalid.")
+    return result
+
+
+def _tree_sha256(root: Path, replacements: dict[Path, bytes] | None = None) -> str:
+    digest = hashlib.sha256()
+    for path in (root, *sorted(root.rglob("*"))):
+        if path.is_symlink():
+            raise ValueError(f"Task bundle contains a symlink: {path}.")
+        relative = "." if path == root else path.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        if path.is_dir():
+            digest.update(b"DIR\0")
+        elif path.is_file():
+            digest.update(b"FILE\0")
+            digest.update(
+                replacements[path]
+                if replacements is not None and path in replacements
+                else path.read_bytes()
+            )
+        else:
+            raise ValueError(f"Unsupported task bundle entry: {path}.")
+    return digest.hexdigest()
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    document = tomlkit.parse(path.read_text(encoding="utf-8"))
+    return dict(document)
+
+
+def _tombstone_text(
+    task_uuid: str, legacy_task_id: str, reason: str, created_at: str
+) -> str:
+    values = (task_uuid, legacy_task_id, reason, created_at)
+    return (
+        "schema_version = 2\n"
+        'object_type = "task_identity_tombstone"\n'
+        f"task_uuid = {json.dumps(values[0], ensure_ascii=False)}\n"
+        f"legacy_task_id = {json.dumps(values[1], ensure_ascii=False)}\n"
+        f"reason = {json.dumps(values[2], ensure_ascii=False)}\n"
+        f"created_at = {json.dumps(values[3], ensure_ascii=False)}\n"
+    )
+
+
+def _relation_uuid(
+    metadata: dict[str, Any],
+    field: str,
+    live_identities: dict[str, str],
+    source_path: Path,
+    blockers: list[dict[str, Any]],
+) -> None:
+    uuid_field = f"{field.removesuffix('_id')}_uuid"
+    legacy_id = metadata.get(field)
+    stored_uuid = metadata.get(uuid_field)
+    if legacy_id is None and stored_uuid is None:
+        return
+    if legacy_id is not None:
+        if not isinstance(legacy_id, str) or legacy_id not in live_identities:
+            blockers.append(
+                {
+                    "code": "unresolved_task_relation",
+                    "path": str(source_path),
+                    "field": field,
+                    "task_id": legacy_id,
+                }
+            )
+            return
+        expected_uuid = live_identities[legacy_id]
+        if stored_uuid is not None and stored_uuid != expected_uuid:
+            blockers.append(
+                {
+                    "code": "conflicting_task_relation_identity",
+                    "path": str(source_path),
+                    "field": uuid_field,
+                    "task_id": legacy_id,
+                    "task_uuid": stored_uuid,
+                    "expected_task_uuid": expected_uuid,
+                }
+            )
+            return
+        metadata[uuid_field] = expected_uuid
+        return
+    for candidate_id, candidate_uuid in live_identities.items():
+        if candidate_uuid == stored_uuid:
+            metadata[field] = candidate_id
+            return
+    blockers.append(
+        {
+            "code": "unresolved_task_relation_uuid",
+            "path": str(source_path),
+            "field": uuid_field,
+            "task_uuid": stored_uuid,
+        }
+    )
+
+
+def _relation_update(
+    path: Path,
+    source_relative_path: str,
+    target_relative_path: str,
+    metadata: dict[str, Any],
+    body: str,
+) -> dict[str, str] | None:
+    original = path.read_bytes()
+    updated = render_front_matter_text(metadata, body).encode("utf-8")
+    if original == updated:
+        return None
+    return {
+        "source_path": source_relative_path,
+        "path": target_relative_path,
+        "original_contents_base64": base64.b64encode(original).decode("ascii"),
+        "updated_contents_base64": base64.b64encode(updated).decode("ascii"),
+    }
+
+
+def _rewrite_task_relations(
+    ledger_dir: Path,
+    task_renames: list[dict[str, Any]],
+    live_identities: dict[str, str],
+    blockers: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    updates: list[dict[str, str]] = []
+    for rename in task_renames:
+        old_id = str(rename["legacy_task_id"])
+        source_dir = ledger_dir / str(rename["old"])
+        target_dir = ledger_dir / str(rename["new"])
+        task_path = source_dir / "task.md"
+        if not task_path.is_file():
+            continue
+        metadata, body = read_front_matter_document(task_path)
+        task_metadata = dict(metadata)
+        for field in _RELATION_FIELDS[:-1]:
+            _relation_uuid(task_metadata, field, live_identities, task_path, blockers)
+        update = _relation_update(
+            task_path,
+            task_path.relative_to(ledger_dir).as_posix(),
+            (target_dir / "task.md").relative_to(ledger_dir).as_posix(),
+            task_metadata,
+            body,
+        )
+        if update is not None:
+            updates.append(update)
+
+        requirements_dir = source_dir / "requirements"
+        if not requirements_dir.is_dir():
+            continue
+        for requirement_path in sorted(requirements_dir.glob("req-*.md")):
+            if requirement_path.is_symlink() or not requirement_path.is_file():
+                blockers.append(
+                    {"code": "invalid_requirement_path", "path": str(requirement_path)}
+                )
+                continue
+            requirement_metadata, requirement_body = read_front_matter_document(
+                requirement_path
+            )
+            updated_requirement = dict(requirement_metadata)
+            owner_id = updated_requirement.get("parent_task_id") or old_id
+            if not isinstance(owner_id, str) or owner_id not in live_identities:
+                blockers.append(
+                    {
+                        "code": "unresolved_requirement_owner",
+                        "path": str(requirement_path),
+                        "task_id": owner_id,
+                    }
+                )
+            else:
+                owner_uuid = live_identities[str(owner_id)]
+                stored_owner_uuid = updated_requirement.get("parent_task_uuid")
+                if stored_owner_uuid is not None and stored_owner_uuid != owner_uuid:
+                    blockers.append(
+                        {
+                            "code": "conflicting_task_relation_identity",
+                            "path": str(requirement_path),
+                            "field": "parent_task_uuid",
+                            "task_id": owner_id,
+                            "task_uuid": stored_owner_uuid,
+                            "expected_task_uuid": owner_uuid,
+                        }
+                    )
+                updated_requirement["parent_task_id"] = str(owner_id)
+                updated_requirement["parent_task_uuid"] = owner_uuid
+
+            target_id = updated_requirement.get("required_task_id")
+            if target_id is None:
+                target_id = updated_requirement.get("task_id")
+            if target_id is None:
+                if (
+                    updated_requirement.get("required_task_uuid") is None
+                    and updated_requirement.get("task_uuid") is None
+                ):
+                    blockers.append(
+                        {
+                            "code": "missing_requirement_target",
+                            "path": str(requirement_path),
+                        }
+                    )
+                _relation_uuid(
+                    updated_requirement,
+                    "required_task_id",
+                    live_identities,
+                    requirement_path,
+                    blockers,
+                )
+                _relation_uuid(
+                    updated_requirement,
+                    "task_id",
+                    live_identities,
+                    requirement_path,
+                    blockers,
+                )
+            elif not isinstance(target_id, str) or target_id not in live_identities:
+                blockers.append(
+                    {
+                        "code": "unresolved_task_relation",
+                        "path": str(requirement_path),
+                        "field": "required_task_id",
+                        "task_id": target_id,
+                    }
+                )
+            else:
+                target_uuid = live_identities[target_id]
+                for uuid_field in ("task_uuid", "required_task_uuid"):
+                    stored_uuid = updated_requirement.get(uuid_field)
+                    if stored_uuid is not None and stored_uuid != target_uuid:
+                        blockers.append(
+                            {
+                                "code": "conflicting_task_relation_identity",
+                                "path": str(requirement_path),
+                                "field": uuid_field,
+                                "task_id": target_id,
+                                "task_uuid": stored_uuid,
+                                "expected_task_uuid": target_uuid,
+                            }
+                        )
+                updated_requirement["task_id"] = target_id
+                updated_requirement["required_task_id"] = target_id
+                updated_requirement["task_uuid"] = target_uuid
+                updated_requirement["required_task_uuid"] = target_uuid
+            for field in ("boundary_task_id", "previous_task_id", "related_task_id"):
+                _relation_uuid(
+                    updated_requirement,
+                    field,
+                    live_identities,
+                    requirement_path,
+                    blockers,
+                )
+            relative = (
+                target_dir / requirement_path.relative_to(source_dir)
+            ).relative_to(ledger_dir)
+            update = _relation_update(
+                requirement_path,
+                requirement_path.relative_to(ledger_dir).as_posix(),
+                relative.as_posix(),
+                updated_requirement,
+                requirement_body,
+            )
+            if update is not None:
+                updates.append(update)
+    return updates
+
+
+def _plan_task_renames(
+    context: TaskledgerContext,
+    ledger_ref: str,
+    ledger_dir: Path,
+    blockers: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    tasks_dir = ledger_dir / "tasks"
+    if tasks_dir.is_symlink() or (tasks_dir.exists() and not tasks_dir.is_dir()):
+        blockers.append({"code": "invalid_tasks_path", "path": str(tasks_dir)})
+        return [], {}
+    entries = (
+        sorted(tasks_dir.iterdir(), key=lambda item: item.name)
+        if tasks_dir.exists()
+        else []
+    )
+    numeric_dirs: list[Path] = []
+    uuid_dirs: list[Path] = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            blockers.append({"code": "invalid_task_directory", "path": str(entry)})
+            continue
+        if _legacy_task_number(entry.name) is not None:
+            numeric_dirs.append(entry)
+            continue
+        try:
+            parsed_uuid = parse_uuid7(entry.name)
+        except ValueError:
+            blockers.append({"code": "unknown_task_directory", "path": str(entry)})
+            continue
+        if str(parsed_uuid) != entry.name:
+            blockers.append(
+                {"code": "noncanonical_task_uuid_directory", "path": str(entry)}
+            )
+        else:
+            uuid_dirs.append(entry)
+    if numeric_dirs and uuid_dirs:
+        blockers.append(
+            {
+                "code": "mixed_task_directories_without_migration_journal",
+                "ledger_ref": ledger_ref,
+                "path": str(tasks_dir),
+            }
+        )
+    elif uuid_dirs and not numeric_dirs:
+        blockers.append(
+            {
+                "code": "uuid_task_directories_without_migration_journal",
+                "ledger_ref": ledger_ref,
+                "path": str(tasks_dir),
+            }
+        )
+
+    task_renames: list[dict[str, Any]] = []
+    live_identities: dict[str, str] = {}
+    used_uuids: set[str] = set()
+    for source in numeric_dirs:
+        legacy_id = source.name
+        task_path = source / "task.md"
+        created_at = "legacy-reservation"
+        if task_path.exists():
+            if task_path.is_symlink() or not task_path.is_file():
+                blockers.append({"code": "invalid_task_record", "path": str(task_path)})
+                continue
+            try:
+                metadata, _body = read_front_matter_document(task_path)
+                if (
+                    metadata.get("object_type") != "task"
+                    or metadata.get("id") != legacy_id
+                ):
+                    raise ValueError("Task identity does not match its directory.")
+                created_at = _timestamp(metadata.get("created_at"))
+                task_uuid = _deterministic_legacy_task_uuid(
+                    project_uuid=context.project_uuid,
+                    ledger_ref=ledger_ref,
+                    legacy_task_id=legacy_id,
+                    created_at=created_at,
+                )
+                tree_digest = _tree_sha256(source)
+            except (OSError, ValueError, TypeError) as exc:
+                blockers.append(
+                    {
+                        "code": "invalid_task_record",
+                        "path": str(task_path),
+                        "message": str(exc),
+                    }
+                )
+                continue
+        else:
+            task_uuid = _deterministic_legacy_task_uuid(
+                project_uuid=context.project_uuid,
+                ledger_ref=ledger_ref,
+                legacy_task_id=legacy_id,
+                created_at=created_at,
+            )
+            try:
+                tree_digest = _tree_sha256(source)
+            except (OSError, ValueError) as exc:
+                blockers.append(
+                    {
+                        "code": "invalid_task_directory",
+                        "path": str(source),
+                        "message": str(exc),
+                    }
+                )
+                continue
+        destination = tasks_dir / task_uuid
+        if legacy_id in live_identities or task_uuid in used_uuids:
+            blockers.append(
+                {
+                    "code": "duplicate_task_identity",
+                    "ledger_ref": ledger_ref,
+                    "task_id": legacy_id,
+                }
+            )
+            continue
+        if destination.exists() or destination.is_symlink():
+            blockers.append(
+                {"code": "task_uuid_destination_exists", "path": str(destination)}
+            )
+            continue
+        live_identities[legacy_id] = task_uuid
+        used_uuids.add(task_uuid)
+        task_renames.append(
+            {
+                "old": (Path("tasks") / source.name).as_posix(),
+                "new": (Path("tasks") / task_uuid).as_posix(),
+                "legacy_task_id": legacy_id,
+                "task_uuid": task_uuid,
+                "created_at": created_at,
+                "source_tree_sha256": tree_digest,
+            }
+        )
+    return task_renames, live_identities
+
+
+def _plan_tombstone_renames(
+    context: TaskledgerContext,
+    ledger_ref: str,
+    ledger_dir: Path,
+    live_identities: dict[str, str],
+    used_uuids: set[str],
+    blockers: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    tombstones_dir = ledger_dir / "tombstones"
+    existing_ids = set(live_identities)
+    if tombstones_dir.is_symlink() or (
+        tombstones_dir.exists() and not tombstones_dir.is_dir()
+    ):
+        blockers.append(
+            {"code": "invalid_tombstones_path", "path": str(tombstones_dir)}
+        )
+        return [], existing_ids
+    if not tombstones_dir.exists():
+        return [], existing_ids
+
+    tombstone_renames: list[dict[str, Any]] = []
+    for source in sorted(tombstones_dir.iterdir(), key=lambda item: item.name):
+        if source.is_symlink() or not source.is_file() or source.suffix != ".toml":
+            blockers.append({"code": "invalid_legacy_tombstone", "path": str(source)})
+            continue
+        legacy_id = source.stem
+        if _legacy_task_number(legacy_id) is None:
+            blockers.append(
+                {"code": "unexpected_tombstone_identity", "path": str(source)}
+            )
+            continue
+        try:
+            document = _read_toml(source)
+            if (
+                document.get("schema_version") != 1
+                or document.get("object_type") != "task_id_tombstone"
+                or document.get("id") != legacy_id
+                or not isinstance(document.get("reason"), str)
+                or not isinstance(document.get("created_at"), str)
+            ):
+                raise ValueError("Legacy task tombstone has invalid schema.")
+            task_uuid = _deterministic_legacy_task_uuid(
+                project_uuid=context.project_uuid,
+                ledger_ref=ledger_ref,
+                legacy_task_id=legacy_id,
+                created_at=document["created_at"],
+            )
+            original = source.read_bytes()
+            destination = tombstones_dir / f"{task_uuid}.toml"
+            if legacy_id in existing_ids or task_uuid in used_uuids:
+                raise ValueError("Duplicate legacy task allocation.")
+            if destination.exists() or destination.is_symlink():
+                raise ValueError("UUID tombstone destination already exists.")
+            existing_ids.add(legacy_id)
+            used_uuids.add(task_uuid)
+            target_text = _tombstone_text(
+                task_uuid, legacy_id, document["reason"], document["created_at"]
+            )
+            tombstone_renames.append(
+                {
+                    "old": (Path("tombstones") / source.name).as_posix(),
+                    "new": (Path("tombstones") / destination.name).as_posix(),
+                    "legacy_task_id": legacy_id,
+                    "task_uuid": task_uuid,
+                    "original_contents_base64": base64.b64encode(original).decode(
+                        "ascii"
+                    ),
+                    "target_contents_base64": base64.b64encode(
+                        target_text.encode("utf-8")
+                    ).decode("ascii"),
+                }
+            )
+        except (OSError, ValueError, TypeError, tomlkit.exceptions.ParseError) as exc:
+            blockers.append(
+                {
+                    "code": "invalid_legacy_tombstone",
+                    "path": str(source),
+                    "message": str(exc),
+                }
+            )
+    return tombstone_renames, existing_ids
+
+
+def _plan_gap_reservations(
+    context: TaskledgerContext,
+    ledger_ref: str,
+    ledger_dir: Path,
+    existing_ids: set[str],
+    used_uuids: set[str],
+    blockers: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    numbers = {int(task_id[5:]) for task_id in existing_ids}
+    if not numbers:
+        return []
+    highest = max(numbers)
+    if highest - len(numbers) > 10_000:
+        blockers.append(
+            {"code": "legacy_allocation_gaps_exceed_limit", "ledger_ref": ledger_ref}
+        )
+        return []
+
+    tombstones_dir = ledger_dir / "tombstones"
+    reservations: list[dict[str, str]] = []
+    for number in range(1, highest + 1):
+        legacy_id = f"task-{number:04d}"
+        if legacy_id in existing_ids:
+            continue
+        task_uuid = _deterministic_legacy_task_uuid(
+            project_uuid=context.project_uuid,
+            ledger_ref=ledger_ref,
+            legacy_task_id=legacy_id,
+            created_at=_GAP_CREATED_AT,
+        )
+        destination = tombstones_dir / f"{task_uuid}.toml"
+        if task_uuid in used_uuids or destination.exists() or destination.is_symlink():
+            blockers.append(
+                {
+                    "code": "legacy_gap_uuid_collision",
+                    "ledger_ref": ledger_ref,
+                    "task_id": legacy_id,
+                }
+            )
+            continue
+        used_uuids.add(task_uuid)
+        existing_ids.add(legacy_id)
+        content = _tombstone_text(task_uuid, legacy_id, _GAP_REASON, _GAP_CREATED_AT)
+        reservations.append(
+            {
+                "new": (Path("tombstones") / destination.name).as_posix(),
+                "legacy_task_id": legacy_id,
+                "task_uuid": task_uuid,
+                "target_contents_base64": base64.b64encode(
+                    content.encode("utf-8")
+                ).decode("ascii"),
+            }
+        )
+    return reservations
+
+
+def _plan_ledger(
+    context: TaskledgerContext,
+    ledger_ref: str,
+    ledger_relative: str,
+    blockers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    ledger_dir = context.mounts["data"] / ledger_relative
+    blockers.extend(_task_bundle_lock_blockers(ledger_dir, ledger_ref))
+    task_renames, live_identities = _plan_task_renames(
+        context, ledger_ref, ledger_dir, blockers
+    )
+    used_uuids = set(live_identities.values())
+    tombstone_renames, existing_ids = _plan_tombstone_renames(
+        context, ledger_ref, ledger_dir, live_identities, used_uuids, blockers
+    )
+    reservations = _plan_gap_reservations(
+        context, ledger_ref, ledger_dir, existing_ids, used_uuids, blockers
+    )
+    try:
+        relation_updates = _rewrite_task_relations(
+            ledger_dir, task_renames, live_identities, blockers
+        )
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        blockers.append(
+            {
+                "code": "invalid_task_relation",
+                "ledger_ref": ledger_ref,
+                "message": str(exc),
+            }
+        )
+        relation_updates = []
+    return {
+        "ledger_ref": ledger_ref,
+        "ledger_relative_path": ledger_relative,
+        "task_renames": task_renames,
+        "tombstone_renames": tombstone_renames,
+        "reservation_creates": reservations,
+        "relation_updates": relation_updates,
+    }
+
+
+def _build_migration_plan(
+    context: TaskledgerContext, *, source_layout_version: int
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    blockers: list[dict[str, Any]] = []
+    blockers.extend(_git_conflict_blockers(context.project_root))
+    data_root = context.mounts["data"]
+    ledgers_root = data_root / "ledgers"
+    ledger_plans: list[dict[str, Any]] = []
+    if ledgers_root.is_symlink():
+        blockers.append({"code": "symlink_ledger_root", "path": str(ledgers_root)})
+    elif ledgers_root.exists():
+        for ledger_dir in sorted(ledgers_root.iterdir(), key=lambda item: item.name):
+            if ledger_dir.is_symlink() or not ledger_dir.is_dir():
+                blockers.append(
+                    {"code": "invalid_ledger_directory", "path": str(ledger_dir)}
+                )
+                continue
+            ledger_relative = (Path("ledgers") / ledger_dir.name).as_posix()
+            ledger_plans.append(
+                _plan_ledger(context, ledger_dir.name, ledger_relative, blockers)
+            )
+
+    storage_path = context.storage_path
+    try:
+        original_storage = storage_path.read_bytes()
+        storage_document = yaml.safe_load(original_storage)
+        if (
+            not isinstance(storage_document, dict)
+            or storage_document.get("storage_layout_version") != source_layout_version
+        ):
+            raise ValueError(
+                f"Taskledger storage metadata is not layout {source_layout_version}."
+            )
+        updated_storage = dict(storage_document)
+        updated_storage["storage_layout_version"] = 6
+        target_storage = yaml.safe_dump(
+            updated_storage, sort_keys=False, allow_unicode=True
+        ).encode("utf-8")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        blockers.append(
+            {
+                "code": "invalid_storage_metadata",
+                "path": str(storage_path),
+                "message": str(exc),
+            }
+        )
+        original_storage = b""
+        target_storage = b""
+
+    plan = {
+        "schema_version": 1,
+        "project_uuid": context.project_uuid,
+        "storage_path": "storage.yaml",
+        "source_layout_version": source_layout_version,
+        "storage_source_base64": base64.b64encode(original_storage).decode("ascii"),
+        "storage_target_base64": base64.b64encode(target_storage).decode("ascii"),
+        "ledgers": ledger_plans,
+    }
+    return plan, blockers
+
+
+def _journal_path(context: TaskledgerContext) -> Path:
+    return context.mounts["data"] / _JOURNAL_RELATIVE_PATH
+
+
+def _read_journal(context: TaskledgerContext) -> dict[str, Any] | None:
+    path = _journal_path(context)
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise PlanError(
+            f"Taskledger layout-5 migration journal is unsafe: {path}.",
+            code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+        )
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PlanError(
+            f"Taskledger layout-5 migration journal is unreadable: {path}.",
+            code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+        ) from exc
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise PlanError(
+            f"Taskledger layout-5 migration journal is invalid: {path}.",
+            code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+        )
+    return value
+
+
+def _journal_text(value: dict[str, Any]) -> str:
+    return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _write_journal(context: TaskledgerContext, journal: dict[str, Any]) -> None:
+    path = _journal_path(context)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, _journal_text(journal))
+
+
+def _resume_provider_result(journal: dict[str, Any]) -> ProviderPlanResult | None:
+    if journal.get("status") == "rolled_back":
+        return None
+    raw = journal.get("provider_plan")
+    if not isinstance(raw, dict):
+        raise PlanError(
+            "Interrupted Taskledger layout-5 migration has no original plan.",
+            code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+        )
+    fingerprint = raw.get("source_fingerprint")
+    provider_data = raw.get("provider_data")
+    blockers = raw.get("blockers", [])
+    warnings = raw.get("warnings", [])
+    if (
+        not isinstance(fingerprint, str)
+        or not isinstance(provider_data, dict)
+        or not isinstance(blockers, list)
+        or not isinstance(warnings, list)
+    ):
+        raise PlanError(
+            "Interrupted Taskledger layout-5 migration has invalid plan state.",
+            code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+        )
+    return ProviderPlanResult(
+        source_fingerprint=fingerprint,
+        blockers=tuple(item for item in blockers if isinstance(item, dict)),
+        warnings=tuple(item for item in warnings if isinstance(item, str)),
+        provider_data=provider_data,
+        backup_mode="provider",
+    )
+
+
+def _active_lock_blockers(index_root: Path) -> list[dict[str, Any]]:
+    blockers: list[dict[str, Any]] = []
+    if not index_root.exists():
+        return blockers
+    for path in sorted(index_root.rglob("active_locks.json")):
+        if path.is_symlink():
+            blockers.append({"code": "symlink_active_lock_index", "path": str(path)})
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
+            continue
+        if isinstance(value, list):
+            active = bool(value)
+        elif isinstance(value, dict):
+            active = bool(value.get("locks", value))
+        else:
+            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
+            continue
+        if active:
+            blockers.append({"code": "active_or_unverified_locks", "path": str(path)})
+    return blockers
+
+
+def _task_bundle_lock_blockers(
+    ledger_dir: Path, ledger_ref: str
+) -> list[dict[str, Any]]:
+    tasks_root = ledger_dir / "tasks"
+    if not tasks_root.is_dir() or tasks_root.is_symlink():
+        return []
+    blockers: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+    for path in sorted(tasks_root.glob("*/lock.yaml")):
+        if path.is_symlink():
+            blockers.append(
+                {
+                    "code": "invalid_task_lock",
+                    "ledger_ref": ledger_ref,
+                    "path": str(path),
+                }
+            )
+            continue
+        try:
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            blockers.append(
+                {
+                    "code": "invalid_task_lock",
+                    "ledger_ref": ledger_ref,
+                    "path": str(path),
+                }
+            )
+            continue
+        if not isinstance(document, dict) or document.get("object_type") != "lock":
+            blockers.append(
+                {
+                    "code": "invalid_task_lock",
+                    "ledger_ref": ledger_ref,
+                    "path": str(path),
+                }
+            )
+            continue
+        schema_version = document.get("schema_version")
+        required_strings = (
+            "lock_id",
+            "task_id",
+            "stage",
+            "run_id",
+            "created_at",
+            "reason",
+        )
+        holder = document.get("holder")
+        if (
+            not isinstance(schema_version, int)
+            or schema_version > 1
+            or any(
+                not isinstance(document.get(key), str) or not document[key]
+                for key in required_strings
+            )
+            or not isinstance(holder, dict)
+        ):
+            blockers.append(
+                {
+                    "code": "invalid_task_lock",
+                    "ledger_ref": ledger_ref,
+                    "path": str(path),
+                }
+            )
+            continue
+        expires_at = document.get("expires_at")
+        if expires_at is not None:
+            if not isinstance(expires_at, str):
+                blockers.append(
+                    {
+                        "code": "invalid_task_lock",
+                        "ledger_ref": ledger_ref,
+                        "path": str(path),
+                    }
+                )
+                continue
+            try:
+                expiration = datetime.fromisoformat(expires_at)
+            except ValueError:
+                blockers.append(
+                    {
+                        "code": "invalid_task_lock",
+                        "ledger_ref": ledger_ref,
+                        "path": str(path),
+                    }
+                )
+                continue
+            if expiration.tzinfo is None:
+                blockers.append(
+                    {
+                        "code": "invalid_task_lock",
+                        "ledger_ref": ledger_ref,
+                        "path": str(path),
+                    }
+                )
+                continue
+            if expiration <= now:
+                continue
+        blockers.append(
+            {"code": "active_task_lock", "ledger_ref": ledger_ref, "path": str(path)}
+        )
+    return blockers
+
+
+def _git_conflict_blockers(project_root: Path) -> list[dict[str, Any]]:
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        return []
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=U"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return [
+            {
+                "code": "git_conflict_probe_failed",
+                "path": str(project_root),
+                "message": str(exc),
+            }
+        ]
+    if result.returncode != 0:
+        return [
+            {
+                "code": "git_conflict_probe_failed",
+                "path": str(project_root),
+                "message": result.stderr.strip(),
+            }
+        ]
+    conflicts = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not conflicts:
+        return []
+    return [
+        {
+            "code": "unresolved_git_conflicts",
+            "path": str(project_root),
+            "paths": conflicts,
+        }
+    ]
+
+
+def build_layout5_provider_plan(
+    context: TaskledgerContext, *, expected_layout_version: int = 5
+) -> ProviderPlanResult:
+    if (
+        expected_layout_version not in (4, 5)
+        or context.layout_version != expected_layout_version
+    ):
+        raise PlanError(
+            "Taskledger UUID migration planning received an unexpected layout.",
+            code="TASKLEDGER_LAYOUT5_SOURCE_INVALID",
+            details={
+                "expected_layout_version": expected_layout_version,
+                "layout_version": context.layout_version,
+            },
+        )
+    journal = _read_journal(context)
+    if journal is not None:
+        resumed = _resume_provider_result(journal)
+        if resumed is not None:
+            return resumed
+    layout_plan, blockers = _build_migration_plan(
+        context, source_layout_version=expected_layout_version
+    )
+    groups, topology_blockers = discover_physical_mount_groups(
+        tuple(context.mounts.items())
+    )
+    blockers.extend(topology_blockers)
+    for group in groups:
+        if group.root.is_symlink():
+            blockers.append({"code": "symlink_source", "path": str(group.root)})
+        if group.root.exists():
+            for path in group.root.rglob("*"):
+                if path.is_symlink():
+                    blockers.append({"code": "symlink_source", "path": str(path)})
+    lock_root = context.mounts["runtime"] / "locks"
+    if lock_root.exists() and any(lock_root.rglob("*")):
+        blockers.append({"code": "active_or_unverified_locks", "path": str(lock_root)})
+    blockers.extend(_active_lock_blockers(context.mounts["indexes"]))
+    provider_data = {
+        "ledger_project_uuid": context.project_uuid,
+        "mounts": {name: str(path) for name, path in context.mounts.items()},
+        "storage_meta": str(context.storage_path),
+        "layout5_migration_plan": layout_plan,
+    }
+    return ProviderPlanResult(
+        source_fingerprint=fingerprint_mounts(context.mounts),
+        blockers=tuple(blockers),
+        provider_data=provider_data,
+        backup_mode="provider",
+    )
+
+
+def _decode_base64(value: object, label: str) -> bytes:
+    if not isinstance(value, str):
+        raise ApplyError(
+            f"Taskledger layout-5 migration plan has invalid {label}.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ApplyError(
+            f"Taskledger layout-5 migration plan has invalid {label}.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        ) from exc
+
+
+def _safe_ledger_path(ledger_dir: Path, relative: object) -> Path:
+    if not isinstance(relative, str):
+        raise ApplyError(
+            "Taskledger layout-5 migration plan contains an invalid relative path.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    relative_path = Path(relative)
+    if (
+        relative_path.is_absolute()
+        or not relative_path.parts
+        or ".." in relative_path.parts
+    ):
+        raise ApplyError(
+            "Taskledger layout-5 migration plan contains an unsafe relative path.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+            details={"path": relative},
+        )
+    current = ledger_dir
+    if current.is_symlink():
+        raise ApplyError(
+            f"Taskledger ledger path is a symlink: {current}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    for part in relative_path.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ApplyError(
+                f"Taskledger migration path contains a symlink: {current}.",
+                code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+            )
+    return current
+
+
+def _apply_rename(ledger_dir: Path, item: dict[str, Any]) -> None:
+    source = _safe_ledger_path(ledger_dir, item.get("old"))
+    destination = _safe_ledger_path(ledger_dir, item.get("new"))
+    source_exists = source.exists() or source.is_symlink()
+    destination_exists = destination.exists() or destination.is_symlink()
+    if source_exists and destination_exists:
+        raise ApplyError(
+            f"Taskledger task migration found both paths: {source}, {destination}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    actual = source if source_exists else destination
+    if actual.is_symlink() or not actual.is_dir():
+        raise ApplyError(
+            f"Taskledger task bundle is missing or unsafe: {actual}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    if source_exists:
+        try:
+            source_digest = _tree_sha256(source)
+        except (OSError, ValueError) as exc:
+            raise ApplyError(
+                f"Taskledger task bundle changed after planning: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            ) from exc
+        if source_digest != item.get("source_tree_sha256"):
+            raise ApplyError(
+                f"Taskledger task bundle changed after planning: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(destination)
+
+
+def _apply_tombstone_rename(ledger_dir: Path, item: dict[str, Any]) -> None:
+    source = _safe_ledger_path(ledger_dir, item.get("old"))
+    destination = _safe_ledger_path(ledger_dir, item.get("new"))
+    original = _decode_base64(item.get("original_contents_base64"), "tombstone backup")
+    target = _decode_base64(item.get("target_contents_base64"), "tombstone target")
+    source_exists = source.exists()
+    destination_exists = destination.exists()
+    if (source_exists and not source.is_file()) or (
+        destination_exists and not destination.is_file()
+    ):
+        raise ApplyError(
+            "Taskledger tombstone path is not a regular file.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    if source_exists and destination_exists:
+        if source.read_bytes() != original or destination.read_bytes() != target:
+            raise ApplyError(
+                "Taskledger tombstone paths conflict during recovery.",
+                code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+            )
+        source.unlink()
+        return
+    if source_exists:
+        if source.read_bytes() != original:
+            raise ApplyError(
+                f"Taskledger tombstone changed after planning: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(destination, target.decode("utf-8"))
+        source.unlink()
+    elif not destination.is_file() or destination.read_bytes() != target:
+        raise ApplyError(
+            f"Taskledger tombstone migration destination is missing or changed: "
+            f"{destination}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+
+
+def _apply_reservation(ledger_dir: Path, item: dict[str, Any]) -> None:
+    destination = _safe_ledger_path(ledger_dir, item.get("new"))
+    target = _decode_base64(item.get("target_contents_base64"), "reservation target")
+    if destination.exists():
+        if not destination.is_file() or destination.read_bytes() != target:
+            raise ApplyError(
+                f"Taskledger allocation reservation conflicts with {destination}.",
+                code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+            )
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(destination, target.decode("utf-8"))
+
+
+def _apply_relation_update(ledger_dir: Path, item: dict[str, Any]) -> None:
+    path = _safe_ledger_path(ledger_dir, item.get("path"))
+    original = _decode_base64(item.get("original_contents_base64"), "relation backup")
+    updated = _decode_base64(item.get("updated_contents_base64"), "relation target")
+    if path.is_symlink() or not path.is_file():
+        raise ApplyError(
+            f"Taskledger relation source is missing or unsafe: {path}.",
+            code="TASKLEDGER_LAYOUT5_RELATION_INVALID",
+        )
+    current = path.read_bytes()
+    if current == updated:
+        return
+    if current != original:
+        raise ApplyError(
+            f"Taskledger relation source changed after planning: {path}.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"path": str(path)},
+        )
+    atomic_write_text(path, updated.decode("utf-8"))
+
+
+def _update_storage_metadata(context: TaskledgerContext, plan: dict[str, Any]) -> None:
+    path = context.storage_path
+    original = _decode_base64(plan.get("storage_source_base64"), "storage backup")
+    target = _decode_base64(plan.get("storage_target_base64"), "storage target")
+    if path.is_symlink() or not path.is_file():
+        raise ApplyError(
+            f"Taskledger storage metadata is missing or unsafe: {path}.",
+            code="TASKLEDGER_LAYOUT5_STORAGE_INVALID",
+        )
+    current = path.read_bytes()
+    if current == target:
+        return
+    if current != original:
+        raise ApplyError(
+            "Taskledger storage metadata changed after planning.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"path": str(path)},
+        )
+    atomic_write_text(path, target.decode("utf-8"))
+
+
+def _apply_plan_operations(
+    context: TaskledgerContext,
+    plan: dict[str, Any],
+    journal: dict[str, Any],
+) -> None:
+    ledgers = plan.get("ledgers")
+    if not isinstance(ledgers, list):
+        raise ApplyError(
+            "Taskledger layout-5 migration plan has invalid ledgers.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    for ledger in ledgers:
+        if not isinstance(ledger, dict):
+            raise ApplyError(
+                "Taskledger layout-5 migration plan has an invalid ledger.",
+                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+            )
+        ledger_dir = _safe_ledger_path(
+            context.mounts["data"], ledger.get("ledger_relative_path")
+        )
+        for key, operation in (
+            ("task_renames", _apply_rename),
+            ("tombstone_renames", _apply_tombstone_rename),
+            ("reservation_creates", _apply_reservation),
+            ("relation_updates", _apply_relation_update),
+        ):
+            entries = ledger.get(key)
+            if not isinstance(entries, list):
+                raise ApplyError(
+                    f"Taskledger layout-5 migration plan field {key!r} is invalid.",
+                    code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+                )
+            for index, item in enumerate(entries):
+                if not isinstance(item, dict):
+                    raise ApplyError(
+                        f"Taskledger layout-5 migration plan entry "
+                        f"{key}[{index}] is invalid.",
+                        code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+                    )
+                operation(ledger_dir, item)
+                journal["last_operation"] = {
+                    "ledger_ref": ledger.get("ledger_ref"),
+                    "kind": key,
+                    "index": index,
+                }
+                _write_journal(context, journal)
+    _update_storage_metadata(context, plan)
+    journal["last_operation"] = {"kind": "storage_metadata"}
+    _write_journal(context, journal)
+
+
+def _migration_entries(ledger: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    entries = ledger.get(key, [])
+    if not isinstance(entries, list) or not all(
+        isinstance(item, dict) for item in entries
+    ):
+        raise ApplyError(
+            f"Taskledger layout-5 migration plan field {key!r} is invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    return entries
+
+
+def _validate_task_renames(
+    ledger_dir: Path,
+    renames: list[dict[str, Any]],
+    relations: list[dict[str, Any]],
+) -> None:
+    for item in renames:
+        source = _safe_ledger_path(ledger_dir, item.get("old"))
+        destination = _safe_ledger_path(ledger_dir, item.get("new"))
+        source_exists = source.exists()
+        destination_exists = destination.exists()
+        if source_exists == destination_exists:
+            raise ApplyError(
+                "Taskledger task paths are ambiguous during recovery.",
+                code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+                details={"source": str(source), "destination": str(destination)},
+            )
+        actual = source if source_exists else destination
+        replacements: dict[Path, bytes] = {}
+        for relation in relations:
+            relation_source = _safe_ledger_path(ledger_dir, relation.get("source_path"))
+            relation_target = _safe_ledger_path(ledger_dir, relation.get("path"))
+            relation_path = relation_source if source_exists else relation_target
+            try:
+                relation_path.relative_to(actual)
+            except ValueError:
+                continue
+            original = _decode_base64(
+                relation.get("original_contents_base64"), "relation backup"
+            )
+            updated = _decode_base64(
+                relation.get("updated_contents_base64"), "relation target"
+            )
+            allowed = {original} if source_exists else {original, updated}
+            if not relation_path.is_file() or relation_path.read_bytes() not in allowed:
+                raise ApplyError(
+                    f"Taskledger relation source changed after planning: "
+                    f"{relation_path}.",
+                    code="LEDGERMIGRATE_STALE_PLAN",
+                )
+            replacements[relation_path] = original
+        try:
+            actual_digest = _tree_sha256(actual, replacements)
+        except (OSError, ValueError) as exc:
+            raise ApplyError(
+                f"Taskledger task bundle changed after planning: {actual}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            ) from exc
+        if not actual.is_dir() or actual_digest != item.get("source_tree_sha256"):
+            raise ApplyError(
+                f"Taskledger task bundle changed after planning: {actual}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+
+
+def _validate_tombstone_renames(
+    ledger_dir: Path, tombstones: list[dict[str, Any]]
+) -> None:
+    for item in tombstones:
+        source = _safe_ledger_path(ledger_dir, item.get("old"))
+        destination = _safe_ledger_path(ledger_dir, item.get("new"))
+        source_exists = source.exists()
+        destination_exists = destination.exists()
+        original = _decode_base64(
+            item.get("original_contents_base64"), "tombstone backup"
+        )
+        target = _decode_base64(item.get("target_contents_base64"), "tombstone target")
+        if not source_exists and not destination_exists:
+            raise ApplyError(
+                "Taskledger tombstone paths are missing during recovery.",
+                code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+            )
+        if source_exists and destination_exists:
+            if (
+                not source.is_file()
+                or not destination.is_file()
+                or source.read_bytes() != original
+                or destination.read_bytes() != target
+            ):
+                raise ApplyError(
+                    "Taskledger tombstone paths conflict during recovery.",
+                    code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+                )
+            continue
+        actual = source if source_exists else destination
+        expected = original if source_exists else target
+        if not actual.is_file() or actual.read_bytes() != expected:
+            raise ApplyError(
+                f"Taskledger tombstone changed after planning: {actual}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+
+
+def _validate_reservations(
+    ledger_dir: Path, reservations: list[dict[str, Any]]
+) -> None:
+    for item in reservations:
+        destination = _safe_ledger_path(ledger_dir, item.get("new"))
+        if destination.exists():
+            target = _decode_base64(
+                item.get("target_contents_base64"), "reservation target"
+            )
+            if not destination.is_file() or destination.read_bytes() != target:
+                raise ApplyError(
+                    f"Taskledger allocation reservation changed after planning: "
+                    f"{destination}.",
+                    code="LEDGERMIGRATE_STALE_PLAN",
+                )
+
+
+def _validate_relation_updates(
+    ledger_dir: Path, relations: list[dict[str, Any]]
+) -> None:
+    for item in relations:
+        source = _safe_ledger_path(ledger_dir, item.get("source_path"))
+        destination = _safe_ledger_path(ledger_dir, item.get("path"))
+        original = _decode_base64(
+            item.get("original_contents_base64"), "relation backup"
+        )
+        updated = _decode_base64(item.get("updated_contents_base64"), "relation target")
+        candidates = ((source, {original}), (destination, {original, updated}))
+        if not any(
+            path.is_file() and path.read_bytes() in allowed
+            for path, allowed in candidates
+        ):
+            raise ApplyError(
+                f"Taskledger relation source changed after planning: {destination}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+
+
+def _validate_storage_state(context: TaskledgerContext, plan: dict[str, Any]) -> None:
+    source = _decode_base64(plan.get("storage_source_base64"), "storage backup")
+    target = _decode_base64(plan.get("storage_target_base64"), "storage target")
+    if context.storage_path.is_symlink() or not context.storage_path.is_file():
+        raise ApplyError(
+            f"Taskledger storage metadata is missing or unsafe: "
+            f"{context.storage_path}.",
+            code="TASKLEDGER_LAYOUT5_STORAGE_INVALID",
+        )
+    if context.storage_path.read_bytes() not in {source, target}:
+        raise ApplyError(
+            "Taskledger storage metadata changed after planning.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"path": str(context.storage_path)},
+        )
+
+
+def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) -> None:
+    ledgers = plan.get("ledgers")
+    if not isinstance(ledgers, list) or not all(
+        isinstance(ledger, dict) for ledger in ledgers
+    ):
+        raise ApplyError(
+            "Taskledger layout-5 migration plan has invalid ledgers.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    for ledger in ledgers:
+        ledger_dir = _safe_ledger_path(
+            context.mounts["data"], ledger.get("ledger_relative_path")
+        )
+        renames = _migration_entries(ledger, "task_renames")
+        tombstones = _migration_entries(ledger, "tombstone_renames")
+        reservations = _migration_entries(ledger, "reservation_creates")
+        relations = _migration_entries(ledger, "relation_updates")
+        _validate_task_renames(ledger_dir, renames, relations)
+        _validate_tombstone_renames(ledger_dir, tombstones)
+        _validate_reservations(ledger_dir, reservations)
+        _validate_relation_updates(ledger_dir, relations)
+    _validate_storage_state(context, plan)
+
+
+def apply_layout5_to_layout6(context: MigrationContext) -> StepApplyResult:
+    raw_mounts = context.plan.provider_data.get("mounts")
+    if not isinstance(raw_mounts, dict) or not isinstance(raw_mounts.get("data"), str):
+        raise ApplyError(
+            "Taskledger layout-5 migration data mount is invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    data_mount = Path(raw_mounts["data"])
+    lock_path = data_mount.with_name(f"{data_mount.name}.layout5-to-layout6.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(lock_path)):
+        return _apply_layout5_to_layout6_locked(context)
+
+
+def _apply_layout5_to_layout6_locked(context: MigrationContext) -> StepApplyResult:
+    provider_data = context.plan.provider_data
+    plan = provider_data.get("layout5_migration_plan")
+    raw_mounts = provider_data.get("mounts")
+    if not isinstance(plan, dict) or not isinstance(raw_mounts, dict):
+        raise ApplyError(
+            "Taskledger layout-5 migration plan is incomplete.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    if set(raw_mounts) != {"data", "logs", "runtime", "indexes"} or not all(
+        isinstance(value, str) for value in raw_mounts.values()
+    ):
+        raise ApplyError(
+            "Taskledger layout-5 migration mounts are invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    taskledger_context = load_taskledger_context(context.project_root)
+    if (
+        taskledger_context is None
+        or taskledger_context.project_uuid != provider_data.get("ledger_project_uuid")
+        or {name: str(path) for name, path in taskledger_context.mounts.items()}
+        != raw_mounts
+        or str(taskledger_context.storage_path) != provider_data.get("storage_meta")
+    ):
+        raise ApplyError(
+            "Taskledger project mounts changed after layout-5 planning.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    journal_path = _journal_path(taskledger_context)
+    prior = _read_journal(taskledger_context)
+    if prior is not None and prior.get("status") == "rolled_back":
+        prior = None
+
+    if prior is None:
+        if (
+            fingerprint_mounts(taskledger_context.mounts)
+            != context.plan.source_fingerprint
+        ):
+            raise ApplyError(
+                "Taskledger sources changed before layout-5 migration began.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        git_blockers = _git_conflict_blockers(taskledger_context.project_root)
+        if git_blockers:
+            raise ApplyError(
+                "Git merge state changed after layout-5 planning.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"blockers": git_blockers},
+            )
+        groups, blockers = discover_physical_mount_groups(
+            tuple(taskledger_context.mounts.items())
+        )
+        if blockers:
+            raise ApplyError(
+                "Taskledger physical mount topology changed after planning.",
+                code="TASKLEDGER_LAYOUT5_MOUNT_INVALID",
+                details={"blockers": blockers},
+            )
+        try:
+            backup_paths, physical_backups = backup_physical_mount_groups(
+                groups, context.plan.source_fingerprint
+            )
+        except PlanError as exc:
+            raise ApplyError(str(exc), code=exc.code, details=exc.details) from exc
+        if (
+            fingerprint_mounts(taskledger_context.mounts)
+            != context.plan.source_fingerprint
+        ):
+            raise ApplyError(
+                "Taskledger sources changed after backup and before "
+                "layout-5 migration.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"backup_paths": backup_paths},
+            )
+        journal: dict[str, Any] = {
+            "schema_version": 1,
+            "object_type": "taskledger_layout5_to_layout6",
+            "plan_id": context.plan.plan_id,
+            "source_fingerprint": context.plan.source_fingerprint,
+            "status": "prepared",
+            "provider_plan": {
+                "source_fingerprint": context.plan.source_fingerprint,
+                "provider_data": context.plan.provider_data,
+                "blockers": list(context.plan.blockers),
+                "warnings": list(context.plan.warnings),
+            },
+            "migration_plan": plan,
+            "backup_paths": backup_paths,
+            "physical_backups": physical_backups,
+            "last_operation": None,
+        }
+        _write_journal(taskledger_context, journal)
+    else:
+        if (
+            prior.get("plan_id") != context.plan.plan_id
+            or prior.get("migration_plan") != plan
+        ):
+            raise ApplyError(
+                "A different Taskledger layout-5 migration journal is active.",
+                code="TASKLEDGER_LAYOUT5_JOURNAL_CONFLICT",
+                details={"journal": str(journal_path)},
+            )
+        journal = prior
+        raw_backups = journal.get("backup_paths")
+        raw_physical_backups = journal.get("physical_backups")
+        if not isinstance(raw_backups, dict) or not isinstance(
+            raw_physical_backups, list
+        ):
+            raise ApplyError(
+                "Taskledger layout-5 migration journal has invalid backup state.",
+                code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+            )
+        backup_paths = {str(key): str(value) for key, value in raw_backups.items()}
+        physical_backups = raw_physical_backups
+        if journal.get("status") not in {
+            "prepared",
+            "in_progress",
+            "interrupted",
+            "complete",
+        }:
+            raise ApplyError(
+                "Taskledger layout-5 migration journal has an unsupported status.",
+                code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+            )
+        for entry in physical_backups:
+            if (
+                not isinstance(entry, dict)
+                or not Path(str(entry.get("backup", ""))).exists()
+            ):
+                raise ApplyError(
+                    "Taskledger layout-5 migration backup is missing.",
+                    code="TASKLEDGER_LAYOUT5_BACKUP_MISSING",
+                    details={"journal": str(journal_path)},
+                )
+        _validate_resume_state(taskledger_context, plan)
+        if journal.get("status") == "complete":
+            return StepApplyResult(
+                status="already_applied",
+                backup_paths=tuple(dict.fromkeys(backup_paths.values())),
+                provider_receipt_path=str(journal_path),
+                details={"recovered": True, "physical_backups": physical_backups},
+            )
+
+    journal["status"] = "in_progress"
+    _write_journal(taskledger_context, journal)
+    try:
+        _apply_plan_operations(taskledger_context, plan, journal)
+        journal["status"] = "complete"
+        _write_journal(taskledger_context, journal)
+    except (OSError, ValueError, TypeError, KeyError, ApplyError) as exc:
+        journal["status"] = "interrupted"
+        journal["last_error"] = str(exc)
+        _write_journal(taskledger_context, journal)
+        if isinstance(exc, ApplyError):
+            details = {**exc.details, "backup_paths": list(backup_paths.values())}
+            raise ApplyError(
+                str(exc), code=exc.code, details=details, remediation=exc.remediation
+            ) from exc
+        raise ApplyError(
+            f"Taskledger layout-5 migration was interrupted: {exc}.",
+            code="TASKLEDGER_LAYOUT5_MIGRATION_INTERRUPTED",
+            details={
+                "backup_paths": list(backup_paths.values()),
+                "journal": str(journal_path),
+            },
+        ) from exc
+    return StepApplyResult(
+        status="applied",
+        backup_paths=tuple(dict.fromkeys(backup_paths.values())),
+        provider_receipt_path=str(journal_path),
+        details={
+            "source_layout_version": plan.get("source_layout_version"),
+            "target_layout_version": 6,
+            "physical_backups": physical_backups,
+            "journal": str(journal_path),
+            "recovered": prior is not None,
+        },
+    )

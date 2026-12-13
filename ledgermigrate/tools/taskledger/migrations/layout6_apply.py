@@ -68,6 +68,55 @@ def _json_text(value: object) -> str:
     return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
+_LAYOUT7_JOURNAL_DIR = "_recovery/taskledger-layout6-to-layout7"
+
+
+def _layout7_journal_path(context: TaskledgerContext, plan: MigrationPlan) -> Path:
+    return context.config_path.parent / _LAYOUT7_JOURNAL_DIR / f"{plan.plan_id}.json"
+
+
+def _write_layout7_journal(
+    context: TaskledgerContext, plan: MigrationPlan, journal: dict[str, Any]
+) -> None:
+    path = _layout7_journal_path(context, plan)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, _json_text(journal))
+
+
+def _update_layout7_journal(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    *,
+    status: str,
+    **updates: Any,
+) -> None:
+    path = _layout7_journal_path(context, plan)
+    if path.is_symlink() or not path.is_file():
+        raise ApplyError(
+            f"Taskledger migration journal is missing or unsafe: {path}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApplyError(
+            f"Taskledger migration journal is unreadable: {path}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        ) from exc
+    if (
+        not isinstance(journal, dict)
+        or journal.get("plan_id") != plan.plan_id
+        or journal.get("source_fingerprint") != plan.source_fingerprint
+    ):
+        raise ApplyError(
+            f"Taskledger migration journal conflicts with this plan: {path}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    journal.update(updates)
+    journal["status"] = status
+    _write_layout7_journal(context, plan, journal)
+
+
 def _mount_groups(context: TaskledgerContext) -> tuple[PhysicalMountGroup, ...]:
     groups, blockers = discover_physical_mount_groups(
         tuple(
@@ -1346,6 +1395,44 @@ def _publish_layout7_roots(
             details={"backup_paths": backup_paths, "reason": str(exc)},
         ) from exc
     managed_replacements = _managed_replacements(plan_data)
+    target = plan_data.get("target")
+    deletions = target.get("managed_deletions") if isinstance(target, dict) else None
+    if not isinstance(deletions, list) or not all(
+        isinstance(path, str) for path in deletions
+    ):
+        raise ApplyError(
+            "Taskledger managed deletion evidence is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    source = plan_data.get("source")
+    raw_uuids = source.get("live_task_uuids") if isinstance(source, dict) else None
+    if not isinstance(raw_uuids, list) or not all(
+        isinstance(item, str) for item in raw_uuids
+    ):
+        raise ApplyError(
+            "Taskledger plan lacks the live task UUID inventory.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    backup_digests = {
+        str(item["root"]): path_digest(Path(str(item["backup"])))
+        for item in physical_backups
+    }
+    journal: dict[str, Any] = {
+        "schema_version": 1,
+        "object_type": "taskledger_layout6_to_layout7_transaction",
+        "status": "publishing",
+        "plan_id": plan.plan_id,
+        "source_fingerprint": plan.source_fingerprint,
+        "stage_path": str(stage_base),
+        "expected_task_uuids": raw_uuids,
+        "backup_paths": backup_paths,
+        "physical_backups": physical_backups,
+        "backup_digests": backup_digests,
+        "managed_deletions": deletions,
+        "published_physical_roots": [],
+        "deleted_managed_paths": [],
+    }
+    _write_layout7_journal(context, plan, journal)
     published: list[str] = []
     for group, staged_root in physical_mount_stage_paths(groups, stage_base):
         if staged_root.is_symlink() or not staged_root.is_dir():
@@ -1363,24 +1450,15 @@ def _publish_layout7_roots(
                 details={**exc.details, "backup_paths": backup_paths},
             ) from exc
         published.append(str(group.root))
-    target = plan_data.get("target")
-    deletions = target.get("managed_deletions") if isinstance(target, dict) else None
-    if not isinstance(deletions, list):
-        raise ApplyError(
-            "Taskledger managed deletion evidence is invalid.",
-            code="LEDGERMIGRATE_INVALID_PLAN",
-        )
+        journal["published_physical_roots"] = published
+        _write_layout7_journal(context, plan, journal)
     for raw_path in deletions:
-        if not isinstance(raw_path, str):
-            raise ApplyError(
-                "Taskledger managed deletion path is invalid.",
-                code="LEDGERMIGRATE_INVALID_PLAN",
-            )
         path = Path(raw_path)
         expected_digest = managed_replacements.get(path)
         if (
             path.is_symlink()
             or expected_digest is None
+            or not path.exists()
             or path_digest(path) != expected_digest
         ):
             raise ApplyError(
@@ -1389,6 +1467,8 @@ def _publish_layout7_roots(
                 details={"backup_paths": backup_paths},
             )
         path.unlink()
+        journal["deleted_managed_paths"].append(raw_path)
+        _write_layout7_journal(context, plan, journal)
     storage_path = context.storage_path
     expected_storage_digest = managed_replacements.get(storage_path)
     if (
@@ -1400,7 +1480,106 @@ def _publish_layout7_roots(
             code="LEDGERMIGRATE_STALE_PLAN",
             details={"backup_paths": backup_paths},
         )
+    journal["status"] = "published"
+    _write_layout7_journal(context, plan, journal)
     return backup_paths, physical_backups, published, managed_replacements, deletions
+
+
+def _finish_layout7_finalization(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    receipt_path: Path,
+    receipt: dict[str, Any],
+    stage_base: Path,
+    expected_uuids: set[str],
+    backup_paths: dict[str, str],
+    physical_backups: list[dict[str, Any]],
+    published: list[str],
+) -> StepApplyResult:
+    previous_meta = context.storage_metadata
+    if not isinstance(previous_meta, dict):
+        raise ApplyError(
+            "Taskledger storage metadata is invalid.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+        )
+    created_with = previous_meta.get("created_with_taskledger")
+    created_at = previous_meta.get("created_at")
+    record_schema = previous_meta.get("record_schema_version")
+    migration_timestamp = receipt.get("migration_timestamp")
+    if (
+        not isinstance(created_with, str)
+        or not isinstance(created_at, str)
+        or record_schema != 1
+        or not isinstance(migration_timestamp, str)
+    ):
+        raise ApplyError(
+            "Taskledger storage metadata is incomplete or has an unsupported schema.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+        )
+    updated_meta = {
+        "storage_layout_version": 7,
+        "record_schema_version": record_schema,
+        "created_with_taskledger": created_with,
+        "created_at": created_at,
+        "last_migrated_with_taskledger": "ledgermigrate",
+        "last_migrated_at": migration_timestamp,
+    }
+    atomic_write_text(
+        context.storage_path, yaml.safe_dump(updated_meta, sort_keys=False)
+    )
+    _update_layout7_journal(context, plan, status="metadata_committed")
+    committed = TaskledgerContext(
+        project_root=context.project_root,
+        project_uuid=context.project_uuid,
+        config_path=context.config_path,
+        mounts=dict(context.mounts),
+        storage_path=context.storage_path,
+        storage_metadata=updated_meta,
+        layout_version=7,
+    )
+    _rebuild_committed_indexes(committed)
+    _update_layout7_journal(context, plan, status="indexes_rebuilt")
+    _remove_layout6_residue(committed)
+    _update_layout7_journal(context, plan, status="residue_removed")
+    errors = _verify_layout7(committed, plan.plan_id)
+    if errors:
+        raise ApplyError(
+            "Taskledger layout-7 post-publication verification failed.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            details={
+                "errors": errors,
+                "backup_paths": backup_paths,
+                "stage": str(stage_base),
+                "recovery": (
+                    "Retry apply with the same reviewed plan to resume finalization."
+                ),
+            },
+        )
+    _update_layout7_journal(context, plan, status="verified")
+    complete_receipt = {**receipt, "status": "complete"}
+    atomic_write_text(receipt_path, _json_text(complete_receipt))
+    _update_layout7_journal(context, plan, status="receipt_complete")
+    if stage_base.exists() or stage_base.is_symlink():
+        if stage_base.is_symlink():
+            raise ApplyError(
+                f"Taskledger migration stage is unsafe: {stage_base}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+                details={"backup_paths": backup_paths},
+            )
+        shutil.rmtree(stage_base)
+    _update_layout7_journal(context, plan, status="complete")
+    return StepApplyResult(
+        status="applied",
+        backup_paths=tuple(dict.fromkeys(backup_paths.values())),
+        provider_receipt_path=str(receipt_path),
+        details={
+            "source_layout_version": 6,
+            "target_layout_version": 7,
+            "task_count": len(expected_uuids),
+            "physical_backups": physical_backups,
+            "published_physical_roots": published,
+        },
+    )
 
 
 def _finalize_layout7_migration(
@@ -1416,34 +1595,13 @@ def _finalize_layout7_migration(
     published: list[str],
     deletions: list[str],
 ) -> StepApplyResult:
-    storage_path = context.storage_path
     previous_meta = context.storage_metadata
     if not isinstance(previous_meta, dict):
         raise ApplyError(
             "Taskledger storage metadata is invalid.",
             code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
         )
-    created_with = previous_meta.get("created_with_taskledger")
-    created_at = previous_meta.get("created_at")
-    record_schema = previous_meta.get("record_schema_version")
-    if (
-        not isinstance(created_with, str)
-        or not isinstance(created_at, str)
-        or record_schema != 1
-    ):
-        raise ApplyError(
-            "Taskledger storage metadata is incomplete or has an unsupported schema.",
-            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
-        )
     now = _now()
-    updated_meta = {
-        "storage_layout_version": 7,
-        "record_schema_version": record_schema,
-        "created_with_taskledger": created_with,
-        "created_at": created_at,
-        "last_migrated_with_taskledger": "ledgermigrate",
-        "last_migrated_at": now,
-    }
     provider_receipt = (
         context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{plan.plan_id}.json"
     )
@@ -1451,7 +1609,7 @@ def _finalize_layout7_migration(
     receipt_value = {
         "schema_version": 1,
         "object_type": "taskledger_layout_migration",
-        "status": "complete",
+        "status": "finalizing",
         "plan_id": plan.plan_id,
         "source_layout_version": 6,
         "target_layout_version": 7,
@@ -1507,52 +1665,32 @@ def _finalize_layout7_migration(
                 code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
                 details={"backup_paths": backup_paths},
             ) from exc
-        if prior != receipt_value:
+        if (
+            not isinstance(prior, dict)
+            or prior.get("status") != "finalizing"
+            or prior.get("plan_id") != plan.plan_id
+            or prior.get("source_fingerprint") != plan.source_fingerprint
+        ):
             raise ApplyError(
-                (
-                    "Taskledger migration receipt conflicts with this plan: "
-                    f"{provider_receipt}."
-                ),
+                f"Taskledger migration receipt conflicts with this plan: "
+                f"{provider_receipt}.",
                 code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
                 details={"backup_paths": backup_paths},
             )
+        receipt_value = prior
     else:
         atomic_write_text(provider_receipt, _json_text(receipt_value))
-    atomic_write_text(storage_path, yaml.safe_dump(updated_meta, sort_keys=False))
-    committed = TaskledgerContext(
-        project_root=context.project_root,
-        project_uuid=context.project_uuid,
-        config_path=context.config_path,
-        mounts=dict(context.mounts),
-        storage_path=storage_path,
-        storage_metadata=updated_meta,
-        layout_version=7,
-    )
-    _rebuild_committed_indexes(committed)
-    _remove_layout6_residue(committed)
-    errors = _verify_layout7(committed, plan.plan_id)
-    if errors:
-        raise ApplyError(
-            "Taskledger layout-7 post-publication verification failed.",
-            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
-            details={
-                "errors": errors,
-                "backup_paths": backup_paths,
-                "stage": str(stage_base),
-            },
-        )
-    shutil.rmtree(stage_base)
-    return StepApplyResult(
-        status="applied",
-        backup_paths=tuple(dict.fromkeys(backup_paths.values())),
-        provider_receipt_path=str(provider_receipt),
-        details={
-            "source_layout_version": 6,
-            "target_layout_version": 7,
-            "task_count": len(expected_uuids),
-            "physical_backups": physical_backups,
-            "published_physical_roots": published,
-        },
+    _update_layout7_journal(context, plan, status="finalizing")
+    return _finish_layout7_finalization(
+        context,
+        plan,
+        provider_receipt,
+        receipt_value,
+        stage_base,
+        expected_uuids,
+        backup_paths,
+        physical_backups,
+        published,
     )
 
 
@@ -1637,6 +1775,487 @@ def cleanup_completed_stage(context: TaskledgerContext, plan: MigrationPlan) -> 
 
 def verify_taskledger_layout7(context: TaskledgerContext) -> list[str]:
     return _verify_layout7(context)
+
+
+def pending_layout7_journal(
+    context: TaskledgerContext, plan: MigrationPlan
+) -> Path | None:
+    path = _layout7_journal_path(context, plan)
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        return path
+    if not path.is_file():
+        return None
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return path
+    if not isinstance(journal, dict) or journal.get("status") != "complete":
+        return path
+    return None
+
+
+def _load_layout7_journal(path: Path, plan: MigrationPlan) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise ApplyError(
+            f"Taskledger migration journal is missing or unsafe: {path}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApplyError(
+            f"Taskledger migration journal is unreadable: {path}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        ) from exc
+    if (
+        not isinstance(value, dict)
+        or value.get("schema_version") != 1
+        or value.get("object_type") != "taskledger_layout6_to_layout7_transaction"
+        or value.get("plan_id") != plan.plan_id
+        or value.get("source_fingerprint") != plan.source_fingerprint
+    ):
+        raise ApplyError(
+            "Taskledger migration journal is not bound to this reviewed plan.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+            details={
+                "journal": str(path),
+                "recovery": (
+                    "Preserve the project and backups, then inspect the journal "
+                    "before retrying."
+                ),
+            },
+        )
+    return value
+
+
+def _validate_layout7_journal_data(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    journal: dict[str, Any],
+    journal_path: Path,
+) -> tuple[Path, list[str], dict[str, str], list[dict[str, Any]], list[str]]:
+    stage = context.mounts["data"].parent / f"{_STAGE_PREFIX}{plan.plan_id[:12]}"
+    raw_uuids = journal.get("expected_task_uuids")
+    raw_backups = journal.get("backup_paths")
+    physical_backups = journal.get("physical_backups")
+    backup_digests = journal.get("backup_digests")
+    deletions = journal.get("managed_deletions")
+    if (
+        journal.get("stage_path") != str(stage)
+        or not isinstance(raw_uuids, list)
+        or not all(isinstance(item, str) for item in raw_uuids)
+        or not isinstance(raw_backups, dict)
+        or not all(
+            isinstance(role, str) and isinstance(path, str)
+            for role, path in raw_backups.items()
+        )
+        or not isinstance(physical_backups, list)
+        or not all(isinstance(item, dict) for item in physical_backups)
+        or not isinstance(backup_digests, dict)
+        or not isinstance(deletions, list)
+        or not all(isinstance(item, str) for item in deletions)
+    ):
+        raise ApplyError(
+            "Taskledger migration journal has incomplete recovery data.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+            details={"journal": str(journal_path)},
+        )
+    for backup in physical_backups:
+        root = backup.get("root")
+        raw_path = backup.get("backup")
+        if not isinstance(root, str) or not isinstance(raw_path, str):
+            raise ApplyError(
+                "Taskledger migration journal contains an invalid backup entry.",
+                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+            )
+        backup_path = Path(raw_path)
+        expected_digest = backup_digests.get(root)
+        if (
+            backup_path.is_symlink()
+            or not backup_path.exists()
+            or not isinstance(expected_digest, str)
+            or path_digest(backup_path) != expected_digest
+        ):
+            raise ApplyError(
+                f"Taskledger migration backup is missing or changed: {backup_path}.",
+                code="TASKLEDGER_LAYOUT7_BACKUP_CONFLICT",
+                details={"recovery": "Do not remove the journal or migration stage."},
+            )
+    if stage.is_symlink() or not stage.is_dir():
+        raise ApplyError(
+            f"Taskledger migration stage is missing or unsafe: {stage}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+            details={"backup_paths": raw_backups},
+        )
+    _assert_stage_marker(stage, plan.plan_id)
+    _verify_stage(stage, set(raw_uuids))
+    return stage, raw_uuids, raw_backups, physical_backups, deletions
+
+
+def _restore_interrupted_managed_targets(
+    group: PhysicalMountGroup,
+    staged_root: Path,
+    backup_root: Path,
+    managed_replacements: dict[Path, str],
+    journal_path: Path,
+) -> None:
+    for staged_target in sorted(staged_root.iterdir(), key=lambda item: item.name):
+        target = group.root / staged_target.name
+        expected_digest = managed_replacements.get(target)
+        if expected_digest is None or not target.exists() or target.is_symlink():
+            continue
+        current_digest = path_digest(target)
+        staged_digest = path_digest(staged_target)
+        if current_digest in (expected_digest, staged_digest):
+            continue
+        backup_target = backup_root / target.relative_to(group.root)
+        if (
+            backup_target.is_symlink()
+            or not backup_target.exists()
+            or path_digest(backup_target) != expected_digest
+        ):
+            raise ApplyError(
+                f"Cannot restore interrupted Taskledger target: {target}.",
+                code="TASKLEDGER_LAYOUT7_BACKUP_CONFLICT",
+            )
+        conflict = (
+            journal_path.parent / "interrupted-targets" / group.root.name / target.name
+        )
+        if conflict.exists() and path_digest(conflict) != current_digest:
+            raise ApplyError(
+                f"Interrupted Taskledger target evidence conflicts: {conflict}.",
+                code="TASKLEDGER_LAYOUT7_BACKUP_CONFLICT",
+            )
+        if not conflict.exists():
+            conflict.parent.mkdir(parents=True, exist_ok=True)
+            copy_tree_checked(target, conflict)
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        copy_tree_checked(backup_target, target)
+
+
+def _resume_layout7_publication(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    journal_path: Path,
+    journal: dict[str, Any],
+    plan_data: dict[str, Any],
+    stage: Path,
+    backups: dict[str, str],
+    physical_backups: list[dict[str, Any]],
+    deletions: list[str],
+) -> dict[str, Any]:
+    managed_replacements = _managed_replacements(plan_data)
+    backup_by_root = {
+        str(item["root"]): Path(str(item["backup"])) for item in physical_backups
+    }
+    published = journal.get("published_physical_roots", [])
+    if not isinstance(published, list) or not all(
+        isinstance(item, str) for item in published
+    ):
+        raise ApplyError(
+            "Taskledger migration journal has invalid publication progress.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    for group, staged_root in physical_mount_stage_paths(_mount_groups(context), stage):
+        if staged_root.is_symlink() or not staged_root.is_dir():
+            raise ApplyError(
+                f"Composed Taskledger stage is missing or unsafe: {staged_root}.",
+                code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+                details={"backup_paths": backups},
+            )
+        backup_root = backup_by_root.get(str(group.root))
+        if backup_root is None:
+            raise ApplyError(
+                f"Taskledger migration journal has no backup for {group.root}.",
+                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+            )
+        _restore_interrupted_managed_targets(
+            group, staged_root, backup_root, managed_replacements, journal_path
+        )
+        _publish_stage(staged_root, group.root, managed_replacements)
+        if str(group.root) not in published:
+            published.append(str(group.root))
+        journal["published_physical_roots"] = published
+        _write_layout7_journal(context, plan, journal)
+    for raw_path in deletions:
+        path = Path(raw_path)
+        expected_digest = managed_replacements.get(path)
+        if path.is_symlink() or expected_digest is None:
+            raise ApplyError(
+                f"Managed Taskledger deletion target is unsafe: {path}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        if path.exists():
+            if path_digest(path) != expected_digest:
+                raise ApplyError(
+                    f"Managed Taskledger deletion target changed: {path}.",
+                    code="LEDGERMIGRATE_STALE_PLAN",
+                    details={"backup_paths": backups},
+                )
+            path.unlink()
+        deleted = journal.get("deleted_managed_paths", [])
+        if not isinstance(deleted, list):
+            deleted = []
+        if raw_path not in deleted:
+            deleted.append(raw_path)
+        journal["deleted_managed_paths"] = deleted
+        _write_layout7_journal(context, plan, journal)
+    journal["status"] = "published"
+    _write_layout7_journal(context, plan, journal)
+    return journal
+
+
+def _completed_layout7_transaction(
+    context: TaskledgerContext,
+    plan: MigrationPlan,
+    receipt_path: Path,
+) -> StepApplyResult | None:
+    receipt = matching_layout7_receipt(context, plan)
+    if receipt is None:
+        return None
+    cleanup_completed_stage(context, plan)
+    errors = verify_taskledger_layout7(context)
+    if errors:
+        raise ApplyError(
+            "Previously applied Taskledger migration failed verification.",
+            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+            details={"errors": errors},
+        )
+    value = json.loads(receipt.read_text(encoding="utf-8"))
+    raw_backups = value.get("backup_paths", {})
+    backups = (
+        tuple(str(path) for path in raw_backups.values())
+        if isinstance(raw_backups, dict)
+        else ()
+    )
+    return StepApplyResult(
+        status="already_applied",
+        backup_paths=backups,
+        provider_receipt_path=str(receipt),
+        details={"already_applied": True, "recovered": True},
+    )
+
+
+def resume_layout7_transaction(
+    context: TaskledgerContext, plan: MigrationPlan, journal_path: Path
+) -> StepApplyResult:
+    journal = _load_layout7_journal(journal_path, plan)
+    plan_data = plan.provider_data.get("migration_plan")
+    source = plan_data.get("source") if isinstance(plan_data, dict) else None
+    if (
+        not isinstance(plan_data, dict)
+        or not isinstance(source, dict)
+        or context.layout_version not in (6, 7)
+    ):
+        raise ApplyError(
+            "Taskledger migration journal is not bound to this reviewed plan.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    receipt_path = (
+        context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{plan.plan_id}.json"
+    )
+    completed = _completed_layout7_transaction(context, plan, receipt_path)
+    if completed is not None:
+        _update_layout7_journal(context, plan, status="complete")
+        return completed
+    if pending_layout7_receipt(context, plan) is not None:
+        return resume_layout7_finalization(context, plan, receipt_path)
+    stage, _, backups, physical, deletions = _validate_layout7_journal_data(
+        context, plan, journal, journal_path
+    )
+    status = journal.get("status")
+    if status == "publishing":
+        journal = _resume_layout7_publication(
+            context,
+            plan,
+            journal_path,
+            journal,
+            plan_data,
+            stage,
+            backups,
+            physical,
+            deletions,
+        )
+        status = journal.get("status")
+    resumable_statuses = {
+        "published",
+        "finalizing",
+        "metadata_committed",
+        "indexes_rebuilt",
+        "residue_removed",
+        "verified",
+        "receipt_complete",
+    }
+    if status not in resumable_statuses:
+        raise ApplyError(
+            f"Taskledger migration journal has unknown state: {status!r}.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    if pending_layout7_receipt(context, plan) is not None:
+        return resume_layout7_finalization(context, plan, receipt_path)
+    if status != "published":
+        raise ApplyError(
+            "Taskledger migration journal is missing its finalization receipt.",
+            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
+        )
+    if context.layout_version == 6:
+        managed = _managed_replacements(plan_data)
+        expected_storage = managed.get(context.storage_path)
+        if (
+            expected_storage is None
+            or path_digest(context.storage_path) != expected_storage
+        ):
+            raise ApplyError(
+                "Taskledger storage metadata changed before finalization recovery.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"backup_paths": backups},
+            )
+    raw_uuids = source.get("live_task_uuids")
+    if not isinstance(raw_uuids, list) or not all(
+        isinstance(item, str) for item in raw_uuids
+    ):
+        raise ApplyError(
+            "Taskledger plan lacks the live task UUID inventory.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    return _finalize_layout7_migration(
+        context,
+        plan,
+        plan_data,
+        source,
+        stage,
+        set(raw_uuids),
+        source.get("active_task_target"),
+        backups,
+        physical,
+        list(journal.get("published_physical_roots", [])),
+        deletions,
+    )
+
+
+def pending_layout7_receipt(
+    context: TaskledgerContext, plan: MigrationPlan
+) -> Path | None:
+    path = context.mounts["data"] / _LAYOUT7_RECEIPT_DIR / f"{plan.plan_id}.json"
+    if (
+        path.is_symlink()
+        or path.parent.is_symlink()
+        or path.parent.parent.is_symlink()
+        or not path.is_file()
+    ):
+        return None
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    plan_data = plan.provider_data.get("migration_plan")
+    source = plan_data.get("source") if isinstance(plan_data, dict) else None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("plan_id") != plan.plan_id
+        or receipt.get("status") != "finalizing"
+        or receipt.get("source_fingerprint") != plan.source_fingerprint
+        or receipt.get("source_layout_version") != 6
+        or receipt.get("target_layout_version") != 7
+        or not isinstance(source, dict)
+        or receipt.get("reviewed_attribution") != source.get("reviewed_attribution")
+    ):
+        return None
+    inputs = plan.provider_data.get("plan_inputs")
+    if isinstance(inputs, dict):
+        digest = inputs.get("attribution_map_sha256")
+        reviewed = receipt.get("reviewed_attribution")
+        if digest is None and reviewed is not None:
+            return None
+        if digest is not None and (
+            not isinstance(reviewed, dict) or reviewed.get("content_sha256") != digest
+        ):
+            return None
+        active_input = inputs.get("active_task")
+        target = receipt.get("active_task_target")
+        target_uuid = target.get("task_uuid") if isinstance(target, dict) else None
+        if active_input == "clear" and target_uuid is not None:
+            return None
+        if (
+            isinstance(active_input, str)
+            and active_input != "clear"
+            and target_uuid != active_input
+        ):
+            return None
+    return path
+
+
+def resume_layout7_finalization(
+    context: TaskledgerContext, plan: MigrationPlan, receipt_path: Path
+) -> StepApplyResult:
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ApplyError(
+            f"Taskledger migration receipt is unreadable: {receipt_path}.",
+            code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+        ) from exc
+    plan_data = plan.provider_data.get("migration_plan")
+    source = plan_data.get("source") if isinstance(plan_data, dict) else None
+    raw_uuids = source.get("live_task_uuids") if isinstance(source, dict) else None
+    raw_backups = receipt.get("backup_paths") if isinstance(receipt, dict) else None
+    raw_physical_backups = (
+        receipt.get("physical_backups") if isinstance(receipt, dict) else None
+    )
+    raw_published = (
+        receipt.get("published_physical_roots") if isinstance(receipt, dict) else None
+    )
+    if (
+        context.layout_version not in (6, 7)
+        or not isinstance(receipt, dict)
+        or receipt.get("status") != "finalizing"
+        or not isinstance(source, dict)
+        or not isinstance(raw_uuids, list)
+        or not all(isinstance(item, str) for item in raw_uuids)
+        or not isinstance(raw_backups, dict)
+        or not all(
+            isinstance(role, str) and isinstance(path, str)
+            for role, path in raw_backups.items()
+        )
+        or not isinstance(raw_physical_backups, list)
+        or not all(isinstance(item, dict) for item in raw_physical_backups)
+        or not isinstance(raw_published, list)
+        or not all(isinstance(item, str) for item in raw_published)
+    ):
+        raise ApplyError(
+            "Taskledger migration receipt lacks safe finalization state.",
+            code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+            details={
+                "receipt": str(receipt_path),
+                "recovery": (
+                    "Preserve the project and backups, then inspect this receipt "
+                    "before retrying."
+                ),
+            },
+        )
+    stage_base = context.mounts["data"].parent / f"{_STAGE_PREFIX}{plan.plan_id[:12]}"
+    if stage_base.is_symlink():
+        raise ApplyError(
+            f"Taskledger migration stage is unsafe: {stage_base}.",
+            code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+        )
+    if stage_base.exists():
+        _assert_stage_marker(stage_base, plan.plan_id)
+        _verify_stage(stage_base, set(raw_uuids))
+    return _finish_layout7_finalization(
+        context,
+        plan,
+        receipt_path,
+        receipt,
+        stage_base,
+        set(raw_uuids),
+        raw_backups,
+        raw_physical_backups,
+        raw_published,
+    )
 
 
 def matching_layout7_receipt(

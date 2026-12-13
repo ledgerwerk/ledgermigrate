@@ -1,7 +1,75 @@
-# Add one exact, non-overlapping recipe for every supported historical tag.
-# The tagged Taskledger binary itself must create the source data.
-# Tag source declares layout 6 from v0.7.0 through v0.8.6. v0.6.11 remains
-# layout 5, and v0.8.7 starts layout 7, so they are intentionally outside.
+# Taskledger release-to-format inventory from the tagged source.
+# v0.1.0-v0.1.2 produce layout 2; v0.2.0-v0.5.2 produce layout 3.
+# The v0.1.x recipe supplies a reviewed UUID for the producer without one.
+# v0.3.0-v0.5.2 import Click directly without declaring it; recipes install it offline.
+# v0.4.2's source fixture had no task events, so the recipe asserts task content only.
+# v0.6.0-v0.6.3 use layout 5's data/index topology, with logs/runtime rooted in data.
+# v0.6.4-v0.6.11 produce layout 5 with data/logs/runtime/index mounts.
+# v0.7.0-v0.8.6 produce layout 6; v0.8.7 produces current layout 7.
+# Every recipe uses the tagged binary to initialize and create its historical source.
+
+[[recipe]]
+name = "premeta-layout2-task-create-0.1"
+versions = ">=0.1,<0.2"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+plan_inputs = { project_uuid = "00000000-0000-4000-8000-000000000001" }
+assertions = [
+  "contains-glob:.ledger/taskledger/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:.ledger/taskledger/logs/events/*.ndjson:task.created",
+]
+
+[[recipe]]
+name = "premeta-layout3-task-create-0.2"
+versions = ">=0.2,<0.3"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+assertions = [
+  "contains-glob:.ledger/taskledger/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:.ledger/taskledger/logs/events/*.ndjson:task.created",
+]
+
+[[recipe]]
+name = "premeta-layout3-task-create-0.3"
+versions = ">=0.3,<0.4.2"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+extra_packages = ["click"]
+assertions = [
+  "contains-glob:.ledger/taskledger/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:.ledger/taskledger/logs/events/*.ndjson:task.created",
+]
+
+[[recipe]]
+name = "premeta-layout3-task-create-0.4.2"
+versions = "==0.4.2"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+extra_packages = ["click"]
+assertions = [
+  "contains-glob:.ledger/taskledger/data/tasks/*/task.md:Migration benchmark task",
+]
+
+[[recipe]]
+name = "premeta-layout3-task-create-0.5"
+versions = ">=0.5,<0.6"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+extra_packages = ["click"]
+assertions = [
+  "contains-glob:.ledger/taskledger/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:.ledger/taskledger/logs/events/*.ndjson:task.created",
+]
 
 [[recipe]]
 name = "layout6-task-create-0.7"
@@ -27,5 +95,88 @@ assertions = [
   "contains-glob:../home/.local/share/ledgerwerk/taskledger/*/logs/events/*.ndjson:task.created",
 ]
 
+[[recipe]]
+name = "layout5-data-index-task-create-0.6"
+versions = ">=0.6,<0.6.4"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+assertions = [
+  "contains-glob:../ledger/taskledger/*/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:../ledger/taskledger/*/data/events/*.ndjson:task.created",
+]
+
+[[recipe]]
+name = "layout5-task-create-0.6"
+versions = ">=0.6.4,<0.7"
+commands = [
+  ["taskledger", "init"],
+  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
+]
+assertions = [
+  "contains-glob:../ledger/taskledger/*/data/tasks/*/task.md:Migration benchmark task",
+  "contains-glob:../home/.local/share/ledgerwerk/taskledger/*/logs/events/*.ndjson:task.created",
+]
+
 # Intentionally no catch-all recipe. Missing version coverage must fail loudly so
 # an agent investigates the historical CLI instead of guessing.
+
+[[tag_policy]]
+versions = ">=0.1,<0.2"
+status = "migrate"
+recipe = "premeta-layout2-task-create-0.1"
+format_family = "taskledger:layout-2"
+
+[[tag_policy]]
+versions = ">=0.2,<0.3"
+status = "migrate"
+recipe = "premeta-layout3-task-create-0.2"
+format_family = "taskledger:layout-3"
+
+[[tag_policy]]
+versions = ">=0.3,<0.4.2"
+status = "migrate"
+recipe = "premeta-layout3-task-create-0.3"
+format_family = "taskledger:layout-3"
+
+[[tag_policy]]
+versions = "==0.4.2"
+status = "migrate"
+recipe = "premeta-layout3-task-create-0.4.2"
+format_family = "taskledger:layout-3"
+
+[[tag_policy]]
+versions = ">=0.5,<0.6"
+status = "migrate"
+recipe = "premeta-layout3-task-create-0.5"
+format_family = "taskledger:layout-3"
+
+[[tag_policy]]
+versions = ">=0.6,<0.6.4"
+status = "migrate"
+recipe = "layout5-data-index-task-create-0.6"
+format_family = "taskledger:layout-5-data-index-only"
+[[tag_policy]]
+versions = ">=0.6.4,<0.7"
+status = "migrate"
+recipe = "layout5-task-create-0.6"
+format_family = "taskledger:layout-5"
+
+[[tag_policy]]
+versions = ">=0.7,<0.8"
+status = "migrate"
+recipe = "layout6-task-create-0.7"
+format_family = "taskledger:layout-6"
+
+[[tag_policy]]
+versions = ">=0.8,<0.8.7"
+status = "migrate"
+recipe = "layout6-task-create-0.8"
+format_family = "taskledger:layout-6"
+
+[[tag_policy]]
+versions = "==0.8.7"
+status = "current"
+format_family = "taskledger:layout-7"
+reason = "This release produces the current layout; migration is not expected."

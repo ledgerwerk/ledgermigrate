@@ -22,6 +22,9 @@ class ToolProvider(ABC):
     current_format: str
     doctor_command: tuple[str, ...]
 
+    def validate_doctor_output(self, output: str) -> None:
+        del output
+
     @abstractmethod
     def detect(self, project_root: Path) -> Detection:
         raise NotImplementedError

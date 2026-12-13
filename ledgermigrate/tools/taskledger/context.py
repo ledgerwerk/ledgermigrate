@@ -52,14 +52,31 @@ def load_taskledger_context(project_root: Path) -> TaskledgerContext | None:
     except LedgerCoreError as exc:
         raise TaskledgerContextError(str(exc)) from exc
 
-    missing_mounts = [name for name in TASKLEDGER_MOUNTS if name not in layout.mounts]
-    if missing_mounts:
+    mount_names = set(layout.mounts)
+    if mount_names == {"data", "indexes"}:
+        data_path = layout.mounts["data"].path
+        mounts = {
+            "data": data_path,
+            "logs": data_path,
+            "runtime": data_path,
+            "indexes": layout.mounts["indexes"].path,
+        }
+    elif mount_names == set(TASKLEDGER_MOUNTS):
+        mounts = {name: layout.mounts[name].path for name in TASKLEDGER_MOUNTS}
+    else:
+        missing_mounts = sorted(set(TASKLEDGER_MOUNTS) - mount_names)
+        unexpected_mounts = sorted(mount_names - set(TASKLEDGER_MOUNTS))
+        if unexpected_mounts:
+            reason = (
+                f"unsupported mount set; missing {missing_mounts}, "
+                f"unexpected {unexpected_mounts}"
+            )
+        else:
+            reason = "missing required mounts: " + ", ".join(missing_mounts)
         raise TaskledgerContextError(
-            "Taskledger Ledgercore registration is missing required mounts: "
-            + ", ".join(missing_mounts)
+            f"Taskledger Ledgercore registration has {reason}."
         )
 
-    mounts = {name: layout.mounts[name].path for name in TASKLEDGER_MOUNTS}
     storage_path = mounts["data"] / "storage.yaml"
     storage_metadata = read_yaml(storage_path)
     raw_version = (

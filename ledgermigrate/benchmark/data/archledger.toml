@@ -1,0 +1,8 @@
+[[recipe]]
+name = "modern-record-create"
+versions = ">=0.6,<1"
+commands = [
+  ["archledger", "init", "--source-format", "markdown"],
+  ["archledger", "record", "create", "concept", "Migration benchmark record", "--section", "cross_cutting_concepts"],
+]
+assertions = []

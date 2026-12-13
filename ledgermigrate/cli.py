@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import typer
 
 from . import __version__
 from .benchmark.git import release_tags
-from .benchmark.recipes import choose_recipe, load_recipes
+from .benchmark.models import PythonRule, TagSupport
+from .benchmark.recipes import (
+    choose_python_executable,
+    choose_recipe,
+    classify_tag,
+    load_benchmark_catalog,
+    parse_python_rules,
+)
 from .benchmark.runner import run_case
 from .engine import apply_plan, build_plan, inspect
 from .errors import LedgerMigrateError
@@ -217,15 +225,39 @@ def verify_command(
         raise typer.Exit(2) from exc
 
 
+def _python_override_for_tag(
+    python_rules: tuple[PythonRule, ...], tag: str
+) -> tuple[str | None, str | None]:
+    executable = choose_python_executable(python_rules, tag)
+    if executable is not None and shutil.which(executable) is None:
+        return None, f"Configured Python executable is unavailable: {executable}"
+    return executable, None
+
+
 @benchmark_app.command("tags")
 def benchmark_tags_command(
     tool: str = typer.Option(..., "--tool"),
     repo: Path = typer.Option(..., "--repo"),  # noqa: B008
+    recipes: Path | None = typer.Option(None, "--recipes"),  # noqa: B008
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     get_provider(tool)
+    loaded, policies = load_benchmark_catalog(tool, recipes)
     tags = release_tags(repo.resolve())
-    _emit({"tool": tool, "tags": list(tags)}, as_json)
+    payload: dict[str, object] = {"tool": tool, "tags": list(tags)}
+    if policies:
+        classifications: list[dict[str, object]] = []
+        for tag in tags:
+            try:
+                support = classify_tag(policies, loaded, tag)
+            except ValueError as exc:
+                classifications.append(
+                    {"tag": tag, "status": "missing_policy", "reason": str(exc)}
+                )
+            else:
+                classifications.append(support.to_dict())
+        payload["classifications"] = classifications
+    _emit(payload, as_json)
 
 
 @benchmark_app.command("run")
@@ -234,16 +266,62 @@ def benchmark_run_command(
     repo: Path = typer.Option(..., "--repo"),  # noqa: B008
     validator_repo: Path = typer.Option(..., "--validator-repo"),  # noqa: B008
     tag: str = typer.Option(..., "--tag"),
+    wheelhouse: Path = typer.Option(..., "--wheelhouse"),  # noqa: B008
     recipes: Path | None = typer.Option(None, "--recipes"),  # noqa: B008
+    python_for: list[str] = typer.Option([], "--python-for"),  # noqa: B008
     work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),  # noqa: B008
     keep: bool = typer.Option(False, "--keep"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     try:
         get_provider(tool)
-        recipe_file = recipes or Path("benchmarks") / f"{tool}.toml"
-        loaded = load_recipes(recipe_file)
-        recipe = choose_recipe(loaded, tag)
+        loaded, policies = load_benchmark_catalog(tool, recipes)
+        python_rules = parse_python_rules(python_for)
+        support = classify_tag(policies, loaded, tag) if policies else None
+        if support is not None and support.status != "migrate":
+            _emit(
+                {
+                    "tool": tool,
+                    "tag": tag,
+                    "status": support.status,
+                    "message": support.reason,
+                    "format_family": support.format_family,
+                    "classification": support.to_dict(),
+                },
+                as_json,
+            )
+            if support.status != "current":
+                raise typer.Exit(1)
+            return
+        recipe = support.recipe if support is not None else choose_recipe(loaded, tag)
+        if recipe is None:
+            raise ValueError(f"Migration policy for {tag} has no recipe.")
+        classification: dict[str, object] = (
+            support.to_dict()
+            if support is not None
+            else {
+                "tag": tag,
+                "status": "migrate",
+                "recipe": recipe.name,
+                "format_family": None,
+                "reason": None,
+            }
+        )
+        python_executable, python_error = _python_override_for_tag(python_rules, tag)
+        if python_error is not None:
+            classification["status"] = "infrastructure_unsupported"
+            classification["reason"] = python_error
+            _emit(
+                {
+                    "tool": tool,
+                    "tag": tag,
+                    "status": "infrastructure_unsupported",
+                    "message": python_error,
+                    "classification": classification,
+                },
+                as_json,
+            )
+            raise typer.Exit(1)
         result = run_case(
             tool=tool,
             tag=tag,
@@ -251,7 +329,9 @@ def benchmark_run_command(
             validator_repo=validator_repo.resolve(),
             recipe=recipe,
             work_root=work_root.resolve(),
+            wheelhouse=wheelhouse.resolve(),
             keep=keep,
+            python_executable=python_executable,
         )
         _emit(
             {
@@ -261,6 +341,8 @@ def benchmark_run_command(
                 "workspace": result.workspace,
                 "message": result.message,
                 "log_path": result.log_path,
+                "recipe": recipe.name,
+                "classification": classification,
             },
             as_json,
         )
@@ -279,31 +361,110 @@ def benchmark_all_command(
     tool: str = typer.Option(..., "--tool"),
     repo: Path = typer.Option(..., "--repo"),  # noqa: B008
     validator_repo: Path = typer.Option(..., "--validator-repo"),  # noqa: B008
+    wheelhouse: Path = typer.Option(..., "--wheelhouse"),  # noqa: B008
     recipes: Path | None = typer.Option(None, "--recipes"),  # noqa: B008
+    python_for: list[str] = typer.Option([], "--python-for"),  # noqa: B008
     work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),  # noqa: B008
     keep: bool = typer.Option(False, "--keep"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Run every local v* release tag and report recipe/migration/doctor failures."""
+    """Run each local release tag using its explicit benchmark support policy."""
     try:
         get_provider(tool)
-        recipe_file = recipes or Path("benchmarks") / f"{tool}.toml"
-        loaded = load_recipes(recipe_file)
+        loaded, policies = load_benchmark_catalog(tool, recipes)
+        python_rules = parse_python_rules(python_for)
         tags = release_tags(repo.resolve())
         rows: list[dict[str, object]] = []
         failed = 0
         for tag in tags:
-            try:
-                recipe = choose_recipe(loaded, tag)
-            except ValueError as exc:
+            support: TagSupport | None = None
+            if policies:
+                try:
+                    support = classify_tag(policies, loaded, tag)
+                except ValueError as exc:
+                    failed += 1
+                    rows.append(
+                        {
+                            "tool": tool,
+                            "tag": tag,
+                            "status": "missing_policy",
+                            "message": str(exc),
+                            "log_path": None,
+                        }
+                    )
+                    continue
+                if support.status in (
+                    "current",
+                    "unsupported",
+                    "infrastructure_unsupported",
+                ):
+                    row: dict[str, object] = support.to_dict()
+                    row.update(
+                        {
+                            "tool": tool,
+                            "message": support.reason,
+                            "log_path": None,
+                            "classification": support.to_dict(),
+                        }
+                    )
+                    rows.append(row)
+                    if support.status != "current":
+                        failed += 1
+                    continue
+                recipe = support.recipe
+            else:
+                try:
+                    recipe = choose_recipe(loaded, tag)
+                except ValueError as exc:
+                    failed += 1
+                    rows.append(
+                        {
+                            "tool": tool,
+                            "tag": tag,
+                            "status": "missing_recipe",
+                            "message": str(exc),
+                            "log_path": None,
+                        }
+                    )
+                    continue
+            if recipe is None:
                 failed += 1
                 rows.append(
                     {
                         "tool": tool,
                         "tag": tag,
-                        "status": "missing_recipe",
-                        "message": str(exc),
+                        "status": "missing_policy",
+                        "message": "Migration classification has no recipe.",
                         "log_path": None,
+                    }
+                )
+                continue
+            classification: dict[str, object] = (
+                support.to_dict()
+                if support is not None
+                else {
+                    "tag": tag,
+                    "status": "migrate",
+                    "recipe": recipe.name,
+                    "format_family": None,
+                    "reason": None,
+                }
+            )
+            python_executable, python_error = _python_override_for_tag(
+                python_rules, tag
+            )
+            if python_error is not None:
+                failed += 1
+                classification["status"] = "infrastructure_unsupported"
+                classification["reason"] = python_error
+                rows.append(
+                    {
+                        "tool": tool,
+                        "tag": tag,
+                        "status": "infrastructure_unsupported",
+                        "message": python_error,
+                        "log_path": None,
+                        "classification": classification,
                     }
                 )
                 continue
@@ -314,7 +475,9 @@ def benchmark_all_command(
                 validator_repo=validator_repo.resolve(),
                 recipe=recipe,
                 work_root=work_root.resolve(),
+                wheelhouse=wheelhouse.resolve(),
                 keep=keep,
+                python_executable=python_executable,
             )
             if result.status != "passed":
                 failed += 1
@@ -325,12 +488,14 @@ def benchmark_all_command(
                     "status": result.status,
                     "message": result.message,
                     "log_path": result.log_path,
+                    "recipe": recipe.name,
+                    "classification": classification,
                 }
             )
         payload = {
             "tool": tool,
             "total": len(rows),
-            "passed": sum(1 for row in rows if row["status"] == "passed"),
+            "passed": sum(1 for row in rows if row["status"] in ("passed", "current")),
             "failed": failed,
             "results": rows,
         }

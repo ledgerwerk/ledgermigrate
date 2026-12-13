@@ -385,6 +385,339 @@ def test_reviewed_event_attribution_template_is_exact_and_source_bound(
     assert repeated.provider_receipt_path == applied.provider_receipt_path
 
 
+def test_apply_resumes_after_index_rebuild_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_digests = {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    }
+    original_rebuild = apply_module._rebuild_committed_indexes
+    failed = False
+
+    def fail_once(committed: TaskledgerContext) -> None:
+        nonlocal failed
+        receipt_path = (
+            context.mounts["data"]
+            / "migrations"
+            / "layout6-to-layout7"
+            / f"{plan.plan_id}.json"
+        )
+        assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == (
+            "finalizing"
+        )
+        if not failed:
+            failed = True
+            raise OSError("injected index rebuild interruption")
+        original_rebuild(committed)
+
+    monkeypatch.setattr(apply_module, "_rebuild_committed_indexes", fail_once)
+    with pytest.raises(OSError, match="injected index rebuild interruption"):
+        apply_plan(provider, plan)
+
+    receipt_path = (
+        context.mounts["data"]
+        / "migrations"
+        / "layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    pending = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert pending["status"] == "finalizing"
+    monkeypatch.setattr(apply_module, "_rebuild_committed_indexes", original_rebuild)
+
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    complete = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert complete["status"] == "complete"
+    for backup in complete["physical_backups"]:
+        assert path_digest(Path(backup["backup"])) == original_digests[backup["root"]]
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+    repeated = apply_plan(provider, plan)
+    assert repeated.status == "already_applied"
+    assert repeated.backup_paths == recovered.backup_paths
+
+
+def test_apply_resumes_after_storage_metadata_write_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_atomic_write = apply_module.atomic_write_text
+    failed = False
+
+    def fail_storage_metadata(path: Path, content: str) -> None:
+        nonlocal failed
+        if path == context.storage_path and not failed:
+            failed = True
+            raise OSError("injected storage metadata interruption")
+        original_atomic_write(path, content)
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", fail_storage_metadata)
+    with pytest.raises(OSError, match="injected storage metadata interruption"):
+        apply_plan(provider, plan)
+
+    receipt_path = (
+        context.mounts["data"]
+        / "migrations"
+        / "layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == (
+        "finalizing"
+    )
+    assert (
+        yaml.safe_load(context.storage_path.read_text(encoding="utf-8"))[
+            "storage_layout_version"
+        ]
+        == 6
+    )
+    monkeypatch.setattr(apply_module, "atomic_write_text", original_atomic_write)
+
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == (
+        "complete"
+    )
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+
+def test_apply_resumes_after_partial_root_publication(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_publish = apply_module._publish_stage
+    published_once = False
+
+    def publish_then_interrupt(
+        stage: Path, root: Path, managed: dict[Path, str]
+    ) -> None:
+        nonlocal published_once
+        original_publish(stage, root, managed)
+        if not published_once:
+            published_once = True
+            raise OSError("injected publication interruption")
+
+    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_interrupt)
+    with pytest.raises(OSError, match="injected publication interruption"):
+        apply_plan(provider, plan)
+
+    journal_path = (
+        context.config_path.parent
+        / "_recovery"
+        / "taskledger-layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == (
+        "publishing"
+    )
+    monkeypatch.setattr(apply_module, "_publish_stage", original_publish)
+
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == (
+        "complete"
+    )
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+
+def test_apply_resumes_after_publication_before_provider_receipt(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_finalize = apply_module._finalize_layout7_migration
+
+    def interrupt_before_receipt(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("injected post-publication interruption")
+
+    monkeypatch.setattr(
+        apply_module, "_finalize_layout7_migration", interrupt_before_receipt
+    )
+    with pytest.raises(OSError, match="injected post-publication interruption"):
+        apply_plan(provider, plan)
+
+    receipt_path = (
+        context.mounts["data"]
+        / "migrations"
+        / "layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    assert not receipt_path.exists()
+    monkeypatch.setattr(apply_module, "_finalize_layout7_migration", original_finalize)
+
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == (
+        "complete"
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_point",
+    (
+        "after_backup",
+        "after_index_rebuild",
+        "mid_residue_removal",
+        "after_residue_removal",
+        "after_verification",
+        "after_completion_receipt",
+    ),
+)
+def test_apply_recovers_at_finalization_boundaries(
+    tmp_path: Path, monkeypatch: Any, failure_point: str
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    raised = False
+
+    def fail_once() -> None:
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise OSError(f"injected {failure_point} interruption")
+
+    original_digests = {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    }
+    if failure_point == "after_backup":
+        original = apply_module._write_layout7_journal
+
+        def fail_journal_after_backup(
+            context_arg: TaskledgerContext,
+            plan_arg: Any,
+            journal: dict[str, Any],
+        ) -> None:
+            fail_once()
+            original(context_arg, plan_arg, journal)
+
+        monkeypatch.setattr(
+            apply_module, "_write_layout7_journal", fail_journal_after_backup
+        )
+        restore = lambda: monkeypatch.setattr(
+            apply_module, "_write_layout7_journal", original
+        )
+    elif failure_point == "after_index_rebuild":
+        original = apply_module._remove_layout6_residue
+
+        def fail_before_residue(context_arg: TaskledgerContext) -> None:
+            fail_once()
+            original(context_arg)
+
+        monkeypatch.setattr(
+            apply_module, "_remove_layout6_residue", fail_before_residue
+        )
+        restore = lambda: monkeypatch.setattr(
+            apply_module, "_remove_layout6_residue", original
+        )
+    elif failure_point == "mid_residue_removal":
+        original = apply_module._remove_layout6_residue
+
+        def remove_some_residue(context_arg: TaskledgerContext) -> None:
+            ledgers = context_arg.mounts["data"] / "ledgers"
+            if ledgers.exists():
+                apply_module.shutil.rmtree(ledgers)
+            fail_once()
+            original(context_arg)
+
+        monkeypatch.setattr(
+            apply_module, "_remove_layout6_residue", remove_some_residue
+        )
+        restore = lambda: monkeypatch.setattr(
+            apply_module, "_remove_layout6_residue", original
+        )
+    elif failure_point == "after_residue_removal":
+        original = apply_module._verify_layout7
+
+        def fail_before_verification(*args: Any, **kwargs: Any) -> list[str]:
+            fail_once()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(apply_module, "_verify_layout7", fail_before_verification)
+        restore = lambda: monkeypatch.setattr(apply_module, "_verify_layout7", original)
+    elif failure_point == "after_verification":
+        original = apply_module.atomic_write_text
+        receipt_path = (
+            context.mounts["data"]
+            / "migrations"
+            / "layout6-to-layout7"
+            / f"{plan.plan_id}.json"
+        )
+
+        def fail_completion_receipt(path: Path, content: str) -> None:
+            if path == receipt_path and json.loads(content).get("status") == "complete":
+                fail_once()
+            original(path, content)
+
+        monkeypatch.setattr(apply_module, "atomic_write_text", fail_completion_receipt)
+        restore = lambda: monkeypatch.setattr(
+            apply_module, "atomic_write_text", original
+        )
+    else:
+        original = apply_module.shutil.rmtree
+        stage_path = (
+            context.mounts["data"].parent
+            / f".taskledger-layout7-stage-{plan.plan_id[:12]}"
+        )
+
+        def fail_stage_cleanup(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path == stage_path:
+                fail_once()
+            original(path, *args, **kwargs)
+
+        monkeypatch.setattr(apply_module.shutil, "rmtree", fail_stage_cleanup)
+        restore = lambda: monkeypatch.setattr(apply_module.shutil, "rmtree", original)
+
+    with pytest.raises(OSError, match=f"injected {failure_point} interruption"):
+        apply_plan(provider, plan)
+    restore()
+
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status in ("applied", "already_applied")
+    assert provider.verify_local(context.project_root).status == "current"
+    receipt_path = (
+        context.mounts["data"]
+        / "migrations"
+        / "layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    journal_path = (
+        context.config_path.parent
+        / "_recovery"
+        / "taskledger-layout6-to-layout7"
+        / f"{plan.plan_id}.json"
+    )
+    complete_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert complete_receipt["status"] == "complete"
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == (
+        "complete"
+    )
+    for backup in complete_receipt["physical_backups"]:
+        assert path_digest(Path(backup["backup"])) == original_digests[backup["root"]]
+    assert len(complete_receipt["physical_backups"]) == len(original_digests)
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+
 def test_event_identity_history_uses_only_effective_transactions(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

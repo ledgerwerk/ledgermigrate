@@ -56,7 +56,7 @@ where = ["."]
 include = ["ledgermigrate*"]
 
 [tool.setuptools.package-data]
-ledgermigrate = ["py.typed"]
+ledgermigrate = ["py.typed", "benchmark/data/*.toml"]
 
 [tool.setuptools_scm]
 write_to = "ledgermigrate/_version.py"

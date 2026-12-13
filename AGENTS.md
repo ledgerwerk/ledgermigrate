@@ -209,7 +209,8 @@ Add unit/integration tests for:
 
 ### 7. Run the current doctor
 
-The historical benchmark is not green until the current tool's doctor succeeds.
+The historical benchmark is not green until the current tool's doctor exits
+successfully and its structured result reports a healthy project.
 Use a validator environment installed from `--validator-repo`, never the old
 release's doctor.
 
@@ -239,6 +240,18 @@ infrastructure result, not a migration failure. Add an explicit per-version
 Python override/runner when needed; do not modify the historical source just to
 make it install.
 
+### Hermetic dependency installation
+
+`benchmark run` and `benchmark all` require `--wheelhouse PATH`. Both the
+historical worktree and current validator are installed with
+`pip --no-index --find-links PATH`. The wheelhouse must already contain their
+runtime and build dependencies. Benchmark installs never fall back to a package
+index.
+
+Use repeatable `--python-for VERSION_SPECIFIER=EXECUTABLE` mappings to select a
+historical interpreter by release tag. Overlapping mappings are rejected. A tag
+without a matching mapping uses the interpreter running the CLI. An unavailable
+configured interpreter is reported as `infrastructure_unsupported`.
 ### Every release vs format representatives
 
 The runner must support every tag. Normal CI may test representative tags per
@@ -343,11 +356,18 @@ ledgermigrate plan --tool taskledger --project FIXTURE
 For benchmark work:
 
 ```bash
-ledgermigrate benchmark tags --tool taskledger --repo ../taskledger
-ledgermigrate benchmark all --tool taskledger --repo ../taskledger --validator-repo ../taskledger
+WHEELHOUSE=/path/to/prepared-wheelhouse
+ledgermigrate benchmark tags --tool taskledger --repo ../taskledger --json
+ledgermigrate benchmark all --tool taskledger --repo ../taskledger \
+  --validator-repo ../taskledger --wheelhouse "$WHEELHOUSE"
 ledgermigrate benchmark run --tool taskledger --repo ../taskledger \
-  --validator-repo ../taskledger --tag TAG --keep
+  --validator-repo ../taskledger --tag TAG --wheelhouse "$WHEELHOUSE" --keep
 ```
+
+Use repeated `--python-for VERSION_SPECIFIER=EXECUTABLE` options when old tags
+need a different interpreter. Built-in recipes and tag policies live in package
+resources and are mirrored in `benchmarks/`; `--recipes PATH` remains an explicit
+override.
 
 ## Definition of done for the project MVP -> v1 transition
 

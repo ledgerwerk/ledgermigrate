@@ -88,6 +88,48 @@ def test_ledgercore_resolved_external_mounts_detect_layouts(
             assert plan.steps == ()
 
 
+def test_data_indexes_only_mounts_use_historical_log_and_runtime_fallback(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {
+                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
+                "name": "migration-fixture",
+            },
+            "ledgers": {
+                "taskledger": {
+                    "mounts": {
+                        "data": {"storage": "external", "root": "../external-data"},
+                        "indexes": {"storage": "cache"},
+                    }
+                }
+            },
+        }
+    )
+    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
+
+    context = load_taskledger_context(project)
+
+    assert context is not None
+    assert context.mounts["data"] == context.mounts["logs"]
+    assert context.mounts["data"] == context.mounts["runtime"]
+    assert context.mounts["data"] != context.mounts["indexes"]
+    context.mounts["data"].mkdir(parents=True)
+    context.storage_path.write_text(
+        yaml.safe_dump({"storage_layout_version": 5, "record_schema_version": 1}),
+        encoding="utf-8",
+    )
+
+    plan = build_plan(TaskledgerProvider(), project)
+
+    assert plan.source_format == "taskledger:layout-5"
+    assert not plan.blockers
+
+
 def test_detection_retains_colocated_mount_roles(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

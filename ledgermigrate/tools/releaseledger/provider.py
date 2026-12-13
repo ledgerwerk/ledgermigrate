@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from ...models import Detection, StepSpec
@@ -11,6 +12,12 @@ class ReleaseledgerProvider(ToolProvider):
     name = "releaseledger"
     current_format = "releaseledger:config-2-layout-3-schema-2"
     doctor_command = ("releaseledger", "--json", "doctor")
+
+    def validate_doctor_output(self, output: str) -> None:
+        payload = json.loads(output)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise RuntimeError("Releaseledger doctor reported failed checks.")
 
     def detect(self, project_root: Path) -> Detection:
         root = project_root.resolve()

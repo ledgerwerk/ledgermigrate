@@ -61,32 +61,61 @@ fingerprint no longer matches the project.
 
 ## Benchmark flow
 
-The benchmark uses **local repositories**, not network clones. The old release
-is installed from a detached git worktree and is the software that creates the
-historical fixture.
+The benchmark uses **local repositories**, not network clones. The old release is
+installed from a detached git worktree and creates the historical fixture.
+Dependency installation is hermetic: both the historical source and current
+validator are installed with `pip --no-index --find-links WHEELHOUSE`. Prepare a
+wheelhouse containing their runtime and build dependencies before running a case.
 
 ```bash
-ledgermigrate benchmark tags --tool taskledger --repo ../taskledger
-ledgermigrate benchmark all --tool taskledger --repo ../taskledger --validator-repo ../taskledger
+WHEELHOUSE=/path/to/prepared-wheelhouse
+ledgermigrate benchmark tags --tool taskledger --repo ../taskledger --json
+ledgermigrate benchmark all --tool taskledger --repo ../taskledger \
+  --validator-repo ../taskledger --wheelhouse "$WHEELHOUSE"
 
 ledgermigrate benchmark run \
   --tool taskledger \
   --repo ../taskledger \
   --validator-repo ../taskledger \
   --tag v0.8.0 \
+  --wheelhouse "$WHEELHOUSE" \
   --keep
 ```
 
+Built-in recipes and tag policies ship as package resources. `--recipes PATH`
+selects an explicit catalog override. `benchmark tags --json` reports each tag's
+`migrate`, `current`, `unsupported`, or `infrastructure_unsupported` policy.
+`benchmark all` records every local tag, treats current tags as successful
+no-ops, and exits nonzero for unsupported, unclassified, or failed tags.
+
+For historical Python compatibility, repeat `--python-for` mappings as
+`PEP440_SPECIFIER=EXECUTABLE`, for example:
+
+```bash
+--python-for ">=0.6,<0.7=/opt/python3.10/bin/python"
+```
+
+A tag matching more than one mapping is an error. Tags with no mapping use the
+interpreter running the benchmark CLI. A configured executable that is missing
+is reported as `infrastructure_unsupported`, not as a migration failure.
+
 A benchmark case is successful only when:
 
-1. the tagged historical tool installs;
+1. the tagged historical tool installs from the prepared wheelhouse;
 2. its configured scenario creates a real project;
 3. current `ledgermigrate` reaches the current canonical format;
-4. the current tool's `doctor` exits successfully;
+4. the current tool's `doctor` exits successfully and reports a healthy
+   JSON result;
 5. optional semantic assertions pass.
 
-Recipes live in `benchmarks/<tool>.toml`. Version-specific command changes are
-encoded there rather than hidden in Python conditionals.
+Recipe version ranges and tag classifications live in the built-in TOML catalogs
+and are mirrored under `benchmarks/` for review. Version-specific command changes
+are encoded there rather than hidden in Python conditionals.
+
+Recipes may include `plan_inputs` for explicit, reviewed migration decisions and
+`extra_packages` for historical runtime dependencies missing from release
+metadata. Extra packages are installed only from the prepared wheelhouse.
+
 
 ## Target ownership boundary
 

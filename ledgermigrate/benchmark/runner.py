@@ -12,6 +12,7 @@ from typing import TextIO
 from unittest.mock import patch
 
 from ..engine import apply_plan, build_plan
+from ..provider import ToolProvider
 from ..registry import get_provider
 from .git import add_worktree, remove_worktree
 from .models import BenchmarkResult, Recipe
@@ -47,6 +48,17 @@ def _run(
     return result
 
 
+def _run_doctor(
+    provider: ToolProvider,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log: TextIO,
+) -> None:
+    result = _run(provider.doctor_command, cwd=cwd, env=env, log=log)
+    provider.validate_doctor_output(result.stdout)
+
+
 def _venv_python(venv_root: Path) -> Path:
     if os.name == "nt":
         return venv_root / "Scripts" / "python.exe"
@@ -72,9 +84,34 @@ def _case_environment(case_root: Path) -> dict[str, str]:
     return env
 
 
-def _make_venv(path: Path) -> Path:
-    venv.EnvBuilder(with_pip=True, clear=True).create(path)
+def _make_venv(path: Path, python_executable: str | None = None) -> Path:
+    if python_executable is None:
+        venv.EnvBuilder(with_pip=True, clear=True).create(path)
+    else:
+        subprocess.run(
+            [python_executable, "-m", "venv", "--clear", str(path)], check=True
+        )
     return _venv_python(path)
+
+
+def _pip_install_command(
+    python: Path,
+    package: Path,
+    wheelhouse: Path,
+    extra_packages: tuple[str, ...] = (),
+) -> list[str]:
+    return [
+        str(python),
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--no-index",
+        "--find-links",
+        str(wheelhouse.resolve()),
+        str(package),
+        *extra_packages,
+    ]
 
 
 def _assert_paths(workspace: Path, assertions: tuple[str, ...]) -> None:
@@ -115,9 +152,12 @@ def run_case(
     validator_repo: Path,
     recipe: Recipe,
     work_root: Path,
+    wheelhouse: Path,
     keep: bool,
     python_executable: str | None = None,
 ) -> BenchmarkResult:
+    if not wheelhouse.is_dir():
+        raise ValueError(f"Benchmark wheelhouse is not a directory: {wheelhouse}")
     provider = get_provider(tool)
     case_root = work_root / tool / tag.replace("/", "_")
     source = case_root / "source"
@@ -134,16 +174,11 @@ def run_case(
         add_worktree(repo, tag, source)
         workspace.mkdir()
         with log_path.open("w", encoding="utf-8") as log:
-            old_python = _make_venv(old_venv)
+            old_python = _make_venv(old_venv, python_executable)
             _run(
-                [
-                    str(old_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    str(source),
-                ],
+                _pip_install_command(
+                    old_python, source, wheelhouse, recipe.extra_packages
+                ),
                 cwd=case_root,
                 env=os.environ.copy(),
                 log=log,
@@ -162,7 +197,7 @@ def run_case(
                     + json.dumps(detection_before.to_dict(), sort_keys=True)
                     + "\n"
                 )
-                plan = build_plan(provider, workspace)
+                plan = build_plan(provider, workspace, dict(recipe.plan_inputs))
                 log.write("plan=" + json.dumps(plan.to_dict(), sort_keys=True) + "\n")
                 result = apply_plan(provider, plan)
                 log.write(
@@ -170,14 +205,9 @@ def run_case(
                 )
             validator_python = _make_venv(current_venv)
             _run(
-                [
-                    str(validator_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    str(validator_repo.resolve()),
-                ],
+                _pip_install_command(
+                    validator_python, validator_repo.resolve(), wheelhouse
+                ),
                 cwd=case_root,
                 env=os.environ.copy(),
                 log=log,
@@ -188,7 +218,7 @@ def run_case(
                 + os.pathsep
                 + validator_env.get("PATH", "")
             )
-            _run(provider.doctor_command, cwd=workspace, env=validator_env, log=log)
+            _run_doctor(provider, cwd=workspace, env=validator_env, log=log)
             _assert_paths(workspace, recipe.assertions)
         status = "passed"
         message = "historical fixture migrated and current doctor passed"

@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ledgercore import parse_uuid7
 
@@ -27,16 +27,62 @@ from .context import (
     fingerprint_mounts,
     load_taskledger_context,
 )
+from .migrations.layout4_topology_migration import (
+    apply_layout4_to_layout5,
+    build_layout4_topology_plan,
+)
+from .migrations.layout5_uuid_migration import (
+    apply_layout5_to_layout6,
+    build_layout5_provider_plan,
+)
 from .migrations.layout6_plan import (
     build_layout6_provider_plan,
     write_layout6_attribution_template_for_context,
 )
+from .migrations.premeta_migration import (
+    apply_premeta_to_layout4,
+    build_premeta_provider_plan,
+    mark_premeta_complete,
+    mark_premeta_nested,
+    resume_premeta_plan,
+)
 
 _LAYOUT6_TO_7_STEP = "taskledger-layout-6-to-7"
+_PREMETA_TO_LAYOUT4_STEP = "taskledger-pre-meta-to-layout-4"
+_LAYOUT4_TO_5_STEP = "taskledger-layout-4-to-5"
+_LAYOUT5_TO_6_STEP = "taskledger-layout-5-to-6"
 
 
 def _is_layout6_route(route: Sequence[StepSpec]) -> bool:
     return len(route) == 1 and route[0].step_id == _LAYOUT6_TO_7_STEP
+
+
+def _is_layout5_route(route: Sequence[StepSpec]) -> bool:
+    return (
+        len(route) == 2
+        and route[0].step_id == _LAYOUT5_TO_6_STEP
+        and route[1].step_id == _LAYOUT6_TO_7_STEP
+    )
+
+
+def _is_layout4_route(route: Sequence[StepSpec]) -> bool:
+    return (
+        len(route) == 3
+        and route[0].step_id == _LAYOUT4_TO_5_STEP
+        and route[1].step_id == _LAYOUT5_TO_6_STEP
+        and route[2].step_id == _LAYOUT6_TO_7_STEP
+    )
+
+
+def _is_premeta_route(route: Sequence[StepSpec]) -> bool:
+    return (
+        len(route) == 4
+        and route[0].step_id == _PREMETA_TO_LAYOUT4_STEP
+        and route[0].source_format == "taskledger:pre-storage-meta"
+        and route[1].step_id == _LAYOUT4_TO_5_STEP
+        and route[2].step_id == _LAYOUT5_TO_6_STEP
+        and route[3].step_id == _LAYOUT6_TO_7_STEP
+    )
 
 
 def _active_task_input(value: object) -> str | None:
@@ -123,6 +169,12 @@ class TaskledgerProvider(ToolProvider):
     name = "taskledger"
     current_format = "taskledger:layout-7"
     doctor_command = ("taskledger", "--json", "doctor")
+
+    def validate_doctor_output(self, output: str) -> None:
+        payload = json.loads(output)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict) or result.get("healthy") is not True:
+            raise RuntimeError("Taskledger doctor reported unhealthy status.")
 
     def detect(self, project_root: Path) -> Detection:
         root = project_root.resolve()
@@ -218,7 +270,11 @@ class TaskledgerProvider(ToolProvider):
                 )
             value = payload.get("storage_layout_version")
             if isinstance(value, int) and not isinstance(value, bool):
-                format_id = f"taskledger:layout-{value}"
+                format_id = (
+                    "taskledger:pre-storage-meta"
+                    if value < 4
+                    else f"taskledger:layout-{value}"
+                )
                 legacy_status: DetectionStatus = (
                     "current" if value == 7 else "migration_required"
                 )
@@ -312,6 +368,39 @@ class TaskledgerProvider(ToolProvider):
         route: Sequence[StepSpec],
         inputs: Mapping[str, object],
     ) -> ProviderPlanResult:
+        if _is_premeta_route(route):
+            return build_premeta_provider_plan(project_root, detection, inputs)
+        if _is_layout4_route(route):
+            if not isinstance(detection.details.get("mounts"), dict):
+                result = super().build_step_plan(
+                    project_root=project_root,
+                    detection=detection,
+                    route=route,
+                    inputs=inputs,
+                )
+                return ProviderPlanResult(
+                    source_fingerprint=result.source_fingerprint,
+                    blockers=({"code": "taskledger_context_missing"},),
+                    provider_data=result.provider_data,
+                    backup_mode="provider",
+                )
+            if inputs:
+                raise PlanError(
+                    "Taskledger layout-4 plans do not accept provider inputs.",
+                    code="LEDGERMIGRATE_UNKNOWN_PLAN_INPUT",
+                    details={"keys": sorted(inputs)},
+                )
+            context = _context_for_plan(project_root)
+            downstream = build_layout5_provider_plan(context, expected_layout_version=4)
+            return build_layout4_topology_plan(context, downstream)
+        if _is_layout5_route(route):
+            if inputs:
+                raise PlanError(
+                    "Taskledger layout-5 plans do not accept provider inputs.",
+                    code="LEDGERMIGRATE_UNKNOWN_PLAN_INPUT",
+                    details={"keys": sorted(inputs)},
+                )
+            return build_layout5_provider_plan(_context_for_plan(project_root))
         if not _is_layout6_route(route) or not isinstance(
             detection.details.get("mounts"), dict
         ):
@@ -379,6 +468,34 @@ class TaskledgerProvider(ToolProvider):
         route: Sequence[StepSpec],
         provider_data: Mapping[str, object],
     ) -> ProviderPlanResult:
+        if _is_premeta_route(route):
+            raw = provider_data.get("premeta")
+            plan_inputs = raw.get("plan_inputs") if isinstance(raw, Mapping) else None
+            if not isinstance(plan_inputs, Mapping):
+                raise PlanError(
+                    "Taskledger pre-meta plan inputs are missing.",
+                    code="TASKLEDGER_PREMETA_PLAN_INVALID",
+                )
+            return build_premeta_provider_plan(project_root, detection, plan_inputs)
+        if _is_layout4_route(route):
+            if not isinstance(detection.details.get("mounts"), dict):
+                result = super().revalidate_step_plan(
+                    project_root=project_root,
+                    detection=detection,
+                    route=route,
+                    provider_data=provider_data,
+                )
+                return ProviderPlanResult(
+                    source_fingerprint=result.source_fingerprint,
+                    blockers=({"code": "taskledger_context_missing"},),
+                    provider_data=result.provider_data,
+                    backup_mode="provider",
+                )
+            context = _context_for_plan(project_root)
+            downstream = build_layout5_provider_plan(context, expected_layout_version=4)
+            return build_layout4_topology_plan(context, downstream)
+        if _is_layout5_route(route):
+            return build_layout5_provider_plan(_context_for_plan(project_root))
         if not _is_layout6_route(route) or not isinstance(
             detection.details.get("mounts"), dict
         ):
@@ -467,14 +584,15 @@ class TaskledgerProvider(ToolProvider):
                 "taskledger:layout-4",
                 "Port legacy project/config/storage migration into canonical "
                 "storage metadata.",
-                "unimplemented",
+                "implemented",
             ),
             StepSpec(
                 "taskledger-layout-4-to-5",
                 "taskledger:layout-4",
                 "taskledger:layout-5",
-                "Port canonical internal layout migration to layout 5.",
-                "unimplemented",
+                "Validate the canonical storage-topology boundary; "
+                "fold its metadata update into the next transactional migration.",
+                "implemented",
             ),
             StepSpec(
                 "taskledger-layout-5-to-6",
@@ -482,7 +600,7 @@ class TaskledgerProvider(ToolProvider):
                 "taskledger:layout-6",
                 "Port UUID task-directory migration, receipts, recovery and "
                 "attribution history.",
-                "unimplemented",
+                "implemented",
             ),
             StepSpec(
                 "taskledger-layout-6-to-7",
@@ -496,13 +614,138 @@ class TaskledgerProvider(ToolProvider):
     def apply_step(
         self, context: MigrationContext, step: StepSpec
     ) -> StepApplyResult | None:
+        if _is_premeta_route(context.plan.steps):
+            if step.step_id != _PREMETA_TO_LAYOUT4_STEP:
+                return StepApplyResult(
+                    status="already_applied",
+                    details={"migrated_by": _PREMETA_TO_LAYOUT4_STEP},
+                )
+            premeta_result = apply_premeta_to_layout4(context)
+            from ...engine import apply_plan, build_plan
+
+            nested_plan = build_plan(self, context.project_root)
+            if nested_plan.blockers:
+                raise ApplyError(
+                    "Taskledger layout migration after pre-meta "
+                    "finalization is blocked",
+                    code="LEDGERMIGRATE_MIGRATION_BLOCKED",
+                    details={"blockers": list(nested_plan.blockers)},
+                )
+            if nested_plan.source_format != "taskledger:layout-4":
+                raise ApplyError(
+                    "Taskledger pre-meta migration did not produce layout 4.",
+                    code="TASKLEDGER_PREMETA_VERIFY_FAILED",
+                    details={"detected_format": nested_plan.source_format},
+                )
+            mark_premeta_nested(context.project_root, context.plan.plan_id, nested_plan)
+            nested_result = apply_plan(self, nested_plan)
+            if self.detect(context.project_root).format_id != self.current_format:
+                raise ApplyError(
+                    "Taskledger pre-meta migration did not reach the current format.",
+                    code="TASKLEDGER_PREMETA_VERIFY_FAILED",
+                )
+            mark_premeta_complete(
+                context.project_root, context.plan.plan_id, nested_plan.plan_id
+            )
+            return StepApplyResult(
+                status="applied",
+                backup_paths=premeta_result.backup_paths,
+                provider_receipt_path=premeta_result.provider_receipt_path,
+                details={"nested_apply": nested_result.to_dict()},
+            )
+        if step.step_id == _LAYOUT4_TO_5_STEP:
+            return apply_layout4_to_layout5(context)
+        if step.step_id == _LAYOUT5_TO_6_STEP:
+            return apply_layout5_to_layout6(context)
         if step.step_id != _LAYOUT6_TO_7_STEP:
             return super().apply_step(context, step)
         from .migrations.layout6_apply import apply_layout6_to_layout7
 
+        if context.plan.source_format in {
+            "taskledger:layout-4",
+            "taskledger:layout-5",
+        }:
+            from ...engine import build_plan
+
+            nested_plan = build_plan(self, context.project_root)
+            if nested_plan.blockers:
+                raise ApplyError(
+                    "Taskledger layout-6 planning found blockers "
+                    "after layout-5 migration.",
+                    code="LEDGERMIGRATE_MIGRATION_BLOCKED",
+                    details={"blockers": list(nested_plan.blockers)},
+                )
+            if nested_plan.source_format != "taskledger:layout-6":
+                raise ApplyError(
+                    "Taskledger layout-5 migration did not produce layout 6.",
+                    code="TASKLEDGER_LAYOUT5_VERIFY_FAILED",
+                    details={"detected_format": nested_plan.source_format},
+                )
+            nested_context = MigrationContext(
+                context.project_root, nested_plan, context.backup_root
+            )
+            return apply_layout6_to_layout7(nested_context, step)
         return apply_layout6_to_layout7(context, step)
 
     def apply_already_applied(self, plan: MigrationPlan) -> ApplyResult | None:
+        if plan.tool == self.name and _is_premeta_route(plan.steps):
+            premeta_result = resume_premeta_plan(self, plan)
+            if premeta_result is not None:
+                return premeta_result
+        if (
+            (_is_layout4_route(plan.steps) or _is_layout5_route(plan.steps))
+            and plan.tool == self.name
+            and plan.source_format in {"taskledger:layout-4", "taskledger:layout-5"}
+            and plan.target_format == self.current_format
+        ):
+            try:
+                context = _context_for_plan(Path(plan.project_root))
+            except (PlanError, TaskledgerContextError):
+                return None
+            if context.layout_version != 7:
+                return None
+            journal_path = (
+                context.mounts["data"]
+                / "migrations"
+                / "taskledger-layout5-to-layout6.json"
+            )
+            try:
+                journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if (
+                not isinstance(journal, dict)
+                or journal.get("plan_id") != plan.plan_id
+                or journal.get("status") != "complete"
+            ):
+                return None
+            from .migrations.layout6_apply import verify_taskledger_layout7
+
+            errors = verify_taskledger_layout7(context)
+            if errors:
+                raise ApplyError(
+                    "Previously applied Taskledger migration failed verification.",
+                    code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
+                    details={"errors": errors},
+                )
+            raw_backups = journal.get("backup_paths")
+            backup_paths = (
+                tuple(dict.fromkeys(str(path) for path in raw_backups.values()))
+                if isinstance(raw_backups, dict)
+                else ()
+            )
+            return ApplyResult(
+                tool=self.name,
+                project_root=plan.project_root,
+                plan_id=plan.plan_id,
+                status="already_applied",
+                receipt_path=None,
+                backup_path=backup_paths[0] if backup_paths else None,
+                steps=tuple(step.step_id for step in plan.steps),
+                backup_paths=backup_paths,
+                provider_receipt_path=str(journal_path),
+                details={"already_applied": True},
+            )
         if (
             not _is_layout6_route(plan.steps)
             or plan.tool != self.name
@@ -514,14 +757,55 @@ class TaskledgerProvider(ToolProvider):
             context = _context_for_plan(Path(plan.project_root))
         except (PlanError, TaskledgerContextError):
             return None
-        if context.layout_version != 7:
+        if context.layout_version not in (6, 7):
             return None
         from .migrations.layout6_apply import (
             cleanup_completed_stage,
             matching_layout7_receipt,
+            pending_layout7_journal,
+            pending_layout7_receipt,
+            resume_layout7_finalization,
+            resume_layout7_transaction,
             verify_taskledger_layout7,
         )
 
+        pending_journal = pending_layout7_journal(context, plan)
+        if pending_journal is not None:
+            resumed = resume_layout7_transaction(context, plan, pending_journal)
+            status: Literal["applied", "already_applied"]
+            if resumed.status == "already_applied":
+                status = "already_applied"
+            else:
+                status = "applied"
+            return ApplyResult(
+                tool=self.name,
+                project_root=plan.project_root,
+                plan_id=plan.plan_id,
+                status=status,
+                receipt_path=None,
+                backup_path=resumed.backup_paths[0] if resumed.backup_paths else None,
+                steps=tuple(step.step_id for step in plan.steps),
+                backup_paths=resumed.backup_paths,
+                provider_receipt_path=resumed.provider_receipt_path,
+                details={"recovered": True, **resumed.details},
+            )
+        pending_receipt = pending_layout7_receipt(context, plan)
+        if pending_receipt is not None:
+            resumed = resume_layout7_finalization(context, plan, pending_receipt)
+            return ApplyResult(
+                tool=self.name,
+                project_root=plan.project_root,
+                plan_id=plan.plan_id,
+                status="applied",
+                receipt_path=None,
+                backup_path=resumed.backup_paths[0] if resumed.backup_paths else None,
+                steps=tuple(step.step_id for step in plan.steps),
+                backup_paths=resumed.backup_paths,
+                provider_receipt_path=resumed.provider_receipt_path,
+                details={"recovered": True, **resumed.details},
+            )
+        if context.layout_version != 7:
+            return None
         provider_receipt = matching_layout7_receipt(context, plan)
         if provider_receipt is None:
             return None

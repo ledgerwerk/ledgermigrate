@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from ...models import Detection, StepSpec
@@ -11,6 +12,19 @@ class ArchledgerProvider(ToolProvider):
     name = "archledger"
     current_format = "archledger:config-12-layout-3-source-4"
     doctor_command = ("archledger", "--json", "doctor")
+
+    def validate_doctor_output(self, output: str) -> None:
+        payload = json.loads(output)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if (
+            not isinstance(result, dict)
+            or result.get("schema") != "archledger.doctor.v1"
+            or result.get("errors") != []
+            or result.get("state", "canonical") != "canonical"
+            or result.get("initialized", True) is not True
+            or result.get("valid", True) is not True
+        ):
+            raise RuntimeError("Archledger doctor reported an invalid project.")
 
     def detect(self, project_root: Path) -> Detection:
         root = project_root.resolve()
