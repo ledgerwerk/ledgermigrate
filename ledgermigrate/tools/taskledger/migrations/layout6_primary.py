@@ -208,6 +208,7 @@ def _validate_task_record(
 def _scan_task_directories(
     namespace: Layout6Namespace,
     blockers: list[dict[str, object]],
+    reallocated_task_uuids: dict[Path, UUID] | None = None,
 ) -> tuple[list[Layout6IdentitySource], list[Layout6TaskSource]]:
     identities: list[Layout6IdentitySource] = []
     tasks: list[Layout6TaskSource] = []
@@ -230,18 +231,22 @@ def _scan_task_directories(
             continue
         if not path.is_dir():
             continue
-        try:
-            task_uuid = parse_uuid7(path.name)
-        except ValueError:
-            blockers.append(
-                {
-                    "code": "invalid_task_identity_path",
-                    "source_ledger_ref": namespace.ref,
-                    "path": str(path),
-                }
-            )
-            continue
-        if str(task_uuid) != path.name:
+        reallocated_uuid = (reallocated_task_uuids or {}).get(path)
+        if reallocated_uuid is None:
+            try:
+                task_uuid = parse_uuid7(path.name)
+            except ValueError:
+                blockers.append(
+                    {
+                        "code": "invalid_task_identity_path",
+                        "source_ledger_ref": namespace.ref,
+                        "path": str(path),
+                    }
+                )
+                continue
+        else:
+            task_uuid = reallocated_uuid
+        if reallocated_uuid is None and str(task_uuid) != path.name:
             blockers.append(
                 {
                     "code": "invalid_task_identity_path",
@@ -391,7 +396,9 @@ def _claims_for_namespace(
 
 
 def scan_layout6_tasks(
-    namespaces: tuple[Layout6Namespace, ...], project_uuid: str
+    namespaces: tuple[Layout6Namespace, ...],
+    project_uuid: str,
+    reallocated_task_uuids: dict[Path, UUID] | None = None,
 ) -> Layout6PrimaryInventory:
     identities: list[Layout6IdentitySource] = []
     tasks: list[Layout6TaskSource] = []
@@ -399,7 +406,7 @@ def scan_layout6_tasks(
     claims: list[AliasClaim] = []
     for namespace in sorted(namespaces, key=lambda item: item.ref):
         namespace_identities, namespace_tasks = _scan_task_directories(
-            namespace, blockers
+            namespace, blockers, reallocated_task_uuids
         )
         namespace_identities.extend(_scan_tombstones(namespace, project_uuid, blockers))
         claims.extend(

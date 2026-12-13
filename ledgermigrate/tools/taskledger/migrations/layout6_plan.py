@@ -29,6 +29,7 @@ from .layout6_identity_resolution import (
     Layout6IdentityResolver,
     reference_blocker,
 )
+from .layout6_mixed_recovery import plan_completed_receipt_recovery
 from .layout6_mount_topology import (
     PhysicalMountGroup,
     discover_physical_mount_groups,
@@ -368,6 +369,56 @@ def _active_task_candidates(
             }
         )
     return candidates, blockers
+
+
+def _review_ambiguous_active_task_references(
+    blockers: list[dict[str, object]],
+    override: str | None,
+    source_fingerprint: str,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    if override is None:
+        return [], blockers
+    selected_uuid: UUID | None = None
+    if override != "clear":
+        try:
+            selected_uuid = parse_uuid7(override)
+        except ValueError:
+            return [], blockers
+        if str(selected_uuid) != override:
+            return [], blockers
+
+    reviewed: list[dict[str, object]] = []
+    remaining: list[dict[str, object]] = []
+    for blocker in blockers:
+        candidate_uuids = blocker.get("candidate_task_uuids")
+        if (
+            blocker.get("code") != "ambiguous_task_alias_reference"
+            or blocker.get("field") != "task_id"
+            or not isinstance(candidate_uuids, list)
+            or not all(isinstance(item, str) for item in candidate_uuids)
+            or (
+                override != "clear"
+                and selected_uuid is not None
+                and str(selected_uuid) not in candidate_uuids
+            )
+        ):
+            remaining.append(blocker)
+            continue
+        reviewed.append(
+            {
+                "source_ledger_ref": blocker.get("source_ledger_ref"),
+                "path": blocker.get("path"),
+                "stored_task_id": blocker.get("task_id"),
+                "stored_task_uuid": blocker.get("task_uuid"),
+                "candidate_task_uuids": candidate_uuids,
+                "source_fingerprint": source_fingerprint,
+                "decision": "clear" if override == "clear" else "rebind",
+                "target_task_uuid": (
+                    str(selected_uuid) if selected_uuid is not None else None
+                ),
+            }
+        )
+    return reviewed, remaining
 
 
 def _select_active_task(
@@ -790,7 +841,16 @@ def build_layout6_provider_plan(
     source_digest = fingerprint_physical_mount_groups(physical_groups, blockers)
     source_fingerprint = f"sha256:{source_digest}"
 
-    inventory = scan_layout6_tasks(namespaces, context.project_uuid)
+    completed_receipt_recovery = plan_completed_receipt_recovery(
+        namespaces, context.project_uuid, project_root=context.project_root
+    )
+    blockers.extend(completed_receipt_recovery.blockers)
+    reallocated_task_uuids = {
+        item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
+    }
+    inventory = scan_layout6_tasks(
+        namespaces, context.project_uuid, reallocated_task_uuids
+    )
     blockers.extend(inventory.blockers)
     blockers.extend(
         {
@@ -825,10 +885,25 @@ def build_layout6_provider_plan(
     candidates, active_blockers = _active_task_candidates(
         source.selected_ref, namespaces, inventory.resolver, inventory.project_aliases
     )
+    reviewed_active_pointer_resolution, active_blockers = (
+        _review_ambiguous_active_task_references(
+            active_blockers, active_task, source_fingerprint
+        )
+    )
     blockers.extend(active_blockers)
     selected_active = _select_active_task(
         candidates, blockers, inventory.project_aliases, active_task
     )
+    if selected_active is not None and reviewed_active_pointer_resolution:
+        preferred = next(
+            (
+                row["path"]
+                for row in reviewed_active_pointer_resolution
+                if row.get("source_ledger_ref") == source.selected_ref
+            ),
+            reviewed_active_pointer_resolution[0]["path"],
+        )
+        selected_active = {**selected_active, "path": preferred}
     event_history, history_blockers = _read_event_identity_history(
         context.config_path.parent
     )
@@ -921,6 +996,15 @@ def build_layout6_provider_plan(
         event_identity_history=event_history,
         control_choices=control_choices,
         control_warnings=control_warnings,
+    )
+    recovery_rows = completed_receipt_recovery.plan_rows()
+    for row, item in zip(
+        recovery_rows, completed_receipt_recovery.reallocated, strict=True
+    ):
+        row["proposed_task_id"] = inventory.project_aliases[item.task_uuid]
+    source_summary["completed_receipt_reallocations"] = recovery_rows
+    source_summary["reviewed_active_pointer_resolution"] = (
+        reviewed_active_pointer_resolution
     )
     source_summary["live_task_uuids"] = sorted(
         str(task.task_uuid) for task in inventory.tasks

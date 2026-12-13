@@ -24,6 +24,10 @@ from .layout6_attribution import (
 )
 from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
 from .layout6_identity_resolution import Layout6IdentityResolver
+from .layout6_mixed_recovery import (
+    _git_conflict_blockers,
+    plan_completed_receipt_recovery,
+)
 from .layout6_mount_topology import (
     PhysicalMountGroup,
     backup_physical_mount_groups,
@@ -170,7 +174,15 @@ def _migration_sources(
     bytes | None,
 ]:
     namespaces = _namespaces(context)
-    inventory = scan_layout6_tasks(namespaces, context.project_uuid)
+    completed_receipt_recovery = plan_completed_receipt_recovery(
+        namespaces, context.project_uuid, project_root=context.project_root
+    )
+    reallocated_task_uuids = {
+        item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
+    }
+    inventory = scan_layout6_tasks(
+        namespaces, context.project_uuid, reallocated_task_uuids
+    )
     introductions = collect_introductions(namespaces)
     task_blockers, _, _ = reconcile_duplicate_identities(
         inventory, introductions.id_map
@@ -183,6 +195,7 @@ def _migration_sources(
         context.config_path.parent
     )
     blockers = [
+        *completed_receipt_recovery.blockers,
         *inventory.blockers,
         *introductions.blockers,
         *task_blockers,
@@ -195,6 +208,23 @@ def _migration_sources(
             "Taskledger layout-6 sources changed or became invalid during staging.",
             code="LEDGERMIGRATE_STALE_PLAN",
             details={"blockers": blockers},
+        )
+    stored_plan_data = plan.provider_data.get("migration_plan")
+    stored_source = (
+        stored_plan_data.get("source") if isinstance(stored_plan_data, dict) else None
+    )
+    recovery_rows = completed_receipt_recovery.plan_rows()
+    for row, item in zip(
+        recovery_rows, completed_receipt_recovery.reallocated, strict=True
+    ):
+        row["proposed_task_id"] = inventory.project_aliases[item.task_uuid]
+    if (
+        not isinstance(stored_source, dict)
+        or stored_source.get("completed_receipt_reallocations") != recovery_rows
+    ):
+        raise ApplyError(
+            "Taskledger completed-receipt recovery changed during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
         )
     aliases = inventory.project_aliases
     event_assessment = assess_events(
@@ -1368,6 +1398,21 @@ def _publish_layout7_roots(
     except ApplyError:
         shutil.rmtree(stage_base, ignore_errors=True)
         raise
+    source = plan_data.get("source")
+    recovery_rows = (
+        source.get("completed_receipt_reallocations")
+        if isinstance(source, dict)
+        else None
+    )
+    if isinstance(recovery_rows, list) and recovery_rows:
+        git_blockers = _git_conflict_blockers(context.project_root)
+        if git_blockers:
+            shutil.rmtree(stage_base, ignore_errors=True)
+            raise ApplyError(
+                "Git conflict state changed during completed-receipt recovery.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+                details={"blockers": git_blockers},
+            )
     groups = _mount_groups(context)
     try:
         backup_paths, physical_backups = backup_physical_mount_groups(
@@ -1615,6 +1660,12 @@ def _finalize_layout7_migration(
         "target_layout_version": 7,
         "source_fingerprint": plan.source_fingerprint,
         "selected_source_ledger_ref": source_summary.get("selected_ledger_ref"),
+        "completed_receipt_reallocations": source_summary.get(
+            "completed_receipt_reallocations", []
+        ),
+        "reviewed_active_pointer_resolution": source_summary.get(
+            "reviewed_active_pointer_resolution", []
+        ),
         "alias_mapping": source_summary.get("alias_mapping", []),
         "introduction_remaps": source_summary.get("introduction_remaps", []),
         "active_task_selection_rule": source_summary.get(

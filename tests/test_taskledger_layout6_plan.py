@@ -901,3 +901,148 @@ def test_apply_does_not_overwrite_unmanaged_targets(
     assert not (context.mounts["data"] / "tasks").exists()
     metadata = yaml.safe_load(context.storage_path.read_text(encoding="utf-8"))
     assert metadata["storage_layout_version"] == 6
+
+
+def test_completed_receipt_reallocation_is_planned_and_applied(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    tasks = context.mounts["data"] / "ledgers" / "main" / "tasks"
+    historical_uuid = str(uuid7())
+
+    def write_record(
+        task_path: Path, *, created_at: str, title: str, include_identity: bool
+    ) -> None:
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        identity = (
+            f"task_uuid: {historical_uuid}\nlegacy_task_id: task-0001\n"
+            if include_identity
+            else ""
+        )
+        task_path.write_text(
+            "---\n"
+            "schema_version: 1\n"
+            "object_type: task\n"
+            "id: task-0001\n"
+            f"title: {title}\n"
+            f"slug: {title.lower().replace(' ', '-')}\n"
+            "status_stage: draft\n"
+            f'created_at: "{created_at}"\n'
+            f"{identity}"
+            "---\n"
+            f"{title} body.\n",
+            encoding="utf-8",
+        )
+
+    write_record(
+        tasks / historical_uuid / "task.md",
+        created_at="2024-01-01T00:00:00+00:00",
+        title="Historical owner",
+        include_identity=True,
+    )
+    write_record(
+        tasks / "task-0001" / "task.md",
+        created_at="2026-01-03T00:00:00+00:00",
+        title="Later task",
+        include_identity=False,
+    )
+    receipt = {
+        "schema_version": 1,
+        "object_type": "task_directory_migration",
+        "from_layout": 5,
+        "to_layout": 6,
+        "status": "complete",
+        "completed_at": "2025-01-02T00:00:00+00:00",
+        "task_renames": [
+            {
+                "old": "tasks/task-0001",
+                "new": f"tasks/{historical_uuid}",
+                "legacy_task_id": "task-0001",
+                "task_uuid": historical_uuid,
+            }
+        ],
+        "tombstone_renames": [],
+        "reservation_creates": [],
+    }
+    receipt_path = tasks.parent / "task-directory-migration-v5-to-v6.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    provider = TaskledgerProvider()
+
+    initial_plan = build_plan(provider, context.project_root)
+    initial_source = initial_plan.provider_data["migration_plan"]["source"]
+    initial_action = initial_source["completed_receipt_reallocations"][0]
+    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    active_path.write_text(
+        yaml.safe_dump(
+            {
+                "object_type": "active_task",
+                "schema_version": 1,
+                "activated_at": "2025-01-03T00:00:00+00:00",
+                "task_id": "task-0001",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ambiguous_plan = build_plan(provider, context.project_root)
+    assert any(
+        blocker["code"] == "ambiguous_task_alias_reference"
+        for blocker in ambiguous_plan.provider_data["migration_plan"]["blockers"]
+    )
+    clear_plan = build_plan(
+        provider, context.project_root, inputs={"active_task": "clear"}
+    )
+    clear_source = clear_plan.provider_data["migration_plan"]["source"]
+    assert clear_source["active_task_target"] is None
+    assert clear_source["reviewed_active_pointer_resolution"][0]["decision"] == "clear"
+    plan = build_plan(
+        provider,
+        context.project_root,
+        inputs={"active_task": initial_action["task_uuid"]},
+    )
+    source = plan.provider_data["migration_plan"]["source"]
+    actions = source["completed_receipt_reallocations"]
+    assert len(actions) == 1
+    assert actions[0]["legacy_task_id"] == "task-0001"
+    assert actions[0]["historical_owner"]["task_uuid"] == historical_uuid
+    assert actions[0]["proposed_task_id"] == "task-0002"
+    assert source["active_task_target"]["task_uuid"] == actions[0]["task_uuid"]
+    active_decisions = source["reviewed_active_pointer_resolution"]
+    assert len(active_decisions) == 1
+    assert active_decisions[0]["decision"] == "rebind"
+    assert active_decisions[0]["target_task_uuid"] == actions[0]["task_uuid"]
+    assert plan.provider_data["migration_plan"]["blockers"] == []
+
+    original_git_probe = apply_module._git_conflict_blockers
+    monkeypatch.setattr(
+        apply_module,
+        "_git_conflict_blockers",
+        lambda _root: [{"code": "unresolved_git_conflicts"}],
+    )
+    with pytest.raises(ApplyError) as changed_git_state:
+        apply_plan(provider, plan)
+    assert changed_git_state.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    physical_backups = plan.provider_data["migration_plan"]["physical_backups"]
+    assert not any(Path(item["backup"]).exists() for item in physical_backups)
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+    monkeypatch.setattr(apply_module, "_git_conflict_blockers", original_git_probe)
+
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    receipt_value = json.loads(
+        Path(result.provider_receipt_path).read_text(encoding="utf-8")
+    )
+    active_payload = yaml.safe_load(
+        (context.mounts["runtime"] / "active-task.yaml").read_text(encoding="utf-8")
+    )
+    assert active_payload["task_uuid"] == actions[0]["task_uuid"]
+    assert active_payload["activated_at"] == "2025-01-03T00:00:00+00:00"
+    assert receipt_value["completed_receipt_reallocations"] == actions
+    assert receipt_value["reviewed_active_pointer_resolution"] == active_decisions
+    migrated = context.mounts["data"] / "tasks" / actions[0]["task_uuid"] / "task.md"
+    metadata = yaml.safe_load(migrated.read_text(encoding="utf-8").split("---", 2)[1])
+    assert metadata["id"] == "task-0002"
+    assert metadata["title"] == "Later task"
+    assert "Later task body." in migrated.read_text(encoding="utf-8")
