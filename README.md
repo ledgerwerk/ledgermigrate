@@ -30,11 +30,26 @@ This bootstrap repository provides:
 - `skills/ledgermigrate/SKILL.md` for LLM operators;
 - `AGENTS.md` for coding agents adding migration versions and benchmarks.
 
-The MVP intentionally marks historical mutation steps as `unimplemented`. That
-is safer than importing migration code from installed Taskledger,
-Releaseledger, or Archledger and preserves the removal goal. Port each existing
-migration into the matching `ledgermigrate/tools/<tool>/migrations/` module,
-make its historical benchmark pass, and only then delete the source-tool code.
+Taskledger historical routes are implemented as four explicit transitions:
+pre-storage metadata to layout 4, layout 4 to 5, layout 5 to 6, and layout 6 to 7. Releaseledger and Archledger currently have detection and planning contracts,
+but their mutating migration steps remain unimplemented.
+
+## Supported Taskledger formats
+
+| Historical producer tags | Detected source format             | Route status          |
+| ------------------------ | ---------------------------------- | --------------------- |
+| v0.1.0-v0.1.2            | layout 2                           | Implemented           |
+| v0.2.0-v0.5.2            | layout 3                           | Implemented           |
+| v0.6.0-v0.6.3            | layout 5, data/index-only topology | Implemented           |
+| v0.6.4-v0.6.11           | layout 5                           | Implemented           |
+| v0.7.0-v0.8.6            | layout 6                           | Implemented           |
+| v0.8.7                   | layout 7, current                  | No migration required |
+
+The built-in catalog classifies 41 Taskledger tags from v0.1.0 through v0.8.7.
+The post-removal benchmark against the current Taskledger checkout passed 41/41,
+including the current-format v0.8.7 no-op. Its JSON report and per-tag logs are
+retained in `/tmp/taskledger-41tag-benchmark-0003/`. Re-run the benchmark for each
+candidate; tag classification alone is not evidence of a passing run.
 
 ## Install
 
@@ -116,6 +131,19 @@ Recipes may include `plan_inputs` for explicit, reviewed migration decisions and
 `extra_packages` for historical runtime dependencies missing from release
 metadata. Extra packages are installed only from the prepared wheelhouse.
 
+### Taskledger recovery fixtures
+
+The recovery suite adds ten explicitly synthetic cases for interrupted and
+pathological states that released Taskledger versions do not naturally create.
+Each fixture records why it is synthetic. Successful cases assert current
+Taskledger doctor health and semantic preservation; blocking cases assert that
+source mounts remain unchanged.
+
+```bash
+ledgermigrate benchmark recovery --tool taskledger \
+  --validator-repo ../taskledger --wheelhouse "$WHEELHOUSE" \
+  --work-root /tmp/taskledger-recovery --json
+```
 
 ## Target ownership boundary
 

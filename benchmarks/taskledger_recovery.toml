@@ -1,0 +1,74 @@
+[[fixture]]
+name = "receipt-relationship-active-rebind"
+scenario = "receipt_rebind"
+expected = "apply"
+assertions = ["task_identity", "relationship_uuid", "active_pointer", "source_bytes"]
+synthetic_reason = "Combines a completed v5-to-v6 receipt with a reappeared numeric directory and reviewed recovery decisions."
+
+[[fixture]]
+name = "receipt-relationship-active-clear"
+scenario = "receipt_clear"
+expected = "apply"
+assertions = ["task_identity", "relationship_uuid", "active_pointer_clear", "source_bytes"]
+synthetic_reason = "Exercises an ambiguous historical active pointer that must be explicitly cleared."
+
+[[fixture]]
+name = "grouped-event-attribution-v2"
+scenario = "grouped_events"
+expected = "apply"
+assertions = ["event_group_coverage", "event_map_provenance", "source_bytes"]
+synthetic_reason = "Creates a reviewed schema-2 grouped attribution map for a multi-event unresolved set."
+
+[[fixture]]
+name = "ambiguous-relationship-blocks"
+scenario = "ambiguous_relationship"
+expected = "block"
+blocker = "ambiguous_task_alias_reference"
+assertions = ["source_bytes_unchanged"]
+synthetic_reason = "Creates a relationship whose historical task alias has multiple owners and no reviewed UUID."
+
+[[fixture]]
+name = "stale-event-map-blocks"
+scenario = "stale_event_map"
+expected = "block"
+blocker = "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID"
+assertions = ["source_bytes_unchanged"]
+synthetic_reason = "Changes event bytes after generating the reviewed attribution map."
+
+[[fixture]]
+name = "active-running-run-blocks"
+scenario = "running_run"
+expected = "block"
+blocker = "active_task_recovery_running_run"
+assertions = ["source_bytes_unchanged"]
+synthetic_reason = "Places a running run on an active-task recovery candidate."
+
+[[fixture]]
+name = "active-protected-path-blocks"
+scenario = "protected_path"
+expected = "block"
+blocker = "symlink_source"
+assertions = ["source_bytes_unchanged"]
+synthetic_reason = "Places a symlink in the protected run path considered by active-task recovery."
+
+[[fixture]]
+name = "bundle-metadata-interruption-resumes"
+scenario = "resume_interruption"
+expected = "resume"
+assertions = ["active_pointer", "source_bytes", "current_doctor"]
+synthetic_reason = "Injects interruption after runtime bundle publication and after storage metadata is written."
+
+[[fixture]]
+name = "rollback-restores-exact-source"
+scenario = "rollback_then_apply"
+expected = "rollback_then_apply"
+assertions = ["rollback_bytes", "prior_receipt", "source_bytes", "current_doctor"]
+synthetic_reason = "Injects a storage metadata write failure, verifies exact automatic rollback, then reapplies."
+
+[[fixture]]
+name = "corrupted-backup-blocks-recovery"
+scenario = "corrupted_backup"
+expected = "block"
+blocker = "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+assertions = ["backup_corruption_detected", "live_state_unchanged"]
+synthetic_reason = "Corrupts a verified backup after interrupted publication and confirms recovery blocks safely."

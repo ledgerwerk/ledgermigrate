@@ -20,6 +20,7 @@ from ledgermigrate.benchmark.recipes import (
     load_benchmark_catalog,
     load_builtin_recipes,
     load_recipes,
+    load_recovery_fixtures,
     parse_python_rules,
 )
 from ledgermigrate.benchmark.runner import (
@@ -545,3 +546,71 @@ def test_installed_wheel_loads_recipes_outside_source_directory(
         text=True,
     )
     assert selected.stdout.strip() == "layout6-task-create-0.8"
+
+
+def test_taskledger_recovery_catalog_covers_release_readiness_states() -> None:
+    fixtures = load_recovery_fixtures("taskledger")
+    by_name = {fixture.name: fixture for fixture in fixtures}
+
+    assert len(fixtures) == 10
+    assert by_name["receipt-relationship-active-rebind"].expected == "apply"
+    assert by_name["grouped-event-attribution-v2"].assertions == (
+        "event_group_coverage",
+        "event_map_provenance",
+        "source_bytes",
+    )
+    assert by_name["ambiguous-relationship-blocks"].blocker == (
+        "ambiguous_task_alias_reference"
+    )
+    assert by_name["stale-event-map-blocks"].expected == "block"
+    assert by_name["bundle-metadata-interruption-resumes"].expected == "resume"
+    assert by_name["corrupted-backup-blocks-recovery"].blocker == (
+        "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+    )
+    assert all(fixture.synthetic_reason for fixture in fixtures)
+
+
+def test_benchmark_recovery_command_runs_the_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run_recovery_suite(**kwargs: object) -> tuple[BenchmarkResult, ...]:
+        captured.update(kwargs)
+        return (
+            BenchmarkResult(
+                tool="taskledger",
+                tag="receipt-relationship-active-rebind",
+                status="passed",
+                workspace=str(tmp_path / "workspace"),
+                message="recovery fixture passed",
+                log_path=str(tmp_path / "fixture.log"),
+            ),
+        )
+
+    monkeypatch.setattr(cli, "run_recovery_suite", fake_run_recovery_suite)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "benchmark",
+            "recovery",
+            "--tool",
+            "taskledger",
+            "--validator-repo",
+            ".",
+            "--wheelhouse",
+            ".",
+            "--work-root",
+            str(tmp_path / "bench"),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["tool"] == "taskledger"
+    assert captured["validator_repo"] == Path.cwd()
+    assert captured["work_root"] == (tmp_path / "bench").resolve()
+    assert captured["wheelhouse"] == Path.cwd()
+    assert json.loads(result.output)[0]["fixture"] == (
+        "receipt-relationship-active-rebind"
+    )

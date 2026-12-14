@@ -417,6 +417,106 @@ def test_layout6_attribution_template_is_deterministic_and_read_only() -> None:
     assert snapshots == original_snapshots
 
 
+def _two_unresolved_events() -> list[dict[str, object]]:
+    first = _unresolved_events()[0]
+    return [
+        first,
+        {
+            **first,
+            "line_number": 8,
+            "event_id": "evt-ambiguous-2",
+            "raw_sha256": "d" * 64,
+        },
+    ]
+
+
+def test_grouped_event_attribution_is_deterministic_and_durably_expanded() -> None:
+    from ledgermigrate.tools.taskledger.migrations.layout6_attribution import (
+        reviewable_event_groups,
+    )
+
+    events = _two_unresolved_events()
+    groups = reviewable_event_groups(events)
+    assert groups == reviewable_event_groups(list(reversed(events)))
+    assert len(groups) == 1
+    assert groups[0]["event_ids"] == ["evt-ambiguous-1", "evt-ambiguous-2"]
+    assert groups[0]["event_count"] == 2
+    gapped = [events[0], {**events[1], "line_number": 9}]
+    assert len(reviewable_event_groups(gapped)) == 2
+    changed_candidates = [
+        events[0],
+        {**events[1], "candidate_task_uuids": [_FIRST_UUID]},
+    ]
+    assert len(reviewable_event_groups(changed_candidates)) == 2
+
+    template = yaml.safe_load(
+        render_layout6_attribution_template(_SOURCE_FINGERPRINT, events, [])
+    )
+    group = template["event_groups"][0]
+    group["task_uuid"] = _FIRST_UUID
+    loaded = load_layout6_attribution_map_bytes(
+        yaml.safe_dump(template).encode("utf-8"),
+        source_label="grouped reviewed map",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        unresolved_events=events,
+        unresolved_snapshots=[],
+    )
+
+    assert len(loaded.events) == 2
+    assert all(item.task_uuid == UUID(_FIRST_UUID) for item in loaded.events)
+    assert all(item.group_id == group["group_id"] for item in loaded.events)
+    assert all(item.event_map_sha256 == loaded.content_sha256 for item in loaded.events)
+    assert loaded.summary()["event_group_decision_count"] == 1
+    receipt_group = loaded.summary()["event_groups"][0]
+    assert receipt_group["event_ids"] == group["event_ids"]
+    assert receipt_group["events_sha256"] == group["events_sha256"]
+
+
+def test_grouped_event_attribution_rejects_stale_coverage_and_overlap() -> None:
+    events = _two_unresolved_events()
+    template = yaml.safe_load(
+        render_layout6_attribution_template(_SOURCE_FINGERPRINT, events, [])
+    )
+    template["event_groups"][0]["task_uuid"] = _FIRST_UUID
+    updated_events = [
+        *events,
+        {
+            **events[-1],
+            "line_number": 9,
+            "event_id": "evt-ambiguous-3",
+            "raw_sha256": "e" * 64,
+        },
+    ]
+    with pytest.raises(PlanError, match="stale or unknown"):
+        load_layout6_attribution_map_bytes(
+            yaml.safe_dump(template).encode("utf-8"),
+            source_label="stale grouped map",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            unresolved_events=updated_events,
+            unresolved_snapshots=[],
+        )
+
+    template["events"][0]["task_uuid"] = _FIRST_UUID
+    with pytest.raises(PlanError, match="covers an event more than once"):
+        load_layout6_attribution_map_bytes(
+            yaml.safe_dump(template).encode("utf-8"),
+            source_label="overlapping grouped map",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            unresolved_events=events,
+            unresolved_snapshots=[],
+        )
+
+    template["events"][0]["task_uuid"] = ""
+    with pytest.raises(PlanError, match="stale or unknown"):
+        load_layout6_attribution_map_bytes(
+            yaml.safe_dump(template).encode("utf-8"),
+            source_label="previously-attributed event map",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            unresolved_events=[],
+            unresolved_snapshots=[],
+        )
+
+
 def test_layout6_attribution_template_writer_never_overwrites(
     tmp_path: Path,
 ) -> None:

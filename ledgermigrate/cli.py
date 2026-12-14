@@ -16,6 +16,7 @@ from .benchmark.recipes import (
     load_benchmark_catalog,
     parse_python_rules,
 )
+from .benchmark.recovery import run_recovery_suite
 from .benchmark.runner import run_case
 from .engine import apply_plan, build_plan, inspect
 from .errors import LedgerMigrateError
@@ -351,6 +352,46 @@ def benchmark_run_command(
     except (LedgerMigrateError, KeyError, ValueError, OSError) as exc:
         _emit_error(
             _normalize_error(exc, "LEDGERMIGRATE_BENCHMARK_FAILED"),
+            as_json,
+        )
+        raise typer.Exit(2) from exc
+
+
+@benchmark_app.command("recovery")
+def benchmark_recovery_command(
+    tool: str = typer.Option("taskledger", "--tool"),
+    validator_repo: Path = typer.Option(..., "--validator-repo"),  # noqa: B008
+    wheelhouse: Path = typer.Option(..., "--wheelhouse"),  # noqa: B008
+    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),  # noqa: B008
+    keep: bool = typer.Option(False, "--keep"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run Taskledger synthetic recovery fixtures and validate with current doctor."""
+    try:
+        results = run_recovery_suite(
+            tool=tool,
+            validator_repo=validator_repo.resolve(),
+            work_root=work_root.resolve(),
+            wheelhouse=wheelhouse.resolve(),
+            keep=keep,
+        )
+        rows = [
+            {
+                "tool": result.tool,
+                "fixture": result.tag,
+                "status": result.status,
+                "workspace": result.workspace,
+                "message": result.message,
+                "log_path": result.log_path,
+            }
+            for result in results
+        ]
+        _emit(rows, as_json)
+        if any(result.status != "passed" for result in results):
+            raise typer.Exit(1)
+    except (LedgerMigrateError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        _emit_error(
+            _normalize_error(exc, "LEDGERMIGRATE_RECOVERY_BENCHMARK_FAILED"),
             as_json,
         )
         raise typer.Exit(2) from exc

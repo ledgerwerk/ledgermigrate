@@ -709,12 +709,20 @@ def rewrite_task_metadata(
             continue
         if key == "task_id":
             stored_id = value if isinstance(value, str) else None
-            stored_uuid = metadata.get("task_uuid")
+            relation_uuid_field = (
+                "required_task_uuid"
+                if metadata.get("object_type") == "requirement"
+                else "task_uuid"
+            )
+            stored_uuid = metadata.get(relation_uuid_field)
             stored_task_uuid = stored_uuid if isinstance(stored_uuid, str) else None
             resolved = resolver.resolve(task.namespace.ref, stored_id, stored_task_uuid)
             if resolved.task_uuid is not None:
                 result[key] = aliases[resolved.task_uuid]
-                result["task_uuid"] = str(resolved.task_uuid)
+                if relation_uuid_field == "task_uuid":
+                    result["task_uuid"] = str(resolved.task_uuid)
+                else:
+                    result[relation_uuid_field] = str(resolved.task_uuid)
             else:
                 if resolved.status != "resolved":
                     from .layout6_identity_resolution import reference_blocker
@@ -731,7 +739,6 @@ def rewrite_task_metadata(
                     )
                 result[key] = value
             continue
-        if key == "workspace_snapshot_ref" and isinstance(value, str):
             result[key] = rewrite_snapshot_ref(
                 value,
                 task.namespace.ref,
@@ -763,6 +770,7 @@ def task_bundle_fingerprint(
     aliases: dict[UUID, str],
     resolver: Layout6IdentityResolver,
     introduction_map: dict[tuple[str, str], str],
+    metadata_overrides: dict[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, object]]]:
     files: dict[str, str] = {}
     blockers: list[dict[str, object]] = []
@@ -776,6 +784,9 @@ def task_bundle_fingerprint(
             continue
         if path.suffix.lower() == ".md":
             metadata, body = read_front_matter_document(path)
+            override = (metadata_overrides or {}).get(str(path))
+            if override is not None:
+                metadata = {**metadata, **override}
             rewritten = rewrite_task_metadata(
                 metadata,
                 task=task,

@@ -252,6 +252,7 @@ Use repeatable `--python-for VERSION_SPECIFIER=EXECUTABLE` mappings to select a
 historical interpreter by release tag. Overlapping mappings are rejected. A tag
 without a matching mapping uses the interpreter running the CLI. An unavailable
 configured interpreter is reported as `infrastructure_unsupported`.
+
 ### Every release vs format representatives
 
 The runner must support every tag. Normal CI may test representative tags per

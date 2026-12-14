@@ -16,7 +16,10 @@ from ledgercore.frontmatter import (
 )
 
 from ....errors import PlanError
-from .layout6_attribution import ReviewedLayout6Attributions
+from .layout6_attribution import (
+    ReviewedLayout6Attributions,
+    ReviewedLayout6EventAttribution,
+)
 from .layout6_branch_layout import Layout6Namespace
 from .layout6_identity_resolution import (
     Layout6IdentityResolver,
@@ -175,6 +178,9 @@ class Layout6ResolvedEvent:
     basis: str
     task_uuid: UUID | None
     history_basis: str | None = None
+    reviewed_event_map_sha256: str | None = None
+    reviewed_event_map_schema_version: int | None = None
+    reviewed_group_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,7 +785,7 @@ def _assess_event_source(
     resolver: Layout6IdentityResolver,
     aliases: dict[UUID, str],
     history: Mapping[str, dict[str, object]],
-    reviewed_task_uuid: UUID | None,
+    reviewed_attribution: ReviewedLayout6EventAttribution | None,
     occurrences: list[EventLogRecord],
 ) -> tuple[Layout6ResolvedEvent | None, dict[str, object] | None, bool]:
     event = record.event
@@ -874,8 +880,12 @@ def _assess_event_source(
         history_basis = (
             str(history_mapping.get("basis")) if history_mapping is not None else None
         )
-    elif resolution.status == "ambiguous" and reviewed_task_uuid in candidates:
-        task_uuid = reviewed_task_uuid
+    elif (
+        resolution.status == "ambiguous"
+        and reviewed_attribution is not None
+        and reviewed_attribution.task_uuid in candidates
+    ):
+        task_uuid = reviewed_attribution.task_uuid
         basis = "operator_reviewed_layout_migration"
         history_basis = None
     elif resolution.status == "resolved" and resolution.task_uuid is not None:
@@ -958,6 +968,21 @@ def _assess_event_source(
             basis=basis,
             task_uuid=task_uuid,
             history_basis=history_basis,
+            reviewed_event_map_sha256=(
+                reviewed_attribution.event_map_sha256
+                if reviewed_attribution is not None
+                else None
+            ),
+            reviewed_event_map_schema_version=(
+                reviewed_attribution.event_map_schema_version
+                if reviewed_attribution is not None
+                else None
+            ),
+            reviewed_group_id=(
+                reviewed_attribution.group_id
+                if reviewed_attribution is not None
+                else None
+            ),
         ),
         None,
         False,
@@ -1034,7 +1059,7 @@ def assess_events(
                 item.relative_path,
                 item.event_id,
                 item.raw_sha256,
-            ): item.task_uuid
+            ): item
             for item in reviewed_attributions.events
         }
         if reviewed_attributions is not None
@@ -1052,7 +1077,7 @@ def assess_events(
     resolution_counts: dict[str, int] = {}
     for namespace, record in sources:
         relative_path = record.path.relative_to(namespace.events_dir).as_posix()
-        reviewed_task_uuid = reviewed_events.get(
+        reviewed_attribution = reviewed_events.get(
             (namespace.ref, relative_path, record.event.event_id, record.raw_sha256)
         )
         item, blocker, is_global = _assess_event_source(
@@ -1061,7 +1086,7 @@ def assess_events(
             resolver,
             aliases,
             history,
-            reviewed_task_uuid,
+            reviewed_attribution,
             occurrences_by_id[record.event.event_id],
         )
         if blocker is not None:

@@ -25,6 +25,7 @@ from .layout6_attribution import (
     render_layout6_attribution_template,
     write_layout6_attribution_template,
 )
+from .layout6_attribution import reviewable_event_groups as _reviewable_event_groups
 from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
 from .layout6_identity_resolution import (
     Layout6IdentityResolver,
@@ -424,6 +425,202 @@ def _review_ambiguous_active_task_references(
     return reviewed, remaining
 
 
+def _add_active_task_candidate_details(
+    reviewed: list[dict[str, object]],
+    reallocations: tuple[Any, ...],
+    inventory: Any,
+) -> None:
+    actions = {
+        (item.namespace.ref, item.legacy_task_id): item for item in reallocations
+    }
+    tasks_by_path = {task.path: task for task in inventory.tasks}
+    for decision in reviewed:
+        key = (decision.get("source_ledger_ref"), decision.get("stored_task_id"))
+        action = actions.get(key)
+        if action is None:
+            continue
+        historical_path = action.namespace.tasks_dir / str(action.historical_task_uuid)
+        candidates = (
+            ("historical_owner", historical_path, action.historical_task_uuid, None),
+            (
+                "reallocated_candidate",
+                action.path,
+                action.task_uuid,
+                action.candidate_fingerprint,
+            ),
+        )
+        details: list[dict[str, object]] = []
+        for generation, path, task_uuid, fingerprint in candidates:
+            task = tasks_by_path.get(path)
+            row: dict[str, object] = {
+                "generation": generation,
+                "task_uuid": str(task_uuid),
+                "path": str(path),
+            }
+            if task is not None:
+                row.update(
+                    {
+                        "task_id": task.task_id,
+                        "title": task.metadata.get("title"),
+                        "status_stage": task.metadata.get("status_stage"),
+                    }
+                )
+            if fingerprint is not None:
+                row["source_fingerprint"] = fingerprint
+            details.append(row)
+        decision["candidate_details"] = details
+
+
+def _active_task_recovery_paths(
+    reviewed: list[dict[str, object]], reallocations: tuple[Any, ...]
+) -> tuple[dict[Path, Layout6Namespace], list[dict[str, object]]]:
+    actions = {
+        (item.namespace.ref, item.legacy_task_id): item for item in reallocations
+    }
+    protected: dict[Path, Layout6Namespace] = {}
+    blockers: list[dict[str, object]] = []
+    for decision in reviewed:
+        source_ref = decision.get("source_ledger_ref")
+        task_id = decision.get("stored_task_id")
+        target_uuid = decision.get("target_task_uuid")
+        if (
+            not isinstance(source_ref, str)
+            or not isinstance(task_id, str)
+            or decision.get("decision") not in {"clear", "rebind"}
+        ):
+            blockers.append({"code": "invalid_reviewed_active_task_decision"})
+            continue
+        action = actions.get((source_ref, task_id))
+        if action is None:
+            blockers.append(
+                {
+                    "code": "active_task_recovery_identity_missing",
+                    "source_ledger_ref": source_ref,
+                    "task_id": task_id,
+                    "path": decision.get("path"),
+                }
+            )
+            continue
+        historical_path = action.namespace.tasks_dir / str(action.historical_task_uuid)
+        protected[action.path] = action.namespace
+        protected[historical_path] = action.namespace
+        if target_uuid is None:
+            continue
+        if target_uuid == str(action.task_uuid):
+            protected[action.path] = action.namespace
+        elif target_uuid != str(action.historical_task_uuid):
+            blockers.append(
+                {
+                    "code": "invalid_active_task_rebind_target",
+                    "source_ledger_ref": source_ref,
+                    "task_id": task_id,
+                    "target_task_uuid": target_uuid,
+                }
+            )
+    return protected, blockers
+
+
+def _active_task_run_path_blockers(
+    task_directory: Path, namespace: Layout6Namespace
+) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
+    blockers: list[dict[str, object]] = []
+    running: list[dict[str, str]] = []
+    tasks_dir = namespace.tasks_dir
+    if tasks_dir.is_symlink() or task_directory.is_symlink():
+        return [
+            {"code": "unsafe_active_task_run_path", "path": str(task_directory)}
+        ], []
+    try:
+        task_directory.resolve(strict=False).relative_to(
+            tasks_dir.resolve(strict=False)
+        )
+    except ValueError:
+        return [
+            {"code": "unsafe_active_task_run_path", "path": str(task_directory)}
+        ], []
+    if not task_directory.exists():
+        return blockers, running
+
+    runs_dir = task_directory / "runs"
+    if runs_dir.is_symlink():
+        return [{"code": "unsafe_active_task_run_path", "path": str(runs_dir)}], []
+    if not runs_dir.exists():
+        return blockers, running
+    if not runs_dir.is_dir():
+        return [{"code": "unsafe_active_task_run_path", "path": str(runs_dir)}], []
+
+    valid_statuses = {
+        "running",
+        "paused",
+        "finished",
+        "passed",
+        "failed",
+        "blocked",
+        "aborted",
+    }
+    for run_path in sorted(runs_dir.glob("*.md"), key=lambda item: item.name):
+        if run_path.is_symlink() or not run_path.is_file():
+            blockers.append(
+                {"code": "unsafe_active_task_run_path", "path": str(run_path)}
+            )
+            continue
+        try:
+            metadata, _body = read_front_matter_document(run_path)
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get("object_type") != "run"
+                or not isinstance(metadata.get("run_id"), str)
+                or metadata.get("status") not in valid_statuses
+            ):
+                raise ValueError("Run record metadata is invalid.")
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            blockers.append(
+                {
+                    "code": "unreadable_active_task_run",
+                    "path": str(run_path),
+                    "message": str(exc),
+                }
+            )
+            continue
+        if metadata["status"] == "running":
+            running.append(
+                {
+                    "task_path": task_directory.relative_to(
+                        namespace.data_dir
+                    ).as_posix(),
+                    "run_id": str(metadata["run_id"]),
+                    "path": str(run_path),
+                }
+            )
+    return blockers, running
+
+
+def _active_task_recovery_run_blockers(
+    reviewed: list[dict[str, object]], reallocations: tuple[Any, ...]
+) -> list[dict[str, object]]:
+    if not reviewed:
+        return []
+    protected, blockers = _active_task_recovery_paths(reviewed, reallocations)
+    running: list[dict[str, str]] = []
+    for task_directory, namespace in sorted(
+        protected.items(), key=lambda item: str(item[0])
+    ):
+        path_blockers, path_running = _active_task_run_path_blockers(
+            task_directory, namespace
+        )
+        blockers.extend(path_blockers)
+        running.extend(path_running)
+    if running:
+        blockers.append(
+            {
+                "code": "active_task_recovery_running_run",
+                "message": "Active-task recovery is blocked by a running task run.",
+                "runs": running,
+            }
+        )
+    return blockers
+
+
 def _select_active_task(
     candidates: list[dict[str, object]],
     blockers: list[dict[str, object]],
@@ -551,8 +748,237 @@ def _inspect_locks(
     }
 
 
+def _plan_completed_receipt_relationship_backfills(
+    inventory: Any, reallocations: tuple[Any, ...]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    reallocated_by_path = {item.path: item for item in reallocations}
+    live_uuids = {task.task_uuid for task in inventory.tasks}
+    rows: list[dict[str, object]] = []
+    blockers: list[dict[str, object]] = []
+    fields = (
+        "parent_task_id",
+        "parent_task_uuid",
+        "task_id",
+        "required_task_id",
+        "required_task_uuid",
+    )
+
+    def resolve_target(
+        task: Any,
+        path: Path,
+        field: str,
+        task_id: str | None,
+        task_uuid: str | None,
+    ) -> tuple[UUID | None, str | None, dict[str, object] | None]:
+        resolution = inventory.resolver.resolve(task.namespace.ref, task_id, task_uuid)
+        if resolution.status != "resolved" or resolution.task_uuid is None:
+            return (
+                None,
+                None,
+                reference_blocker(
+                    resolution,
+                    source_scope=task.namespace.ref,
+                    path=path,
+                    field=field,
+                    task_id=task_id,
+                    task_uuid=task_uuid,
+                ),
+            )
+        if resolution.task_uuid not in live_uuids:
+            return (
+                None,
+                None,
+                {
+                    "code": "relationship_target_not_live",
+                    "source_ledger_ref": task.namespace.ref,
+                    "path": str(path),
+                    "field": field,
+                    "task_id": task_id,
+                    "task_uuid": task_uuid,
+                    "target_task_uuid": str(resolution.task_uuid),
+                },
+            )
+        return resolution.task_uuid, resolution.resolved_by, None
+
+    for task in inventory.tasks:
+        reallocation = reallocated_by_path.get(task.path)
+        if reallocation is None:
+            continue
+        for path in sorted((task.path / "requirements").glob("req-*.md")):
+            if path.is_symlink() or not path.is_file():
+                blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship_source",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                    }
+                )
+                continue
+            try:
+                metadata, _body = read_front_matter_document(path)
+                source_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+            except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+                blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship_source",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                        "message": str(exc),
+                    }
+                )
+                continue
+
+            row_blockers: list[dict[str, object]] = []
+            parent_id_value = metadata.get("parent_task_id")
+            parent_uuid_value = metadata.get("parent_task_uuid")
+            parent_id = parent_id_value if isinstance(parent_id_value, str) else None
+            parent_uuid = (
+                parent_uuid_value if isinstance(parent_uuid_value, str) else None
+            )
+            owner_aliases = {
+                task.task_id,
+                reallocation.legacy_task_id,
+                inventory.project_aliases[task.task_uuid],
+            }
+            owner_uuid: UUID | None = None
+            owner_basis: str | None = None
+            if parent_id_value is not None and not isinstance(parent_id_value, str):
+                row_blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                        "field": "parent_task_id",
+                    }
+                )
+            elif parent_uuid_value is not None and not isinstance(
+                parent_uuid_value, str
+            ):
+                row_blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                        "field": "parent_task_uuid",
+                    }
+                )
+            elif parent_uuid is None and (not parent_id or parent_id in owner_aliases):
+                owner_uuid, owner_basis = task.task_uuid, "bundle_owner"
+            else:
+                owner_uuid, owner_basis, owner_blocker = resolve_target(
+                    task, path, "parent_task_uuid", parent_id, parent_uuid
+                )
+                if owner_blocker is not None:
+                    row_blockers.append(owner_blocker)
+
+            required_id_value = metadata.get("required_task_id")
+            if required_id_value is None or required_id_value == "":
+                required_id_value = metadata.get("task_id")
+            required_id = (
+                required_id_value if isinstance(required_id_value, str) else None
+            )
+            required_uuid_value = metadata.get("required_task_uuid")
+            required_uuid = (
+                required_uuid_value if isinstance(required_uuid_value, str) else None
+            )
+            if required_id_value is not None and not isinstance(required_id_value, str):
+                row_blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                        "field": "required_task_id",
+                    }
+                )
+                required_target, required_basis = None, None
+            elif required_uuid_value is not None and not isinstance(
+                required_uuid_value, str
+            ):
+                row_blockers.append(
+                    {
+                        "code": "invalid_completed_receipt_relationship",
+                        "source_ledger_ref": task.namespace.ref,
+                        "path": str(path),
+                        "field": "required_task_uuid",
+                    }
+                )
+                required_target, required_basis = None, None
+            else:
+                required_target, required_basis, required_blocker = resolve_target(
+                    task, path, "required_task_uuid", required_id, required_uuid
+                )
+                if required_blocker is not None:
+                    row_blockers.append(required_blocker)
+
+            values: dict[str, object] | None = None
+            changed_fields: list[str] = []
+            if owner_uuid is not None and required_target is not None:
+                values = {
+                    "parent_task_id": inventory.project_aliases[owner_uuid],
+                    "parent_task_uuid": str(owner_uuid),
+                    "task_id": inventory.project_aliases[required_target],
+                    "required_task_id": inventory.project_aliases[required_target],
+                    "required_task_uuid": str(required_target),
+                }
+                changed_fields = [
+                    field for field in fields if metadata.get(field) != values[field]
+                ]
+            row = {
+                "source_ledger_ref": task.namespace.ref,
+                "source_task_uuid": str(task.task_uuid),
+                "relative_path": path.relative_to(task.path).as_posix(),
+                "source_path": str(path),
+                "source_sha256": source_sha256,
+                "decision": (
+                    "blocked"
+                    if row_blockers
+                    else "backfill"
+                    if changed_fields
+                    else "stable"
+                ),
+                "fields": changed_fields,
+                "values": values,
+                "basis": {
+                    "parent": owner_basis,
+                    "required": required_basis,
+                },
+                "blockers": row_blockers,
+            }
+            rows.append(row)
+            blockers.extend(row_blockers)
+
+    rows.sort(
+        key=lambda item: (
+            str(item["source_ledger_ref"]),
+            str(item["source_task_uuid"]),
+            str(item["relative_path"]),
+        )
+    )
+    blockers.sort(
+        key=lambda item: (
+            str(item.get("code", "")),
+            str(item.get("path", "")),
+            str(item.get("field", "")),
+        )
+    )
+    return rows, blockers
+
+
+def _completed_receipt_relationship_overrides(
+    rows: list[dict[str, object]],
+) -> dict[str, dict[str, object]]:
+    return {
+        str(row["source_path"]): values
+        for row in rows
+        if row.get("decision") in {"backfill", "stable"}
+        and isinstance((values := row.get("values")), dict)
+    }
+
+
 def _task_relationship_blockers(
-    inventory: Any, introductions: dict[tuple[str, str], str]
+    inventory: Any,
+    introductions: dict[tuple[str, str], str],
+    metadata_overrides: dict[str, dict[str, object]] | None = None,
 ) -> tuple[int, list[dict[str, object]]]:
     blockers: list[dict[str, object]] = []
     relationship_count = 0
@@ -570,12 +996,16 @@ def _task_relationship_blockers(
                 inventory.project_aliases,
                 inventory.resolver,
                 introductions,
+                metadata_overrides,
             )
             blockers.extend(task_blockers)
             for path in sorted(task.path.rglob("*.md")):
                 if path.is_symlink():
                     continue
                 metadata, _body = read_front_matter_document(path)
+                override = (metadata_overrides or {}).get(str(path))
+                if override is not None:
+                    metadata = {**metadata, **override}
                 for relation_key in relation_fields:
                     uuid_key = relation_key.removesuffix("_id") + "_uuid"
                     if (
@@ -657,15 +1087,22 @@ def _layout6_source_summary(
         for item in event_assessment.unresolved_events
         if item.get("code") == "ambiguous_task_alias_reference"
     ]
+    reviewable_groups = _reviewable_event_groups(reviewable_events)
     reviewable_snapshots = [
         item
         for item in snapshot_assessment.blockers
         if item.get("code") == "ambiguous_workspace_snapshot_owner"
     ]
     attribution_remediation = None
-    if reviewable_events or reviewable_snapshots or task_identity_candidates:
+    if (
+        reviewable_events
+        or reviewable_groups
+        or reviewable_snapshots
+        or task_identity_candidates
+    ):
         attribution_remediation = {
             "event_count": len(reviewable_events),
+            "event_group_count": len(reviewable_groups),
             "workspace_snapshot_count": len(reviewable_snapshots),
             "task_identity_group_count": len(task_identity_candidates),
             "template_command": (
@@ -680,6 +1117,7 @@ def _layout6_source_summary(
         "layout_version": 6,
         "source_fingerprint": source_fingerprint,
         "reviewable_task_identity_groups": task_identity_candidates,
+        "reviewable_event_groups": reviewable_groups,
         "reviewed_attribution": (
             attribution_data.summary() if attribution_data is not None else None
         ),
@@ -754,6 +1192,9 @@ def _layout6_source_summary(
                 "task_id": item.normalized.task_id,
                 "basis": item.basis,
                 "history_basis": item.history_basis,
+                "reviewed_group_id": item.reviewed_group_id,
+                "event_map_sha256": item.reviewed_event_map_sha256,
+                "event_map_schema_version": item.reviewed_event_map_schema_version,
             }
             for item in event_assessment.resolved_events
         ],
@@ -896,8 +1337,17 @@ def build_layout6_provider_plan(
         reconcile_duplicate_identities(inventory, introductions.id_map)
     )
     blockers.extend(task_blockers)
+    completed_receipt_relationships, relation_blockers = (
+        _plan_completed_receipt_relationship_backfills(
+            inventory, completed_receipt_recovery.reallocated
+        )
+    )
+    blockers.extend(relation_blockers)
+    relationship_overrides = _completed_receipt_relationship_overrides(
+        completed_receipt_relationships
+    )
     relationship_count, relationship_blockers = _task_relationship_blockers(
-        inventory, introductions.id_map
+        inventory, introductions.id_map, relationship_overrides
     )
     blockers.extend(relationship_blockers)
     releases = collect_releases(namespaces, inventory.resolver)
@@ -916,6 +1366,48 @@ def build_layout6_provider_plan(
     reviewed_active_pointer_resolution, active_blockers = (
         _review_ambiguous_active_task_references(
             active_blockers, active_task, source_fingerprint
+        )
+    )
+    active_task_pointer_fingerprints: list[dict[str, str]] = []
+    for namespace in namespaces:
+        pointer_path = namespace.active_task_path
+        if pointer_path.is_symlink() or not pointer_path.is_file():
+            continue
+        try:
+            pointer_digest = hashlib.sha256(pointer_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            active_blockers.append(
+                {
+                    "code": "invalid_active_task",
+                    "source_ledger_ref": namespace.ref,
+                    "path": str(pointer_path),
+                    "message": str(exc),
+                }
+            )
+            continue
+        active_task_pointer_fingerprints.append(
+            {
+                "source_ledger_ref": namespace.ref,
+                "path": str(pointer_path),
+                "sha256": pointer_digest,
+            }
+        )
+    pointer_sha_by_path = {
+        item["path"]: item["sha256"] for item in active_task_pointer_fingerprints
+    }
+    for decision in reviewed_active_pointer_resolution:
+        path = decision.get("path")
+        decision["pointer_sha256"] = (
+            pointer_sha_by_path.get(path) if isinstance(path, str) else None
+        )
+    _add_active_task_candidate_details(
+        reviewed_active_pointer_resolution,
+        completed_receipt_recovery.reallocated,
+        inventory,
+    )
+    active_blockers.extend(
+        _active_task_recovery_run_blockers(
+            reviewed_active_pointer_resolution, completed_receipt_recovery.reallocated
         )
     )
     blockers.extend(active_blockers)
@@ -1027,6 +1519,9 @@ def build_layout6_provider_plan(
         control_choices=control_choices,
         control_warnings=control_warnings,
     )
+    source_summary["completed_receipt_relationship_backfills"] = (
+        completed_receipt_relationships
+    )
     recovery_rows = completed_receipt_recovery.plan_rows()
     for row, item in zip(
         recovery_rows, completed_receipt_recovery.reallocated, strict=True
@@ -1035,6 +1530,9 @@ def build_layout6_provider_plan(
     source_summary["completed_receipt_reallocations"] = recovery_rows
     source_summary["reviewed_active_pointer_resolution"] = (
         reviewed_active_pointer_resolution
+    )
+    source_summary["active_task_pointer_fingerprints"] = (
+        active_task_pointer_fingerprints
     )
     source_summary["live_task_uuids"] = sorted(
         str(task.task_uuid) for task in inventory.tasks

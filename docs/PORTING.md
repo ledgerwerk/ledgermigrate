@@ -1,8 +1,6 @@
-# Porting existing migrations
-
-This MVP was prepared from current source snapshots of Ledgercore, Taskledger,
-Releaseledger, and Archledger. The objective is behavior-preserving extraction,
-followed by deletion of migration code from the product repositories.
+This porting map records the source snapshots used to build the MVP and the
+current extraction status. Historical transitions must preserve released
+behavior, then be validated by the current product doctor.
 
 ## Taskledger
 
@@ -12,7 +10,45 @@ Current canonical target in the inspected snapshot:
 - record schema: 1
 - config version: 3
 
-Primary source migration files to move/replace:
+### Extracted Taskledger support and recovery contract
+
+The provider has implemented the complete route to layout 7:
+
+```text
+taskledger:pre-storage-meta -> taskledger:layout-4 -> taskledger:layout-5
+  -> taskledger:layout-6 -> taskledger:layout-7
+```
+
+The built-in recipes cover the 41 tagged releases from v0.1.0 through v0.8.7:
+layout 2 (v0.1.0-v0.1.2), layout 3 (v0.2.0-v0.5.2), two layout-5 topology
+families (v0.6.0-v0.6.11), layout 6 (v0.7.0-v0.8.6), and current layout 7
+(v0.8.7). The post-removal 41-tag benchmark passed 41/41, with current doctor
+validation for migrated projects. The report and per-tag logs are retained in
+`/tmp/taskledger-41tag-benchmark-0003/`.
+
+Ten supplemental recovery fixtures are intentionally synthetic because released
+versions do not naturally produce interrupted publication, corrupted backups,
+ambiguous mixed task ownership, or reviewed event-map v2 inputs. The fixture TOML
+records the synthetic reason for every case. The suite covers five apply/resume/
+rollback paths and five blocking paths, all with current-doctor or source-integrity
+assertions.
+
+Recovery safety contracts:
+
+- Relationship aliases are backfilled only when ownership is unambiguous. Multiple
+  candidates block instead of choosing by ordering or timestamp.
+- Grouped event attribution is source-fingerprint-bound, records group and map
+  provenance, requires exact event coverage, and preserves original event bytes.
+  Stale or overlapping decisions block.
+- Active-task pointer recovery requires an explicit reviewed clear or UUID rebind.
+  Running runs and protected symlink paths block. The transaction journal binds
+  exact source/staged pointer bytes to verified runtime backups.
+- Apply is journaled. Interrupted publication can resume only while unmanaged
+  content remains unchanged. Rollback restores exact source bytes, and a corrupted
+  backup blocks rather than risking further mutation.
+- Migration completion is not accepted until the current Taskledger doctor reports
+  a healthy project.
+  Historical Taskledger source migration files from the bootstrap porting map:
 
 ```text
 taskledger/cli_migrate.py
@@ -35,13 +71,14 @@ taskledger/storage/migrations.py
 taskledger/storage/task_directory_migration.py
 ```
 
-Important non-migration dependencies that must be reduced to portable parsing
-or replaced with Ledgercore/generic equivalents include task identity, event
-identity history/maps, mixed-layout journals, project binding/config/context,
-front matter, events, locks, storage metadata, task-directory provenance, and
-recovery transactions.
-
-Port order recommended by risk:
+This is the original source map, not a list of files that should remain in
+Taskledger. The historical mutators and their recovery CLI have been removed.
+Taskledger retains a stable handoff module and a read-only record-schema scanner.
+`migration_quiescence.py` remains only for current-format Ledgercore mount changes.
+Post-migration identity-attribution history is read as evidence, not rewritten by
+Taskledger. The migrated transition implementations live under
+`ledgermigrate/tools/taskledger/migrations/`.
+Implemented Taskledger route order:
 
 1. layout 6 -> 7, including the reviewed-attribution fix and correct global
    `task_id="*"` event semantics;
@@ -68,6 +105,10 @@ Its main non-migration dependencies are storage config, storage paths, locking,
 storage store/health, errors, and the Ledgercore backend. Extract storage-format
 parsing and mutation behavior; do not depend on current Releaseledger services
 at ledgermigrate runtime.
+
+Current provider status: the Releaseledger detection contract exists, but its
+mutating route is unimplemented. Historical benchmark and doctor evidence are
+still required before product-side migration code can be removed.
 
 ## Archledger
 
@@ -100,6 +141,10 @@ archledger/migrations/storage_layout.py
 Do not collapse metadata, identity, project-layout and storage-layout transitions
 into one opaque operation. Replace the bootstrap umbrella step with exact edges
 as historical benchmark tags establish producer formats.
+
+Current provider status: the Archledger detection contract exists, but its
+mutating route is unimplemented. Historical benchmark and doctor evidence are
+still required before product-side migration code can be removed.
 
 ## Porting rule
 

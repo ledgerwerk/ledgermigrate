@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import stat
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -206,6 +208,46 @@ def test_active_task_input_is_normalized_and_bound_to_plan_id(
     )
     assert cleared_source["active_task_target"] is None
     assert explicit_source["active_task_target"]["selected_by"] == "explicit"
+
+
+def test_active_task_staged_pointer_is_rolled_back_after_later_stage_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context)
+    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
+    active_path.parent.mkdir(parents=True)
+    original_bytes = (
+        b"object_type: active_task\nschema_version: 1\n"
+        + f"task_id: task-0001\ntask_uuid: {task_uuid}\n".encode()
+    )
+    active_path.write_bytes(original_bytes)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_write_runtime_controls = apply_module._write_runtime_controls
+
+    def fail_after_active_task_write(
+        source_summary: dict[str, Any], runtime_stage: Path
+    ) -> None:
+        assert (runtime_stage / "active-task.yaml").is_file()
+        raise OSError("injected post-pointer stage failure")
+
+    monkeypatch.setattr(
+        apply_module, "_write_runtime_controls", fail_after_active_task_write
+    )
+    with pytest.raises(OSError, match="injected post-pointer stage failure"):
+        apply_plan(provider, plan)
+    assert active_path.read_bytes() == original_bytes
+    physical_backups = plan.provider_data["migration_plan"]["physical_backups"]
+    assert not any(Path(item["backup"]).exists() for item in physical_backups)
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+    monkeypatch.setattr(
+        apply_module, "_write_runtime_controls", original_write_runtime_controls
+    )
+    result = apply_plan(provider, plan)
+    assert result.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
 
 
 def test_unknown_inputs_and_invalid_attribution_paths_are_rejected(
@@ -527,6 +569,95 @@ def test_reviewed_event_attribution_template_is_exact_and_source_bound(
     assert repeated.provider_receipt_path == applied.provider_receipt_path
 
 
+def test_grouped_event_review_is_recorded_in_migration_receipt_and_backup(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context, "task-0042")
+    _write_task(context, "task-0042")
+    event_path = (
+        context.mounts["logs"] / "ledgers" / "main" / "events" / "2026-11-13.ndjson"
+    )
+    event_path.parent.mkdir(parents=True)
+    events = [
+        {
+            "schema_version": 1,
+            "object_type": "event",
+            "file_version": "v2",
+            "event_id": f"evt-grouped-{index}",
+            "ts": f"2026-11-13T04:05:0{index}+00:00",
+            "event": "task.updated",
+            "task_id": "task-0042",
+            "actor": {"actor_type": "agent", "actor_name": "test"},
+            "harness": None,
+            "data": {},
+        }
+        for index in (1, 2)
+    ]
+    original_event_bytes = b"".join(
+        (json.dumps(event, sort_keys=True) + "\n").encode("utf-8") for event in events
+    )
+    event_path.write_bytes(original_event_bytes)
+
+    provider = TaskledgerProvider()
+    template_path = tmp_path / "grouped-event-template.yaml"
+    provider.write_attribution_template(context.project_root, template_path)
+    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+    group = template["event_groups"][0]
+    assert group["event_ids"] == ["evt-grouped-1", "evt-grouped-2"]
+    task_uuid = group["candidate_task_uuids"][0]
+    group["task_uuid"] = task_uuid
+    reviewed_path = tmp_path / "grouped-event-map.yaml"
+    reviewed_path.write_text(yaml.safe_dump(template), encoding="utf-8")
+
+    plan = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    source = plan.provider_data["migration_plan"]["source"]
+    assert source["unresolved_events"] == []
+    reviewed_attribution = source["reviewed_attribution"]
+    assert reviewed_attribution["event_group_decision_count"] == 1
+    assert reviewed_attribution["event_groups"][0]["group_id"] == group["group_id"]
+    resolutions = [
+        row
+        for row in source["event_resolutions"]
+        if row["event_id"] in group["event_ids"]
+    ]
+    assert len(resolutions) == group["event_count"]
+    assert all(row["reviewed_group_id"] == group["group_id"] for row in resolutions)
+    assert all(
+        row["event_map_sha256"] == reviewed_attribution["content_sha256"]
+        for row in resolutions
+    )
+
+    applied = apply_plan(provider, plan)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    receipt = json.loads(
+        Path(applied.provider_receipt_path).read_text(encoding="utf-8")
+    )
+    receipt_attribution = receipt["reviewed_attribution"]
+    assert receipt_attribution["event_groups"][0]["group_id"] == group["group_id"]
+    receipt_rows = [
+        row
+        for row in receipt["event_resolutions"]
+        if row["event_id"] in group["event_ids"]
+    ]
+    assert all(row["reviewed_group_id"] == group["group_id"] for row in receipt_rows)
+
+    backups = applied.details["step_results"][0]["details"]["physical_backups"]
+    log_backup = next(
+        Path(row["backup"])
+        for row in backups
+        if row["root"] == str(context.mounts["logs"])
+    )
+    assert (
+        log_backup / "ledgers" / "main" / "events" / event_path.name
+    ).read_bytes() == original_event_bytes
+
+
 def test_apply_resumes_after_index_rebuild_failure(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -553,11 +684,11 @@ def test_apply_resumes_after_index_rebuild_failure(
         )
         if not failed:
             failed = True
-            raise OSError("injected index rebuild interruption")
+            raise KeyboardInterrupt("injected index rebuild interruption")
         original_rebuild(committed)
 
     monkeypatch.setattr(apply_module, "_rebuild_committed_indexes", fail_once)
-    with pytest.raises(OSError, match="injected index rebuild interruption"):
+    with pytest.raises(KeyboardInterrupt, match="injected index rebuild interruption"):
         apply_plan(provider, plan)
 
     receipt_path = (
@@ -598,11 +729,13 @@ def test_apply_resumes_after_storage_metadata_write_failure(
         nonlocal failed
         if path == context.storage_path and not failed:
             failed = True
-            raise OSError("injected storage metadata interruption")
+            raise KeyboardInterrupt("injected storage metadata interruption")
         original_atomic_write(path, content)
 
     monkeypatch.setattr(apply_module, "atomic_write_text", fail_storage_metadata)
-    with pytest.raises(OSError, match="injected storage metadata interruption"):
+    with pytest.raises(
+        KeyboardInterrupt, match="injected storage metadata interruption"
+    ):
         apply_plan(provider, plan)
 
     receipt_path = (
@@ -632,7 +765,188 @@ def test_apply_resumes_after_storage_metadata_write_failure(
     assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
 
 
-def test_apply_resumes_after_partial_root_publication(
+def test_apply_error_after_metadata_write_rolls_back_exact_bytes_and_modes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context)
+    tasks_dir = context.mounts["data"] / "ledgers" / "main" / "tasks"
+    task_path = tasks_dir / task_uuid / "task.md"
+    event_path = _write_task_event(context, "main", "evt-rollback", task_uuid)
+    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
+    active_path.parent.mkdir(parents=True)
+    active_bytes = (
+        b"object_type: active_task\nschema_version: 1\n"
+        b"task_id: task-0001\n"
+        + f"task_uuid: {task_uuid}\n".encode()
+        + b"activated_at: '2026-01-03T00:00:00+00:00'\n"
+    )
+    active_path.write_bytes(active_bytes)
+    receipt_path = context.mounts["data"] / "receipts" / "previous.json"
+    receipt_path.parent.mkdir()
+    receipt_bytes = b'{"status":"complete","evidence":"preserve"}\n'
+    receipt_path.write_bytes(receipt_bytes)
+    for path in (
+        context.storage_path,
+        task_path,
+        event_path,
+        active_path,
+        receipt_path,
+    ):
+        path.chmod(0o640)
+    original_files = {
+        path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        for path in (
+            context.storage_path,
+            task_path,
+            event_path,
+            active_path,
+            receipt_path,
+        )
+    }
+    original_root_digests = {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    }
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_atomic_write = apply_module.atomic_write_text
+    failed = False
+
+    def write_metadata_then_fail(path: Path, content: str) -> None:
+        nonlocal failed
+        original_atomic_write(path, content)
+        if path == context.storage_path and not failed:
+            failed = True
+            raise OSError("injected failure after metadata write")
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", write_metadata_then_fail)
+    with pytest.raises(OSError, match="injected failure after metadata write"):
+        apply_plan(provider, plan)
+
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert journal["status"] == "rolled_back"
+    assert journal["rollback"]["status"] == "complete"
+    for path, (contents, mode) in original_files.items():
+        assert path.read_bytes() == contents
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+    assert {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    } == original_root_digests
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", original_atomic_write)
+    applied = apply_plan(provider, plan)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert apply_plan(provider, plan).status == "already_applied"
+
+
+def test_apply_recovers_after_receipt_restore_failure(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    receipt_path = context.mounts["data"] / "receipts" / "previous.json"
+    receipt_path.parent.mkdir()
+    receipt_path.write_bytes(b'{"status":"complete"}\n')
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_atomic_write = apply_module.atomic_write_text
+    original_restore = apply_module._restore_layout7_mount_root
+    failed_metadata = False
+    failed_restore = False
+    data_root = context.mounts["data"].resolve()
+
+    def write_metadata_then_fail(path: Path, content: str) -> None:
+        nonlocal failed_metadata
+        original_atomic_write(path, content)
+        if path == context.storage_path and not failed_metadata:
+            failed_metadata = True
+            raise OSError("injected apply failure before receipt restore")
+
+    def fail_receipt_restore_once(
+        root: Path,
+        backup: Path,
+        staged_backup: Path,
+        displaced_root: Path,
+        expected_digest: str,
+        initial_digest: str,
+    ) -> None:
+        nonlocal failed_restore
+        if root == data_root and not failed_restore:
+            failed_restore = True
+            raise OSError("injected receipt restore failure")
+        original_restore(
+            root,
+            backup,
+            staged_backup,
+            displaced_root,
+            expected_digest,
+            initial_digest,
+        )
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", write_metadata_then_fail)
+    monkeypatch.setattr(
+        apply_module, "_restore_layout7_mount_root", fail_receipt_restore_once
+    )
+    with pytest.raises(ApplyError) as failed_apply:
+        apply_plan(provider, plan)
+    assert failed_apply.value.code == "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    failed_journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert failed_journal["status"] == "rollback_failed"
+    assert failed_journal["rollback"]["status"] == "failed"
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", original_atomic_write)
+    recovered = apply_plan(provider, plan)
+    assert recovered.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert any(
+        (Path(path) / "receipts" / "previous.json").read_bytes()
+        == b'{"status":"complete"}\n'
+        for path in recovered.backup_paths
+    )
+    assert apply_plan(provider, plan).status == "already_applied"
+
+
+def test_apply_error_after_bundle_move_rolls_back_before_metadata_write(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    _write_task(context)
+    original_root_digests = {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    }
+    original_storage_bytes = context.storage_path.read_bytes()
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_publish = apply_module._publish_stage
+    failed = False
+
+    def publish_then_fail(stage: Path, root: Path, managed: dict[Path, str]) -> None:
+        nonlocal failed
+        original_publish(stage, root, managed)
+        if not failed:
+            failed = True
+            raise OSError("injected failure after bundle move")
+
+    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_fail)
+    with pytest.raises(OSError, match="injected failure after bundle move"):
+        apply_plan(provider, plan)
+
+    journal = json.loads(
+        apply_module._layout7_journal_path(context, plan).read_text(encoding="utf-8")
+    )
+    assert journal["status"] == "rolled_back"
+    assert context.storage_path.read_bytes() == original_storage_bytes
+    assert {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    } == original_root_digests
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+
+def test_corrupted_backup_blocks_automatic_rollback_and_retry(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     context = _context(tmp_path, monkeypatch)
@@ -640,19 +954,83 @@ def test_apply_resumes_after_partial_root_publication(
     provider = TaskledgerProvider()
     plan = build_plan(provider, context.project_root)
     original_publish = apply_module._publish_stage
-    published_once = False
+    corrupted = False
+
+    def publish_then_corrupt_backup(
+        stage: Path, root: Path, managed: dict[Path, str]
+    ) -> None:
+        nonlocal corrupted
+        original_publish(stage, root, managed)
+        if not corrupted:
+            corrupted = True
+            backup = root.with_name(
+                f"{root.name}.layout6-backup-"
+                f"{plan.source_fingerprint.removeprefix('sha256:')[:12]}"
+            )
+            (backup / "tampered-after-backup").write_text("changed", encoding="utf-8")
+            raise OSError("injected failure with corrupted backup")
+
+    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_corrupt_backup)
+    with pytest.raises(ApplyError) as failed_apply:
+        apply_plan(provider, plan)
+    assert failed_apply.value.code == "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert journal["status"] == "rollback_failed"
+    live_digests = {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    }
+
+    with pytest.raises(ApplyError) as blocked_retry:
+        apply_plan(provider, plan)
+    assert blocked_retry.value.code == "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+    assert {
+        str(root): path_digest(root) for root in set(context.mounts.values())
+    } == live_digests
+
+
+def test_apply_resumes_after_partial_root_publication(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    task_uuid = _write_task(context)
+    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
+    active_path.parent.mkdir(parents=True)
+    active_path.write_text(
+        yaml.safe_dump(
+            {
+                "object_type": "active_task",
+                "schema_version": 1,
+                "task_id": "task-0001",
+                "task_uuid": task_uuid,
+                "activated_at": "2026-01-03T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    original_active_bytes = active_path.read_bytes()
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    source = plan.provider_data["migration_plan"]["source"]
+    assert (
+        source["active_task_pointer_fingerprints"][0]["sha256"]
+        == hashlib.sha256(original_active_bytes).hexdigest()
+    )
+    original_publish = apply_module._publish_stage
+    interrupted_after_runtime = False
+    original_runtime_root = context.mounts["runtime"].resolve()
 
     def publish_then_interrupt(
         stage: Path, root: Path, managed: dict[Path, str]
     ) -> None:
-        nonlocal published_once
+        nonlocal interrupted_after_runtime
         original_publish(stage, root, managed)
-        if not published_once:
-            published_once = True
-            raise OSError("injected publication interruption")
+        if root == original_runtime_root and not interrupted_after_runtime:
+            interrupted_after_runtime = True
+            raise KeyboardInterrupt("injected publication interruption")
 
     monkeypatch.setattr(apply_module, "_publish_stage", publish_then_interrupt)
-    with pytest.raises(OSError, match="injected publication interruption"):
+    with pytest.raises(KeyboardInterrupt, match="injected publication interruption"):
         apply_plan(provider, plan)
 
     journal_path = (
@@ -661,19 +1039,84 @@ def test_apply_resumes_after_partial_root_publication(
         / "taskledger-layout6-to-layout7"
         / f"{plan.plan_id}.json"
     )
-    assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == (
-        "publishing"
+    journal_value = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert journal_value["status"] == "publishing"
+    active_recovery = journal_value["active_task_recovery"]
+    journal_pointer = active_recovery["source_pointers"][0]
+    assert {
+        key: journal_pointer[key] for key in ("source_ledger_ref", "path", "sha256")
+    } == source["active_task_pointer_fingerprints"][0]
+    assert base64.b64decode(journal_pointer["before_contents_base64"]) == (
+        original_active_bytes
     )
+    assert active_recovery["target"]["task_uuid"] == task_uuid
+    assert (
+        base64.b64decode(active_recovery["target"]["contents_base64"])
+        == Path(active_recovery["target"]["staged_path"]).read_bytes()
+    )
+    published_active_pointer = context.mounts["runtime"] / "active-task.yaml"
+    assert published_active_pointer.read_bytes() == base64.b64decode(
+        active_recovery["target"]["contents_base64"]
+    )
+    assert active_path.read_bytes() == original_active_bytes
+    original_journal_bytes = journal_path.read_bytes()
+    tampered_journal = json.loads(original_journal_bytes)
+    tampered_journal["active_task_recovery"]["target"]["sha256"] = "0" * 64
+    journal_path.write_text(json.dumps(tampered_journal), encoding="utf-8")
+    with pytest.raises(ApplyError) as changed_active_journal:
+        apply_plan(provider, plan)
+    assert changed_active_journal.value.code == "TASKLEDGER_LAYOUT7_JOURNAL_INVALID"
+    assert active_path.read_bytes() == original_active_bytes
+    journal_path.write_bytes(original_journal_bytes)
     monkeypatch.setattr(apply_module, "_publish_stage", original_publish)
 
     recovered = apply_plan(provider, plan)
 
     assert recovered.status == "applied"
     assert provider.verify_local(context.project_root).status == "current"
-    assert json.loads(journal_path.read_text(encoding="utf-8"))["status"] == (
-        "complete"
+    completed_journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert completed_journal["status"] == "complete"
+    runtime_backup = Path(
+        completed_journal["active_task_recovery"]["runtime_backup"]["path"]
     )
+    assert (
+        runtime_backup / "checkouts" / "main" / "active-task.yaml"
+    ).read_bytes() == original_active_bytes
     assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+
+
+def test_resume_rejects_unmanaged_source_change_after_partial_publication(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    unmanaged = context.mounts["data"] / "unmanaged.txt"
+    unmanaged.write_text("before", encoding="utf-8")
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    original_publish = apply_module._publish_stage
+
+    def publish_then_interrupt(
+        stage: Path, root: Path, managed: dict[Path, str]
+    ) -> None:
+        original_publish(stage, root, managed)
+        raise KeyboardInterrupt("injected process interruption")
+
+    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="injected process interruption"):
+        apply_plan(provider, plan)
+    unmanaged.write_text("external change", encoding="utf-8")
+    monkeypatch.setattr(apply_module, "_publish_stage", original_publish)
+
+    with pytest.raises(ApplyError) as stale_resume:
+        apply_plan(provider, plan)
+
+    assert stale_resume.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert unmanaged.read_text(encoding="utf-8") == "external change"
+    journal = json.loads(
+        apply_module._layout7_journal_path(context, plan).read_text(encoding="utf-8")
+    )
+    assert journal["status"] == "publishing"
 
 
 def test_apply_resumes_after_publication_before_provider_receipt(
@@ -686,12 +1129,14 @@ def test_apply_resumes_after_publication_before_provider_receipt(
     original_finalize = apply_module._finalize_layout7_migration
 
     def interrupt_before_receipt(*args: Any, **kwargs: Any) -> Any:
-        raise OSError("injected post-publication interruption")
+        raise KeyboardInterrupt("injected post-publication interruption")
 
     monkeypatch.setattr(
         apply_module, "_finalize_layout7_migration", interrupt_before_receipt
     )
-    with pytest.raises(OSError, match="injected post-publication interruption"):
+    with pytest.raises(
+        KeyboardInterrupt, match="injected post-publication interruption"
+    ):
         apply_plan(provider, plan)
 
     receipt_path = (
@@ -736,7 +1181,7 @@ def test_apply_recovers_at_finalization_boundaries(
         nonlocal raised
         if not raised:
             raised = True
-            raise OSError(f"injected {failure_point} interruption")
+            raise KeyboardInterrupt(f"injected {failure_point} interruption")
 
     original_digests = {
         str(root): path_digest(root) for root in set(context.mounts.values())
@@ -829,7 +1274,9 @@ def test_apply_recovers_at_finalization_boundaries(
         monkeypatch.setattr(apply_module.shutil, "rmtree", fail_stage_cleanup)
         restore = lambda: monkeypatch.setattr(apply_module.shutil, "rmtree", original)
 
-    with pytest.raises(OSError, match=f"injected {failure_point} interruption"):
+    with pytest.raises(
+        KeyboardInterrupt, match=f"injected {failure_point} interruption"
+    ):
         apply_plan(provider, plan)
     restore()
 
@@ -1109,6 +1556,41 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
     receipt_path = tasks.parent / "task-directory-migration-v5-to-v6.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     provider = TaskledgerProvider()
+    requirement_path = tasks / "task-0001" / "requirements" / "req-0001.md"
+    requirement_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write_requirement(required_uuid: str | None) -> None:
+        uuid_line = (
+            f"required_task_uuid: {required_uuid}\n"
+            if required_uuid is not None
+            else ""
+        )
+        required_id = "task-0099" if required_uuid is not None else "task-0001"
+        requirement_path.write_text(
+            "---\n"
+            "schema_version: 1\n"
+            "object_type: requirement\n"
+            "id: req-0001\n"
+            f"task_id: {required_id}\n"
+            f"required_task_id: {required_id}\n"
+            "parent_task_id: task-0001\n"
+            f"{uuid_line}"
+            "---\n"
+            "Requirement body.\n",
+            encoding="utf-8",
+        )
+
+    write_requirement(None)
+    ambiguous_requirement_bytes = requirement_path.read_bytes()
+    ambiguous_plan = build_plan(provider, context.project_root)
+    ambiguous_blockers = ambiguous_plan.provider_data["migration_plan"]["blockers"]
+    assert any(
+        blocker["code"] == "ambiguous_task_alias_reference"
+        and blocker.get("path") == str(requirement_path)
+        for blocker in ambiguous_blockers
+    )
+    assert requirement_path.read_bytes() == ambiguous_requirement_bytes
+    write_requirement(historical_uuid)
 
     initial_plan = build_plan(provider, context.project_root)
     initial_source = initial_plan.provider_data["migration_plan"]["source"]
@@ -1126,17 +1608,114 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
         ),
         encoding="utf-8",
     )
+    original_active_bytes = active_path.read_bytes()
     ambiguous_plan = build_plan(provider, context.project_root)
     assert any(
         blocker["code"] == "ambiguous_task_alias_reference"
         for blocker in ambiguous_plan.provider_data["migration_plan"]["blockers"]
     )
+    unknown_active_override = str(uuid7())
+    invalid_rebind_plan = build_plan(
+        provider,
+        context.project_root,
+        inputs={"active_task": unknown_active_override},
+    )
+    invalid_rebind_blockers = invalid_rebind_plan.provider_data["migration_plan"][
+        "blockers"
+    ]
+    assert any(
+        blocker["code"] == "unknown_active_task_override"
+        for blocker in invalid_rebind_blockers
+    )
+    assert any(
+        blocker["code"] == "ambiguous_task_alias_reference"
+        for blocker in invalid_rebind_blockers
+    )
+    candidate_directory = tasks / "task-0001"
+    runs_dir = candidate_directory / "runs"
+    run_path = runs_dir / "run-active-recovery.md"
+    runs_dir.mkdir()
+    run_path.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "object_type: run\n"
+        "run_id: run-active-recovery\n"
+        "task_id: task-0001\n"
+        "run_type: implementation\n"
+        "status: running\n"
+        "started_at: '2026-01-03T00:00:00+00:00'\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    historical_run_path = tasks / historical_uuid / "runs" / "run-historical.md"
+    historical_run_path.parent.mkdir()
+    historical_run_path.write_text(
+        "---\n"
+        "schema_version: 1\n"
+        "object_type: run\n"
+        "run_id: run-historical\n"
+        "task_id: task-0001\n"
+        "run_type: implementation\n"
+        "status: running\n"
+        "started_at: '2024-01-03T00:00:00+00:00'\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    running_plan = build_plan(
+        provider, context.project_root, inputs={"active_task": "clear"}
+    )
+    running_blocker = next(
+        blocker
+        for blocker in running_plan.provider_data["migration_plan"]["blockers"]
+        if blocker["code"] == "active_task_recovery_running_run"
+    )
+    assert {run["run_id"] for run in running_blocker["runs"]} == {
+        "run-active-recovery",
+        "run-historical",
+    }
+    running_target_uuid = running_plan.provider_data["migration_plan"]["source"][
+        "completed_receipt_reallocations"
+    ][0]["task_uuid"]
+    running_rebind_plan = build_plan(
+        provider,
+        context.project_root,
+        inputs={"active_task": running_target_uuid},
+    )
+    assert any(
+        blocker["code"] == "active_task_recovery_running_run"
+        for blocker in running_rebind_plan.provider_data["migration_plan"]["blockers"]
+    )
+    run_path.unlink()
+    runs_dir.rmdir()
+    historical_run_path.unlink()
+    historical_run_path.parent.rmdir()
+    outside_runs = tmp_path / "outside-runs"
+    outside_runs.mkdir()
+    runs_dir.symlink_to(outside_runs, target_is_directory=True)
+    protected_path_plan = build_plan(
+        provider, context.project_root, inputs={"active_task": "clear"}
+    )
+    assert any(
+        blocker["code"] == "symlink_source" and blocker["path"] == str(runs_dir)
+        for blocker in protected_path_plan.provider_data["migration_plan"]["blockers"]
+    )
+    runs_dir.unlink()
     clear_plan = build_plan(
         provider, context.project_root, inputs={"active_task": "clear"}
     )
     clear_source = clear_plan.provider_data["migration_plan"]["source"]
     assert clear_source["active_task_target"] is None
     assert clear_source["reviewed_active_pointer_resolution"][0]["decision"] == "clear"
+    clear_decision = clear_source["reviewed_active_pointer_resolution"][0]
+    assert clear_decision["source_fingerprint"] == clear_source["source_fingerprint"]
+    assert (
+        clear_decision["pointer_sha256"]
+        == clear_source["active_task_pointer_fingerprints"][0]["sha256"]
+    )
+    assert clear_decision["target_task_uuid"] is None
+    assert set(clear_decision["candidate_task_uuids"]) == {
+        item["task_uuid"] for item in clear_decision["candidate_details"]
+    }
     plan = build_plan(
         provider,
         context.project_root,
@@ -1144,14 +1723,48 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
     )
     source = plan.provider_data["migration_plan"]["source"]
     actions = source["completed_receipt_reallocations"]
+    relationship_rows = source["completed_receipt_relationship_backfills"]
+    assert len(relationship_rows) == 1
+    relationship = relationship_rows[0]
+    assert relationship["decision"] == "backfill"
+    assert relationship["fields"] == [
+        "parent_task_id",
+        "parent_task_uuid",
+        "task_id",
+        "required_task_id",
+    ]
+    assert len(relationship["source_sha256"]) == 64
+    assert relationship["basis"] == {
+        "parent": "bundle_owner",
+        "required": "task_uuid",
+    }
+    assert relationship["values"] == {
+        "parent_task_id": "task-0002",
+        "parent_task_uuid": actions[0]["task_uuid"],
+        "task_id": "task-0001",
+        "required_task_id": "task-0001",
+        "required_task_uuid": historical_uuid,
+    }
     assert len(actions) == 1
     assert actions[0]["legacy_task_id"] == "task-0001"
     assert actions[0]["historical_owner"]["task_uuid"] == historical_uuid
     assert actions[0]["proposed_task_id"] == "task-0002"
     assert source["active_task_target"]["task_uuid"] == actions[0]["task_uuid"]
     active_decisions = source["reviewed_active_pointer_resolution"]
+    pointer_fingerprints = source["active_task_pointer_fingerprints"]
+    assert pointer_fingerprints[0]["path"] == str(active_path)
+    active_pointer_sha256 = hashlib.sha256(original_active_bytes).hexdigest()
+    assert pointer_fingerprints[0]["sha256"] == active_pointer_sha256
+    assert active_decisions[0]["pointer_sha256"] == active_pointer_sha256
     assert len(active_decisions) == 1
     assert active_decisions[0]["decision"] == "rebind"
+    candidate_details = active_decisions[0]["candidate_details"]
+    assert [item["generation"] for item in candidate_details] == [
+        "historical_owner",
+        "reallocated_candidate",
+    ]
+    assert candidate_details[0]["task_uuid"] == historical_uuid
+    assert candidate_details[1]["task_uuid"] == actions[0]["task_uuid"]
     assert active_decisions[0]["target_task_uuid"] == actions[0]["task_uuid"]
     assert plan.provider_data["migration_plan"]["blockers"] == []
 
@@ -1168,20 +1781,85 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
     assert not any(Path(item["backup"]).exists() for item in physical_backups)
     assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
     monkeypatch.setattr(apply_module, "_git_conflict_blockers", original_git_probe)
+    original_requirement_bytes = requirement_path.read_bytes()
+    requirement_path.write_bytes(original_requirement_bytes + b"\nchanged")
+    with pytest.raises(ApplyError) as changed_relationship_source:
+        apply_plan(provider, plan)
+    assert changed_relationship_source.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert not any(Path(item["backup"]).exists() for item in physical_backups)
+    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+    requirement_path.write_bytes(original_requirement_bytes)
 
     result = apply_plan(provider, plan)
 
+    data_backup = next(
+        Path(item["backup"])
+        for item in physical_backups
+        if "data" in item["logical_roles"]
+    )
+    assert (
+        data_backup
+        / "ledgers"
+        / "main"
+        / "tasks"
+        / "task-0001"
+        / "requirements"
+        / "req-0001.md"
+    ).read_bytes() == original_requirement_bytes
     assert result.status == "applied"
     assert provider.verify_local(context.project_root).status == "current"
     receipt_value = json.loads(
         Path(result.provider_receipt_path).read_text(encoding="utf-8")
     )
+    assert receipt_value["active_task_pointer_fingerprints"] == pointer_fingerprints
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    journal_value = json.loads(journal_path.read_text(encoding="utf-8"))
+    active_recovery = journal_value["active_task_recovery"]
+    journal_pointer = active_recovery["source_pointers"][0]
+    assert {
+        key: journal_pointer[key] for key in ("source_ledger_ref", "path", "sha256")
+    } == pointer_fingerprints[0]
+    assert base64.b64decode(journal_pointer["before_contents_base64"]) == (
+        original_active_bytes
+    )
+    assert active_recovery["reviewed_decisions"] == active_decisions
+    assert active_recovery["target"]["task_uuid"] == actions[0]["task_uuid"]
+    active_target_bytes = (context.mounts["runtime"] / "active-task.yaml").read_bytes()
+    assert (
+        active_recovery["target"]["sha256"]
+        == hashlib.sha256(active_target_bytes).hexdigest()
+    )
+    assert base64.b64decode(active_recovery["target"]["contents_base64"]) == (
+        active_target_bytes
+    )
+    runtime_backup = Path(active_recovery["runtime_backup"]["path"])
+    assert (
+        runtime_backup / "checkouts" / "main" / "active-task.yaml"
+    ).read_bytes() == original_active_bytes
     active_payload = yaml.safe_load(
         (context.mounts["runtime"] / "active-task.yaml").read_text(encoding="utf-8")
     )
     assert active_payload["task_uuid"] == actions[0]["task_uuid"]
     assert active_payload["activated_at"] == "2025-01-03T00:00:00+00:00"
     assert receipt_value["completed_receipt_reallocations"] == actions
+    assert (
+        receipt_value["completed_receipt_relationship_backfills"] == relationship_rows
+    )
+    migrated_requirement = (
+        context.mounts["data"]
+        / "tasks"
+        / actions[0]["task_uuid"]
+        / "requirements"
+        / "req-0001.md"
+    )
+    requirement_metadata = yaml.safe_load(
+        migrated_requirement.read_text(encoding="utf-8").split("---", 2)[1]
+    )
+    assert requirement_metadata["parent_task_id"] == "task-0002"
+    assert requirement_metadata["parent_task_uuid"] == actions[0]["task_uuid"]
+    assert requirement_metadata["required_task_id"] == "task-0001"
+    assert requirement_metadata["required_task_uuid"] == historical_uuid
+    assert requirement_metadata["task_id"] == "task-0001"
     assert receipt_value["reviewed_active_pointer_resolution"] == active_decisions
     migrated = context.mounts["data"] / "tasks" / actions[0]["task_uuid"] / "task.md"
     metadata = yaml.safe_load(migrated.read_text(encoding="utf-8").split("---", 2)[1])

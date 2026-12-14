@@ -9,7 +9,14 @@ import tomllib
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-from .models import PythonRule, Recipe, TagPolicy, TagSupport, TagSupportStatus
+from .models import (
+    PythonRule,
+    Recipe,
+    RecoveryFixture,
+    TagPolicy,
+    TagSupport,
+    TagSupportStatus,
+)
 
 _TAG_STATUSES = {
     "migrate",
@@ -79,6 +86,36 @@ def load_benchmark_catalog(
     else:
         content = path.read_text(encoding="utf-8")
     return _parse_catalog(content)
+
+
+_RECOVERY_EXPECTATIONS = {"apply", "block", "rollback_then_apply", "resume"}
+
+
+def load_recovery_fixtures(tool: str) -> tuple[RecoveryFixture, ...]:
+    if tool != "taskledger":
+        raise ValueError(f"Recovery benchmarks are not defined for {tool!r}.")
+    resource = files("ledgermigrate").joinpath(
+        "benchmark", "data", "taskledger_recovery.toml"
+    )
+    data = tomllib.loads(resource.read_text(encoding="utf-8"))
+    fixtures: list[RecoveryFixture] = []
+    for row in data.get("fixture", []):
+        expected = str(row["expected"])
+        if expected not in _RECOVERY_EXPECTATIONS:
+            raise ValueError(f"Unsupported recovery fixture expectation: {expected!r}.")
+        fixtures.append(
+            RecoveryFixture(
+                name=str(row["name"]),
+                scenario=str(row["scenario"]),
+                expected=expected,
+                blocker=str(row["blocker"]) if "blocker" in row else None,
+                assertions=tuple(str(item) for item in row.get("assertions", [])),
+                synthetic_reason=str(row.get("synthetic_reason", "")),
+            )
+        )
+    if not fixtures:
+        raise ValueError("The Taskledger recovery benchmark catalog is empty.")
+    return tuple(fixtures)
 
 
 def load_recipes(path: Path) -> tuple[Recipe, ...]:

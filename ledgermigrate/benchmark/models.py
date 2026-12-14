@@ -14,6 +14,16 @@ class Recipe:
     extra_packages: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class RecoveryFixture:
+    name: str
+    scenario: str
+    expected: str
+    blocker: str | None = None
+    assertions: tuple[str, ...] = ()
+    synthetic_reason: str = ""
+
+
 TagSupportStatus = Literal[
     "migrate", "current", "unsupported", "infrastructure_unsupported"
 ]

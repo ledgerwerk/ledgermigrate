@@ -772,23 +772,31 @@ class TaskledgerProvider(ToolProvider):
         pending_journal = pending_layout7_journal(context, plan)
         if pending_journal is not None:
             resumed = resume_layout7_transaction(context, plan, pending_journal)
-            status: Literal["applied", "already_applied"]
-            if resumed.status == "already_applied":
-                status = "already_applied"
+            if resumed.status == "rolled_back":
+                try:
+                    context = _context_for_plan(Path(plan.project_root))
+                except (PlanError, TaskledgerContextError):
+                    return None
             else:
-                status = "applied"
-            return ApplyResult(
-                tool=self.name,
-                project_root=plan.project_root,
-                plan_id=plan.plan_id,
-                status=status,
-                receipt_path=None,
-                backup_path=resumed.backup_paths[0] if resumed.backup_paths else None,
-                steps=tuple(step.step_id for step in plan.steps),
-                backup_paths=resumed.backup_paths,
-                provider_receipt_path=resumed.provider_receipt_path,
-                details={"recovered": True, **resumed.details},
-            )
+                status: Literal["applied", "already_applied"]
+                if resumed.status == "already_applied":
+                    status = "already_applied"
+                else:
+                    status = "applied"
+                return ApplyResult(
+                    tool=self.name,
+                    project_root=plan.project_root,
+                    plan_id=plan.plan_id,
+                    status=status,
+                    receipt_path=None,
+                    backup_path=(
+                        resumed.backup_paths[0] if resumed.backup_paths else None
+                    ),
+                    steps=tuple(step.step_id for step in plan.steps),
+                    backup_paths=resumed.backup_paths,
+                    provider_receipt_path=resumed.provider_receipt_path,
+                    details={"recovered": True, **resumed.details},
+                )
         pending_receipt = pending_layout7_receipt(context, plan)
         if pending_receipt is not None:
             resumed = resume_layout7_finalization(context, plan, pending_receipt)

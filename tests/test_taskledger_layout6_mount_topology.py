@@ -131,3 +131,30 @@ def test_unique_backup_and_managed_replacement_evidence(tmp_path: Path) -> None:
     with pytest.raises(PlanError) as conflict:
         backup_physical_mount_groups(groups, fingerprint)
     assert conflict.value.code == "TASKLEDGER_LAYOUT7_BACKUP_CONFLICT"
+
+
+def test_source_fingerprint_and_backup_bind_file_modes(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    payload = root / "task.md"
+    payload.write_text("source", encoding="utf-8")
+    payload.chmod(0o644)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    groups, blockers = discover_physical_mount_groups(
+        (("data", root), ("logs", logs), ("runtime", runtime))
+    )
+    assert blockers == []
+    fingerprint = fingerprint_physical_mount_groups(groups, blockers)
+    backup_paths, _backups = backup_physical_mount_groups(groups, fingerprint)
+    original_digest = fingerprint_physical_mount_groups(groups, [])
+
+    payload.chmod(0o600)
+
+    assert fingerprint_physical_mount_groups(groups, []) != original_digest
+    with pytest.raises(PlanError) as changed_mode:
+        backup_physical_mount_groups(groups, fingerprint)
+    assert changed_mode.value.code == "TASKLEDGER_LAYOUT7_BACKUP_CONFLICT"
+    assert Path(backup_paths["data"]).exists()

@@ -5,27 +5,22 @@ code only needs a stable migration-required diagnostic.
 
 ## Taskledger
 
-The inspected doctor currently tells users with an old storage layout to run:
+Taskledger doctor and startup now use a stable, non-mutating handoff for every
+supported historical format. The current diagnostic is:
 
 ```text
-taskledger migrate apply --backup
-```
-
-Change that diagnostic after ledgermigrate supports the affected layouts to:
-
-```text
-TASKLEDGER_MIGRATION_REQUIRED
-Storage layout N requires migration to 7.
-Install or upgrade ledgermigrate, then run:
-  ledgermigrate inspect --tool taskledger
-  ledgermigrate plan --tool taskledger --output /tmp/taskledger-migration.json
+TASKLEDGER_MIGRATION_REQUIRED: Old storage layout N detected. This Taskledger version detects but does not migrate it. Install or upgrade ledgermigrate and run:
+  ledgermigrate inspect --tool taskledger --project /path/to/project
+  ledgermigrate plan --tool taskledger --project /path/to/project --output /tmp/taskledger-migration.json
   ledgermigrate apply --plan /tmp/taskledger-migration.json
-Then rerun:
   taskledger doctor
 ```
 
-Remove the mutating `taskledger migrate ...` implementation only after the
-removal gate passes.
+Pre-storage-metadata projects use the same commands with a legacy-format
+message. Taskledger exposes no historical migrate, recovery, or cleanup commands.
+Keep current-format storage topology operations and repairs that are not
+historical migrations in Taskledger. Do not make Taskledger depend on the
+Ledgermigrate package.
 
 ## Releaseledger
 

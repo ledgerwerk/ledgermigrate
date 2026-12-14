@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import cast
 from uuid import UUID
 
 import yaml
@@ -64,11 +65,24 @@ _TOP_LEVEL_KEYS_V1 = {
     "workspace_snapshots",
 }
 _TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
+_TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS = _TOP_LEVEL_KEYS_V2 | {"event_groups"}
 _EVENT_KEYS = {
     "source_ledger_ref",
     "relative_path",
     "event_id",
     "raw_sha256",
+    "task_uuid",
+}
+_EVENT_GROUP_KEYS = {
+    "group_id",
+    "source_ledger_ref",
+    "relative_path",
+    "stored_task_id",
+    "event_ids",
+    "event_count",
+    "event_ids_sha256",
+    "events_sha256",
+    "candidate_task_uuids",
     "task_uuid",
 }
 _SNAPSHOT_KEYS = {
@@ -88,14 +102,55 @@ class ReviewedLayout6EventAttribution:
     event_id: str
     raw_sha256: str
     task_uuid: UUID
+    event_map_sha256: str | None = None
+    event_map_schema_version: int | None = None
+    group_id: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
-        return {
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
             "source_ledger_ref": self.source_ledger_ref,
             "relative_path": self.relative_path,
             "event_id": self.event_id,
             "raw_sha256": self.raw_sha256,
             "task_uuid": str(self.task_uuid),
+        }
+        if self.event_map_sha256 is not None:
+            result["event_map_sha256"] = self.event_map_sha256
+            result["event_map_schema_version"] = self.event_map_schema_version
+        if self.group_id is not None:
+            result["group_id"] = self.group_id
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedLayout6EventGroupAttribution:
+    group_id: str
+    source_ledger_ref: str
+    relative_path: str
+    stored_task_id: str
+    event_ids: tuple[str, ...]
+    event_count: int
+    event_ids_sha256: str
+    events_sha256: str
+    candidate_task_uuids: tuple[UUID, ...]
+    task_uuid: UUID
+    event_map_sha256: str
+    event_map_schema_version: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "group_id": self.group_id,
+            "source_ledger_ref": self.source_ledger_ref,
+            "relative_path": self.relative_path,
+            "stored_task_id": self.stored_task_id,
+            "event_ids": list(self.event_ids),
+            "event_count": self.event_count,
+            "event_ids_sha256": self.event_ids_sha256,
+            "events_sha256": self.events_sha256,
+            "candidate_task_uuids": [str(item) for item in self.candidate_task_uuids],
+            "task_uuid": str(self.task_uuid),
+            "event_map_sha256": self.event_map_sha256,
+            "event_map_schema_version": self.event_map_schema_version,
         }
 
 
@@ -140,6 +195,7 @@ class ReviewedLayout6Attributions:
     events: tuple[ReviewedLayout6EventAttribution, ...]
     workspace_snapshots: tuple[ReviewedLayout6SnapshotAttribution, ...]
     task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...]
+    event_groups: tuple[ReviewedLayout6EventGroupAttribution, ...] = ()
 
     def summary(self) -> dict[str, object]:
         return {
@@ -149,6 +205,7 @@ class ReviewedLayout6Attributions:
             "event_decision_count": len(self.events),
             "snapshot_decision_count": len(self.workspace_snapshots),
             "task_identity_decision_count": len(self.task_identity_groups),
+            "event_group_decision_count": len(self.event_groups),
             "events": [item.to_dict() for item in self.events],
             "workspace_snapshots": [
                 item.to_dict() for item in self.workspace_snapshots
@@ -156,6 +213,7 @@ class ReviewedLayout6Attributions:
             "task_identity_groups": [
                 item.to_dict() for item in self.task_identity_groups
             ],
+            "event_groups": [item.to_dict() for item in self.event_groups],
         }
 
 
@@ -267,9 +325,302 @@ def _candidate_uuids(row: dict[str, object], label: str) -> set[UUID]:
     return candidates
 
 
+def reviewable_event_groups(
+    unresolved_events: Sequence[dict[str, object]],
+) -> list[dict[str, object]]:
+    rows = [
+        row
+        for row in unresolved_events
+        if row.get("code") == "ambiguous_task_alias_reference"
+        and isinstance(row.get("source_ledger_ref"), str)
+        and isinstance(row.get("relative_path"), str)
+        and isinstance(row.get("stored_task_id"), str)
+        and isinstance(row.get("event_id"), str)
+        and isinstance(row.get("raw_sha256"), str)
+        and isinstance(row.get("line_number"), int)
+        and not isinstance(row.get("line_number"), bool)
+    ]
+    rows.sort(
+        key=lambda row: (
+            str(row["source_ledger_ref"]),
+            str(row["relative_path"]),
+            cast(int, row["line_number"]),
+            str(row["event_id"]),
+        )
+    )
+
+    groups: list[dict[str, object]] = []
+    current: list[dict[str, object]] = []
+    current_identity: tuple[object, ...] | None = None
+
+    def flush() -> None:
+        if not current:
+            return
+        first = current[0]
+        event_ids = [str(row["event_id"]) for row in current]
+        event_rows = [
+            {
+                "event_id": str(row["event_id"]),
+                "line_number": cast(int, row["line_number"]),
+                "raw_sha256": str(row["raw_sha256"]),
+            }
+            for row in current
+        ]
+        raw_candidates = first.get("candidates")
+        candidates: list[dict[str, object]] = []
+        if isinstance(raw_candidates, list):
+            for candidate in raw_candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                source_paths = candidate.get("source_paths")
+                strengths = candidate.get("claim_strengths")
+                candidates.append(
+                    {
+                        "task_uuid": str(candidate.get("task_uuid", "")),
+                        "source_paths": sorted(
+                            value for value in source_paths if isinstance(value, str)
+                        )
+                        if isinstance(source_paths, list)
+                        else [],
+                        "claim_strengths": sorted(
+                            value for value in strengths if isinstance(value, str)
+                        )
+                        if isinstance(strengths, list)
+                        else [],
+                    }
+                )
+        raw_candidate_uuids = first.get("candidate_task_uuids")
+        candidate_task_uuids = (
+            [str(value) for value in raw_candidate_uuids]
+            if isinstance(raw_candidate_uuids, list)
+            else []
+        )
+        event_ids_sha256 = hashlib.sha256(
+            json.dumps(event_ids, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        events_sha256 = hashlib.sha256(
+            json.dumps(event_rows, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        identity = {
+            "source_ledger_ref": first["source_ledger_ref"],
+            "relative_path": first["relative_path"],
+            "stored_task_id": first["stored_task_id"],
+            "event_rows": event_rows,
+            "candidate_task_uuids": candidate_task_uuids,
+            "candidates": candidates,
+        }
+        group_id = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        groups.append(
+            {
+                "group_id": group_id,
+                "source_ledger_ref": first["source_ledger_ref"],
+                "relative_path": first["relative_path"],
+                "stored_task_id": first["stored_task_id"],
+                "event_ids": event_ids,
+                "event_count": len(event_ids),
+                "event_ids_sha256": event_ids_sha256,
+                "events_sha256": events_sha256,
+                "candidate_task_uuids": candidate_task_uuids,
+                "candidates": candidates,
+            }
+        )
+        current.clear()
+
+    for row in rows:
+        raw_candidates = row.get("candidate_task_uuids")
+        candidates = (
+            tuple(str(value) for value in raw_candidates)
+            if isinstance(raw_candidates, list)
+            else ()
+        )
+        candidate_details = row.get("candidates")
+        details_key = json.dumps(
+            candidate_details, sort_keys=True, separators=(",", ":")
+        )
+        identity = (
+            row["source_ledger_ref"],
+            row["relative_path"],
+            row["stored_task_id"],
+            candidates,
+            details_key,
+        )
+        if current and (
+            identity != current_identity
+            or cast(int, row["line_number"])
+            != cast(int, current[-1]["line_number"]) + 1
+        ):
+            flush()
+        if not current:
+            current_identity = identity
+        current.append(row)
+    flush()
+    return groups
+
+
+def _load_event_group_decisions(
+    raw_groups: object,
+    unresolved_groups: Sequence[dict[str, object]],
+    events: Sequence[ReviewedLayout6EventAttribution],
+    unresolved_events: Sequence[dict[str, object]],
+    *,
+    content_sha256: str,
+) -> tuple[
+    list[ReviewedLayout6EventAttribution],
+    list[ReviewedLayout6EventGroupAttribution],
+]:
+    if not isinstance(raw_groups, list):
+        raise layout_attribution_error("Attribution event_groups must be a list.")
+    current_by_id: dict[str, list[dict[str, object]]] = {}
+    for group in unresolved_groups:
+        group_id = group.get("group_id")
+        if isinstance(group_id, str):
+            current_by_id.setdefault(group_id, []).append(group)
+    seen_group_ids: set[str] = set()
+    seen_event_keys = {
+        (item.source_ledger_ref, item.relative_path, item.event_id) for item in events
+    }
+    expanded_events: list[ReviewedLayout6EventAttribution] = []
+    decisions: list[ReviewedLayout6EventGroupAttribution] = []
+    for row in raw_groups:
+        if not isinstance(row, dict) or set(row) != _EVENT_GROUP_KEYS:
+            raise layout_attribution_error(
+                "Each event group attribution must contain only current group evidence "
+                "and task_uuid."
+            )
+        group_id = _require_sha256(row.get("group_id"), "event group_id")
+        if group_id in seen_group_ids:
+            raise layout_attribution_error(
+                f"Reviewed layout-6 attribution map repeats event group {group_id!r}."
+            )
+        seen_group_ids.add(group_id)
+        matches = current_by_id.get(group_id, [])
+        if len(matches) != 1:
+            raise layout_attribution_error(
+                f"Reviewed event group {group_id!r} is stale or unknown."
+            )
+        current = matches[0]
+        raw_group_candidates = current.get("candidate_task_uuids")
+        event_count = current.get("event_count")
+        if (
+            not isinstance(raw_group_candidates, list)
+            or not all(isinstance(value, str) for value in raw_group_candidates)
+            or not isinstance(event_count, int)
+            or isinstance(event_count, bool)
+        ):
+            raise layout_attribution_error(
+                "Current unresolved event group is malformed."
+            )
+        evidence_keys = (
+            "source_ledger_ref",
+            "relative_path",
+            "stored_task_id",
+            "event_ids",
+            "event_count",
+            "event_ids_sha256",
+            "events_sha256",
+            "candidate_task_uuids",
+        )
+        if any(row.get(key) != current.get(key) for key in evidence_keys):
+            raise layout_attribution_error(
+                f"Reviewed event group {group_id!r} has stale event coverage "
+                "or source evidence."
+            )
+        raw_task_uuid = row.get("task_uuid")
+        if raw_task_uuid is None or raw_task_uuid == "":
+            continue
+        task_uuid = _parse_uuid7(raw_task_uuid, "event group task_uuid")
+        candidate_uuids = _candidate_uuids(current, "event group")
+        if task_uuid not in candidate_uuids:
+            raise layout_attribution_error(
+                "Event group task_uuid is not a current candidate.",
+                details={
+                    "group_id": group_id,
+                    "task_uuid": str(task_uuid),
+                    "candidate_task_uuids": current.get("candidate_task_uuids", []),
+                },
+            )
+        event_ids = current.get("event_ids")
+        if not isinstance(event_ids, list) or not all(
+            isinstance(event_id, str) for event_id in event_ids
+        ):
+            raise layout_attribution_error(
+                "Current unresolved event group is malformed."
+            )
+        event_keys = {
+            (str(current["source_ledger_ref"]), str(current["relative_path"]), event_id)
+            for event_id in event_ids
+        }
+        overlap = seen_event_keys.intersection(event_keys)
+        if overlap:
+            raise layout_attribution_error(
+                "Reviewed event group covers an event more than once.",
+                details={"event_ids": sorted(key[2] for key in overlap)},
+            )
+        seen_event_keys.update(event_keys)
+        for event_id in event_ids:
+            source_event = next(
+                (
+                    item
+                    for item in unresolved_events
+                    if item.get("event_id") == event_id
+                    and item.get("source_ledger_ref") == current["source_ledger_ref"]
+                    and item.get("relative_path") == current["relative_path"]
+                ),
+                None,
+            )
+            if source_event is None:
+                raise layout_attribution_error(
+                    f"Reviewed event group {group_id!r} has stale event coverage."
+                )
+            raw_sha256 = source_event.get("raw_sha256")
+            if not isinstance(raw_sha256, str):
+                raise layout_attribution_error(
+                    "Current unresolved event hash is invalid."
+                )
+            expanded_events.append(
+                ReviewedLayout6EventAttribution(
+                    source_ledger_ref=str(current["source_ledger_ref"]),
+                    relative_path=str(current["relative_path"]),
+                    event_id=event_id,
+                    raw_sha256=raw_sha256,
+                    task_uuid=task_uuid,
+                    event_map_sha256=content_sha256,
+                    event_map_schema_version=2,
+                    group_id=group_id,
+                )
+            )
+        decisions.append(
+            ReviewedLayout6EventGroupAttribution(
+                group_id=group_id,
+                source_ledger_ref=str(current["source_ledger_ref"]),
+                relative_path=str(current["relative_path"]),
+                stored_task_id=str(current["stored_task_id"]),
+                event_ids=tuple(event_ids),
+                event_count=event_count,
+                event_ids_sha256=str(current["event_ids_sha256"]),
+                events_sha256=str(current["events_sha256"]),
+                candidate_task_uuids=tuple(
+                    _parse_uuid7(value, "event group candidate")
+                    for value in raw_group_candidates
+                ),
+                task_uuid=task_uuid,
+                event_map_sha256=content_sha256,
+                event_map_schema_version=2,
+            )
+        )
+    return expanded_events, decisions
+
+
 def _load_event_decisions(
     raw_events: list[object],
     event_index: dict[tuple[str, str, str, str], dict[str, object]],
+    *,
+    content_sha256: str,
+    schema_version: int,
 ) -> list[ReviewedLayout6EventAttribution]:
     events: list[ReviewedLayout6EventAttribution] = []
     seen_event_keys: set[tuple[str, str, str]] = set()
@@ -324,6 +675,8 @@ def _load_event_decisions(
                 event_id=event_id,
                 raw_sha256=raw_sha256,
                 task_uuid=task_uuid,
+                event_map_sha256=content_sha256,
+                event_map_schema_version=schema_version,
             )
         )
     return events
@@ -515,6 +868,9 @@ def _load_attribution_payload(
             "Reviewed layout-6 attribution map schema_version is unsupported."
         )
     expected_keys = _TOP_LEVEL_KEYS_V1 if version == 1 else _TOP_LEVEL_KEYS_V2
+    actual_keys = set(payload)
+    if version == 2 and actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
+        expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
     if set(payload) != expected_keys:
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map fields do not match its schema."
@@ -613,7 +969,21 @@ def load_layout6_attribution_map_bytes(
         )
     event_index = _unresolved_event_index(unresolved_events)
     snapshot_index = _unresolved_snapshot_index(unresolved_snapshots)
-    events = _load_event_decisions(raw_events, event_index)
+    content_sha256 = hashlib.sha256(contents).hexdigest()
+    events = _load_event_decisions(
+        raw_events,
+        event_index,
+        content_sha256=content_sha256,
+        schema_version=version,
+    )
+    expanded_events, event_groups = _load_event_group_decisions(
+        payload.get("event_groups", []),
+        reviewable_event_groups(unresolved_events),
+        events,
+        unresolved_events,
+        content_sha256=content_sha256,
+    )
+    events.extend(expanded_events)
     snapshots = _load_snapshot_decisions(raw_snapshots, snapshot_index)
     task_identity_groups = (
         _load_task_identity_groups(
@@ -625,7 +995,7 @@ def load_layout6_attribution_map_bytes(
     return ReviewedLayout6Attributions(
         schema_version=version,
         source_fingerprint=source_fingerprint,
-        content_sha256=hashlib.sha256(contents).hexdigest(),
+        content_sha256=content_sha256,
         events=tuple(
             sorted(
                 events,
@@ -648,6 +1018,7 @@ def load_layout6_attribution_map_bytes(
             )
         ),
         task_identity_groups=tuple(task_identity_groups),
+        event_groups=tuple(event_groups),
     )
 
 
@@ -707,6 +1078,53 @@ def _render_task_identity_groups(
     return lines
 
 
+def _render_event_groups(
+    unresolved_events: Sequence[dict[str, object]],
+) -> list[str]:
+    groups = reviewable_event_groups(unresolved_events)
+    if not groups:
+        return ["  []"]
+    lines: list[str] = []
+    for group in groups:
+        lines.extend(
+            [
+                f"  - group_id: {_yaml_string(group['group_id'])}",
+                f"    source_ledger_ref: {_yaml_string(group['source_ledger_ref'])}",
+                f"    relative_path: {_yaml_string(group['relative_path'])}",
+                f"    stored_task_id: {_yaml_string(group['stored_task_id'])}",
+                "    event_ids:",
+            ]
+        )
+        event_ids = group.get("event_ids")
+        if isinstance(event_ids, list):
+            lines.extend(f"      - {_yaml_string(event_id)}" for event_id in event_ids)
+        lines.extend(
+            [
+                f"    event_count: {group['event_count']}",
+                f"    event_ids_sha256: {_yaml_string(group['event_ids_sha256'])}",
+                f"    events_sha256: {_yaml_string(group['events_sha256'])}",
+                "    candidate_task_uuids:",
+            ]
+        )
+        candidate_uuids = group.get("candidate_task_uuids")
+        if isinstance(candidate_uuids, list):
+            lines.extend(
+                f"      - {_yaml_string(task_uuid)}" for task_uuid in candidate_uuids
+            )
+        lines.append('    task_uuid: ""')
+        candidates = group.get("candidates")
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if isinstance(candidate, dict):
+                    lines.append(
+                        "    # candidate "
+                        f"{_comment(candidate.get('task_uuid'))}: "
+                        f"strengths={_comment(candidate.get('claim_strengths'))}; "
+                        f"sources={_comment(candidate.get('source_paths'))}"
+                    )
+    return lines
+
+
 def render_layout6_attribution_template(
     source_fingerprint: str,
     unresolved_events: Sequence[dict[str, object]],
@@ -722,6 +1140,7 @@ def render_layout6_attribution_template(
         "task_identity_groups:",
     ]
     lines.extend(_render_task_identity_groups(task_identity_candidates))
+    lines.extend(["event_groups:", *_render_event_groups(unresolved_events)])
     lines.append("events:")
     events = sorted(
         (
