@@ -1,3 +1,7 @@
+---
+name: ledgermigrate
+description: Inspect, plan, apply, and verify historical Ledgerwerk migrations safely, and develop migration support using historical benchmarks and current tool doctors.
+---
 # ledgermigrate skill
 
 Use this skill when a Ledgerwerk tool reports that its on-disk format is old,
