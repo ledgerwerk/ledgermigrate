@@ -1,0 +1,3595 @@
+ README.md                                          |  51 +-
+ benchmarks/taskledger_recovery.toml                |  15 +
+ docs/PORTING.md                                    |  40 +-
+ .../benchmark/data/taskledger_recovery.toml        |  15 +
+ ledgermigrate/benchmark/recovery.py                | 208 +++++
+ ledgermigrate/cli.py                               |  85 ++
+ ledgermigrate/provider.py                          |  19 +
+ ledgermigrate/tools/taskledger/context.py          |   3 +
+ .../tools/taskledger/migrations/layout6_apply.py   | 711 +++++++++++++++-
+ .../tools/taskledger/migrations/layout6_plan.py    |  81 +-
+ ledgermigrate/tools/taskledger/provider.py         |  37 +-
+ ledgermigrate/tools/taskledger/recovery.py         | 912 +++++++++++++++++++++
+ skills/ledgermigrate/SKILL.md                      |  26 +-
+ tests/test_benchmark.py                            |   8 +-
+ tests/test_taskledger_context.py                   | 114 ++-
+ tests/test_taskledger_layout6_plan.py              | 723 +++++++++++++++-
+ 16 files changed, 3016 insertions(+), 32 deletions(-)
+
+diff --git a/README.md b/README.md
+index 542f72e..832be4e 100644
+--- a/README.md
++++ b/README.md
+@@ -131,13 +131,56 @@ Recipes may include `plan_inputs` for explicit, reviewed migration decisions and
+ `extra_packages` for historical runtime dependencies missing from release
+ metadata. Extra packages are installed only from the prepared wheelhouse.
+ 
++### Taskledger mount bindings
++
++Layout 7 is healthy only when every actual Ledgercore-declared mount has a valid
++binding marker for the project, tool, layout, mount identity, and storage class.
++Taskledger logical aliases are not separate ownership declarations. Aliases sharing
++a physical root must not get conflicting markers. Verification is read-only.
++Migration preserves valid markers, stages missing markers only for roots published
++by the reviewed transaction, and blocks on mismatched ownership.
++
++A completed migration may repair only missing markers through the same reviewed
++plan after matching receipt, journal, source fingerprint, published-root, and
++physical-backup evidence are validated. Repair is separately journaled, does not
++recopy task data, and is idempotent.
++
++If original backup evidence has drifted or an empty backup path is missing, do not
++rewrite its recorded hash or bypass strict same-plan repair. Generate and review a
++separate recovery plan before applying it:
++
++```bash
++ledgermigrate recovery-plan \
++  --migration-plan /tmp/taskledger-migration.json \
++  --output /tmp/taskledger-recovery.json
++
++# After explicit approval of that plan:
++ledgermigrate apply-recovery \
++  --plan /tmp/taskledger-recovery.json \
++  --migration-plan /tmp/taskledger-migration.json \
++  --accept-backup-drift
++```
++
++The recovery plan records backup drift, accepts missing backups only when the original
++journal proves those roots were empty, and snapshots current published roots before
++repair. It repairs only missing owned bindings and verifiable task-index mtime metadata.
++`--accept-backup-drift` acknowledges the discrepancy. It does not bless old hashes or
++recover missing bytes. Original receipts, migration journal, backups, task records, and
++the legacy source remain unchanged.
++After success, rerunning `recovery-plan` reports `status: current`; applying
++that no-op plan returns `already_recovered` without creating another snapshot
++or journal.
++
+ ### Taskledger recovery fixtures
+ 
+-The recovery suite adds ten explicitly synthetic cases for interrupted and
++The recovery suite adds eleven explicitly synthetic cases for interrupted and
+ pathological states that released Taskledger versions do not naturally create.
+-Each fixture records why it is synthetic. Successful cases assert current
+-Taskledger doctor health and semantic preservation; blocking cases assert that
+-source mounts remain unchanged.
++These fixtures complement the historical tag benchmark but do not increase its
++release coverage. Each fixture records why it is synthetic. Successful cases
++assert current Taskledger doctor health and semantic preservation; the completed-
++receipt case also runs `ledgermigrate verify`, `taskledger storage validate`, and
++an idempotent same-plan reapply. Blocking cases assert that source mounts remain
++unchanged.
+ 
+ ```bash
+ ledgermigrate benchmark recovery --tool taskledger \
+diff --git a/benchmarks/taskledger_recovery.toml b/benchmarks/taskledger_recovery.toml
+index 3f919f7..1dc6d09 100644
+--- a/benchmarks/taskledger_recovery.toml
++++ b/benchmarks/taskledger_recovery.toml
+@@ -72,3 +72,18 @@ expected = "block"
+ blocker = "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+ assertions = ["backup_corruption_detected", "live_state_unchanged"]
+ synthetic_reason = "Corrupts a verified backup after interrupted publication and confirms recovery blocks safely."
++
++[[fixture]]
++name = "completed-receipt-binding-repair"
++scenario = "completed_binding_repair"
++expected = "apply"
++assertions = [
++  "same_plan",
++  "idempotent_apply",
++  "bindings",
++  "ledgermigrate_verify",
++  "storage_validate",
++  "current_doctor",
++  "source_bytes",
++]
++synthetic_reason = "Simulates a completed layout-6 to layout-7 migration with missing declared logs/runtime bindings, then repairs them through the same reviewed plan without rewriting task data or historical receipts."
+diff --git a/docs/PORTING.md b/docs/PORTING.md
+index 5850038..b4ba126 100644
+--- a/docs/PORTING.md
++++ b/docs/PORTING.md
+@@ -26,12 +26,40 @@ families (v0.6.0-v0.6.11), layout 6 (v0.7.0-v0.8.6), and current layout 7
+ validation for migrated projects. The report and per-tag logs are retained in
+ `/tmp/taskledger-41tag-benchmark-0003/`.
+ 
+-Ten supplemental recovery fixtures are intentionally synthetic because released
+-versions do not naturally produce interrupted publication, corrupted backups,
+-ambiguous mixed task ownership, or reviewed event-map v2 inputs. The fixture TOML
+-records the synthetic reason for every case. The suite covers five apply/resume/
+-rollback paths and five blocking paths, all with current-doctor or source-integrity
+-assertions.
++Eleven supplemental recovery fixtures are intentionally synthetic because released
++Taskledger versions do not naturally produce interrupted publication, corrupted
++backups, ambiguous mixed task ownership, reviewed event-map v2 inputs, or completed
++migrations missing secondary mount bindings. The fixture TOML records the reason for
++each case. Six fixtures exercise apply, resume, rollback, or completed-receipt repair;
++five exercise blocking paths. These scenarios supplement safety coverage and do not
++count as historical release-tag coverage. The historical benchmark remains the
++separate evidence for formats produced by released versions.
++
++### Ledgercore mount ownership invariant
++
++A healthy Taskledger layout 7 project must validate every actual Ledgercore-declared
++mount binding. Binding markers record the project UUID, tool, layout, mount identity,
++and storage class. Taskledger logical aliases do not create additional ownership
++claims. In particular, aliases that share a physical root must not receive conflicting
++markers. Verification is read-only. Migration preserves valid markers, initializes
++missing markers only on roots published by the reviewed transaction, and blocks on
++mismatched ownership.
++
++For an already-completed migration, recovery requires the same reviewed plan and
++matching complete provider receipt, journal, source fingerprint, published-root
++ownership, and verified physical-backup evidence. It initializes only missing
++markers, writes separate recovery evidence, and never recopies task data. A repeated
++apply is a no-op.
++
++When original backup checks fail, use the separate `recovery-plan` workflow rather than
++weakening same-plan repair. The plan reports physical backup drift, accepts a missing
++backup path as empty only when the migration journal records the empty-tree digest,
++binds current mount fingerprints, and includes separate snapshots before repair. It may
++repair only missing owned bindings and task-index `mtime_ns` fields whose task paths and
++sizes still validate. Review and approve the generated recovery plan before applying it;
++`--accept-backup-drift` explicitly acknowledges the recorded discrepancy but does not
++bless old hashes or recover missing bytes. The recovery journal is separate, and original
++receipts, migration journal, backups, task content, and source remain unchanged.
+ 
+ Recovery safety contracts:
+ 
+diff --git a/ledgermigrate/benchmark/data/taskledger_recovery.toml b/ledgermigrate/benchmark/data/taskledger_recovery.toml
+index 3f919f7..1dc6d09 100644
+--- a/ledgermigrate/benchmark/data/taskledger_recovery.toml
++++ b/ledgermigrate/benchmark/data/taskledger_recovery.toml
+@@ -72,3 +72,18 @@ expected = "block"
+ blocker = "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+ assertions = ["backup_corruption_detected", "live_state_unchanged"]
+ synthetic_reason = "Corrupts a verified backup after interrupted publication and confirms recovery blocks safely."
++
++[[fixture]]
++name = "completed-receipt-binding-repair"
++scenario = "completed_binding_repair"
++expected = "apply"
++assertions = [
++  "same_plan",
++  "idempotent_apply",
++  "bindings",
++  "ledgermigrate_verify",
++  "storage_validate",
++  "current_doctor",
++  "source_bytes",
++]
++synthetic_reason = "Simulates a completed layout-6 to layout-7 migration with missing declared logs/runtime bindings, then repairs them through the same reviewed plan without rewriting task data or historical receipts."
+diff --git a/ledgermigrate/benchmark/recovery.py b/ledgermigrate/benchmark/recovery.py
+index eb45f39..ffa89ac 100644
+--- a/ledgermigrate/benchmark/recovery.py
++++ b/ledgermigrate/benchmark/recovery.py
+@@ -4,6 +4,7 @@ import json
+ import os
+ import shutil
+ import stat
++import sys
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any, TextIO
+@@ -14,8 +15,10 @@ from ledgercore import (
+     load_ledger_project,
+     resolve_ledger_layout,
+     uuid7,
++    validate_ledger_layout_storage,
+     write_ledger_manifest,
+ )
++from ledgercore.layout import ResolvedLedgerLayout
+ from ledgercore.manifest import parse_ledger_manifest_v3
+ from ledgercore.storage_binding import (
+     initialize_config_binding,
+@@ -25,6 +28,7 @@ from ledgercore.storage_binding import (
+ 
+ from ..engine import apply_plan, build_plan
+ from ..errors import LedgerMigrateError
++from ..io import write_json
+ from ..models import MigrationPlan
+ from ..registry import get_provider
+ from ..tools.taskledger.context import (
+@@ -315,6 +319,7 @@ def _prepare_fixture(root: Path, fixture: RecoveryFixture) -> _FixtureState:
+         "protected_path",
+         "resume_interruption",
+         "rollback_then_apply",
++        "completed_binding_repair",
+     }:
+         state = _write_reallocation_fixture(
+             root,
+@@ -327,6 +332,7 @@ def _prepare_fixture(root: Path, fixture: RecoveryFixture) -> _FixtureState:
+                 "protected_path",
+                 "resume_interruption",
+                 "rollback_then_apply",
++                "completed_binding_repair",
+             },
+         )
+         if fixture.scenario in {"receipt_clear", "running_run", "protected_path"}:
+@@ -411,6 +417,7 @@ def _plan_for_fixture(
+         "receipt_rebind",
+         "resume_interruption",
+         "rollback_then_apply",
++        "completed_binding_repair",
+     }:
+         discovery_plan = build_plan(provider, state.context.project_root)
+         source = discovery_plan.provider_data["migration_plan"]["source"]
+@@ -671,6 +678,17 @@ def _run_successful_fixture(
+     blockers = plan.provider_data["migration_plan"]["blockers"]
+     if blockers:
+         raise RuntimeError(f"Successful recovery fixture has blockers: {blockers!r}.")
++    if fixture.scenario == "completed_binding_repair":
++        _run_completed_binding_repair(
++            state,
++            provider,
++            plan,
++            source_files,
++            validator_python=validator_python,
++            case_env=case_env,
++            log=log,
++        )
++        return
+ 
+     if fixture.scenario == "resume_interruption":
+         result = _resume_interrupted(provider, plan, state.context)
+@@ -689,6 +707,196 @@ def _run_successful_fixture(
+     _run_doctor(provider, cwd=state.context.project_root, env=env, log=log)
+ 
+ 
++def _run_ledgermigrate_cli(
++    action: str,
++    arguments: tuple[str, ...],
++    *,
++    project_root: Path,
++    env: dict[str, str],
++    log: TextIO,
++) -> dict[str, Any]:
++    completed = _run(
++        (sys.executable, "-m", "ledgermigrate", action, *arguments),
++        cwd=project_root,
++        env=env,
++        log=log,
++    )
++    result = json.loads(completed.stdout)
++    if not isinstance(result, dict):
++        raise TypeError(f"ledgermigrate {action} returned a non-object result.")
++    return result
++
++
++def _binding_repair_from_apply_result(
++    result: dict[str, Any], plan_id: str
++) -> tuple[dict[str, Any], dict[str, Any], Path]:
++    if result.get("status") != "applied":
++        raise RuntimeError(
++            "Same-plan CLI apply did not recover the completed migration."
++        )
++    if result.get("plan_id") != plan_id:
++        raise RuntimeError("Completed-receipt repair applied a different plan ID.")
++    details = result.get("details")
++    if not isinstance(details, dict):
++        raise TypeError("Same-plan CLI apply omitted migration details.")
++    repair = details.get("binding_repair")
++    if not isinstance(repair, dict):
++        raise TypeError("Same-plan CLI apply omitted binding-repair evidence.")
++    repaired_mounts = repair.get("repaired_mounts")
++    if not isinstance(repaired_mounts, list) or set(repaired_mounts) != {
++        "logs",
++        "runtime",
++    }:
++        raise RuntimeError(
++            "Same-plan CLI apply did not repair the missing mounts only."
++        )
++    if details.get("recovered") is not True:
++        raise RuntimeError("Binding repair was not reported as completed recovery.")
++    repair_path = repair.get("repair_journal_path")
++    if not isinstance(repair_path, str):
++        raise TypeError("Binding repair did not record its recovery journal.")
++    return repair, details, Path(repair_path)
++
++
++def _assert_idempotent_repair(
++    result: dict[str, Any],
++    context: TaskledgerContext,
++    repair_path: Path,
++    repair_journal_bytes: bytes,
++    mount_files: dict[Path, bytes],
++) -> None:
++    if result.get("status") != "already_applied":
++        raise RuntimeError("Repeated same-plan apply was not an already-applied no-op.")
++    details = result.get("details")
++    repair = details.get("binding_repair") if isinstance(details, dict) else None
++    if not isinstance(repair, dict) or repair.get("repair_performed") is not False:
++        raise RuntimeError("Repeated same-plan apply attempted another binding repair.")
++    if _source_files(context) != mount_files:
++        raise RuntimeError("Repeated same-plan apply changed mount files.")
++    if repair_path.read_bytes() != repair_journal_bytes:
++        raise RuntimeError("Repeated same-plan apply rewrote the repair journal.")
++
++
++def _verify_recovered_bindings(
++    context: TaskledgerContext,
++    layout: ResolvedLedgerLayout,
++    env: dict[str, str],
++    log: TextIO,
++) -> None:
++    root = context.project_root
++    verification = _run_ledgermigrate_cli(
++        "verify",
++        ("--tool", "taskledger", "--project", str(root), "--json"),
++        project_root=root,
++        env=env,
++        log=log,
++    )
++    if verification.get("status") != "current":
++        raise RuntimeError("ledgermigrate verify did not report current layout 7.")
++    storage_validation = _run(
++        ("taskledger", "--json", "storage", "validate", "--strict"),
++        cwd=root,
++        env=env,
++        log=log,
++    )
++    result = json.loads(storage_validation.stdout)
++    report = result.get("result") if isinstance(result, dict) else None
++    if not isinstance(report, dict) or report.get("valid") is not True:
++        raise RuntimeError("taskledger storage validate did not report valid storage.")
++    if not validate_ledger_layout_storage(layout).valid:
++        raise RuntimeError("Ledgercore reports an invalid mount binding after repair.")
++
++
++def _run_completed_binding_repair(
++    state: _FixtureState,
++    provider: TaskledgerProvider,
++    plan: MigrationPlan,
++    source_files: dict[Path, bytes],
++    *,
++    validator_python: Path,
++    case_env: dict[str, str],
++    log: TextIO,
++) -> None:
++    initial = apply_plan(provider, plan)
++    if initial.status != "applied":
++        raise RuntimeError(f"Expected initial migration, received {initial.status!r}.")
++    if initial.provider_receipt_path is None or initial.receipt_path is None:
++        raise RuntimeError("Initial migration did not produce both receipts.")
++    layout = state.context.ledger_layout
++    if layout is None or not validate_ledger_layout_storage(layout).valid:
++        raise RuntimeError("Initial migration did not publish valid mount bindings.")
++
++    provider_receipt = Path(initial.provider_receipt_path)
++    top_level_receipt = Path(initial.receipt_path)
++    journal_path = layout6_apply._layout7_journal_path(state.context, plan)
++    historical_evidence = {
++        provider_receipt: provider_receipt.read_bytes(),
++        top_level_receipt: top_level_receipt.read_bytes(),
++        journal_path: journal_path.read_bytes(),
++    }
++    before_repair = {
++        path: contents
++        for path, contents in _source_files(state.context).items()
++        if path.name != ".ledger-project.toml"
++    }
++    for name in ("logs", "runtime"):
++        (layout.mounts[name].path / ".ledger-project.toml").unlink()
++
++    plan_path = state.root / "reviewed-layout7-plan.json"
++    write_json(plan_path, plan.to_dict())
++    env = case_env.copy()
++    env["PATH"] = f"{validator_python.parent}{os.pathsep}{env.get('PATH', '')}"
++    apply_result = _run_ledgermigrate_cli(
++        "apply",
++        ("--plan", str(plan_path), "--json"),
++        project_root=state.context.project_root,
++        env=env,
++        log=log,
++    )
++    _, _, repair_path = _binding_repair_from_apply_result(apply_result, plan.plan_id)
++    repair_journal_bytes = repair_path.read_bytes()
++    mount_files_before_repeat = _source_files(state.context)
++    repeated_result = _run_ledgermigrate_cli(
++        "apply",
++        ("--plan", str(plan_path), "--json"),
++        project_root=state.context.project_root,
++        env=env,
++        log=log,
++    )
++    _assert_idempotent_repair(
++        repeated_result,
++        state.context,
++        repair_path,
++        repair_journal_bytes,
++        mount_files_before_repeat,
++    )
++
++    _verify_recovered_bindings(state.context, layout, env, log)
++    task_files = list((layout.mounts["data"].path / "tasks").rglob("task.md"))
++    task_texts = [path.read_text(encoding="utf-8") for path in task_files]
++    if (
++        len(task_texts) != 2
++        or not any("Historical owner body." in contents for contents in task_texts)
++        or not any("Later task body." in contents for contents in task_texts)
++    ):
++        raise RuntimeError("Binding repair changed or lost migrated task content.")
++    after_repair = {
++        path: contents
++        for path, contents in _source_files(state.context).items()
++        if path.name != ".ledger-project.toml"
++    }
++    if after_repair != before_repair:
++        raise RuntimeError("Binding repair changed non-binding mount contents.")
++    if any(
++        path.read_bytes() != contents for path, contents in historical_evidence.items()
++    ):
++        raise RuntimeError(
++            "Binding repair rewrote historical receipt or journal evidence."
++        )
++    _assert_sources_in_backups(state.context, source_files, initial)
++    _run_doctor(provider, cwd=state.context.project_root, env=env, log=log)
++
++
+ def _run_corrupted_backup_fixture(
+     fixture: RecoveryFixture,
+     state: _FixtureState,
+diff --git a/ledgermigrate/cli.py b/ledgermigrate/cli.py
+index 5633859..ca365dd 100644
+--- a/ledgermigrate/cli.py
++++ b/ledgermigrate/cli.py
+@@ -204,6 +204,91 @@ def apply_command(
+         raise typer.Exit(2) from exc
+ 
+ 
++@app.command("recovery-plan")
++def recovery_plan_command(
++    migration_plan_path: Path = typer.Option(..., "--migration-plan"),  # noqa: B008
++    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        migration_plan = read_plan(migration_plan_path)
++        provider = get_provider(migration_plan.tool)
++        payload = provider.build_recovery_plan(migration_plan)
++        if output is not None:
++            write_json(output, payload)
++        _emit(payload, as_json)
++        if payload.get("blockers"):
++            raise typer.Exit(3)
++    except LedgerMigrateError as exc:
++        _emit_error(exc, as_json)
++        raise typer.Exit(2) from exc
++    except KeyError as exc:
++        error = LedgerMigrateError(
++            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
++        )
++        _emit_error(error, as_json)
++        raise typer.Exit(2) from exc
++
++
++@app.command("apply-recovery")
++def apply_recovery_command(
++    recovery_plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
++    migration_plan_path: Path = typer.Option(..., "--migration-plan"),  # noqa: B008
++    accept_backup_drift: bool = typer.Option(
++        False,
++        "--accept-backup-drift",
++        help="Explicitly accept recorded drift in original backup evidence.",
++    ),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        recovery_plan = json.loads(recovery_plan_path.read_text(encoding="utf-8"))
++        if not isinstance(recovery_plan, dict):
++            raise LedgerMigrateError(
++                "Recovery plan must be a JSON object.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++            )
++        migration_plan = read_plan(migration_plan_path)
++        provider = get_provider(migration_plan.tool)
++        drift = [
++            item
++            for item in recovery_plan.get("backup_evidence", [])
++            if isinstance(item, dict)
++            and item.get("status") not in {"verified", "missing_empty"}
++        ]
++        if (
++            drift
++            and not accept_backup_drift
++            and recovery_plan.get("status") != "current"
++        ):
++            raise LedgerMigrateError(
++                "Original backups have recorded drift. Review the plan and rerun with "
++                "--accept-backup-drift to authorize binding/index recovery.",
++                code="TASKLEDGER_LAYOUT7_BACKUP_DRIFT_REVIEW_REQUIRED",
++                details={"backup_evidence": drift},
++            )
++        result = provider.apply_recovery_plan(
++            recovery_plan, migration_plan, accept_backup_drift=accept_backup_drift
++        )
++        _emit(result, as_json)
++    except LedgerMigrateError as exc:
++        _emit_error(exc, as_json)
++        raise typer.Exit(2) from exc
++    except (OSError, json.JSONDecodeError) as exc:
++        error = LedgerMigrateError(
++            f"Unable to read recovery plan: {exc}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++        )
++        _emit_error(error, as_json)
++        raise typer.Exit(2) from exc
++    except KeyError as exc:
++        error = LedgerMigrateError(
++            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
++        )
++        _emit_error(error, as_json)
++        raise typer.Exit(2) from exc
++
++
+ @app.command("verify")
+ def verify_command(
+     tool: str = typer.Option(..., "--tool"),
+diff --git a/ledgermigrate/provider.py b/ledgermigrate/provider.py
+index 89a8e20..bf54908 100644
+--- a/ledgermigrate/provider.py
++++ b/ledgermigrate/provider.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from abc import ABC, abstractmethod
+ from collections.abc import Iterable, Mapping, Sequence
+ from pathlib import Path
++from typing import Any
+ 
+ from .errors import PlanError
+ from .fingerprints import fingerprint_paths
+@@ -92,5 +93,23 @@ class ToolProvider(ABC):
+     def apply_already_applied(self, plan: MigrationPlan) -> ApplyResult | None:
+         return None
+ 
++    def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
++        raise PlanError(
++            f"Provider {self.name} does not support recovery plans.",
++            code="LEDGERMIGRATE_RECOVERY_UNSUPPORTED",
++        )
++
++    def apply_recovery_plan(
++        self,
++        recovery_plan: Mapping[str, Any],
++        migration_plan: MigrationPlan,
++        *,
++        accept_backup_drift: bool = False,
++    ) -> Mapping[str, Any]:
++        raise PlanError(
++            f"Provider {self.name} does not support recovery plans.",
++            code="LEDGERMIGRATE_RECOVERY_UNSUPPORTED",
++        )
++
+     def semantic_assertions(self, project_root: Path) -> Iterable[str]:
+         return ()
+diff --git a/ledgermigrate/tools/taskledger/context.py b/ledgermigrate/tools/taskledger/context.py
+index cf0df6d..b330ca7 100644
+--- a/ledgermigrate/tools/taskledger/context.py
++++ b/ledgermigrate/tools/taskledger/context.py
+@@ -8,6 +8,7 @@ from pathlib import Path
+ from typing import Any
+ 
+ from ledgercore import LedgerCoreError, load_ledger_project, resolve_ledger_layout
++from ledgercore.layout import ResolvedLedgerLayout
+ 
+ from ...errors import PlanError
+ from ..common import read_yaml
+@@ -28,6 +29,7 @@ class TaskledgerContext:
+     storage_path: Path
+     storage_metadata: dict[str, Any] | None
+     layout_version: int | None
++    ledger_layout: ResolvedLedgerLayout | None = None
+ 
+ 
+ def load_taskledger_context(project_root: Path) -> TaskledgerContext | None:
+@@ -100,6 +102,7 @@ def load_taskledger_context(project_root: Path) -> TaskledgerContext | None:
+         storage_path=storage_path,
+         storage_metadata=storage_metadata,
+         layout_version=layout_version,
++        ledger_layout=layout,
+     )
+ 
+ 
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+index 099b86c..fe8ac57 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+@@ -6,15 +6,28 @@ import json
+ import os
+ import re
+ import shutil
++import stat
++from dataclasses import replace
+ from datetime import datetime, timezone
+ from pathlib import Path
+-from typing import Any
++from typing import Any, cast
+ from uuid import UUID
+ 
+ import yaml
+-from ledgercore import parse_uuid7
++from ledgercore import (
++    StorageBinding,
++    StorageBindingError,
++    parse_uuid7,
++    validate_ledger_layout_storage,
++)
+ from ledgercore.atomic import atomic_write_text
+ from ledgercore.frontmatter import read_front_matter_document, render_front_matter_text
++from ledgercore.storage_binding import (
++    BindingStorage,
++    initialize_storage_binding,
++    storage_binding_to_mapping,
++    validate_storage_binding,
++)
+ 
+ from ....errors import ApplyError, PlanError
+ from ....io import write_json
+@@ -85,6 +98,7 @@ def _json_text(value: object) -> str:
+ 
+ 
+ _LAYOUT7_JOURNAL_DIR = "_recovery/taskledger-layout6-to-layout7"
++_LAYOUT7_BINDING_REPAIR_DIR = "_recovery/taskledger-layout7-binding-repairs"
+ 
+ 
+ def _layout7_journal_path(context: TaskledgerContext, plan: MigrationPlan) -> Path:
+@@ -1303,10 +1317,32 @@ def _rebuild_committed_indexes(context: TaskledgerContext) -> None:
+             marker.unlink()
+ 
+ 
++def _verify_layout7_storage_bindings(context: TaskledgerContext) -> list[str]:
++    layout = context.ledger_layout
++    if layout is None:
++        return []
++
++    report = validate_ledger_layout_storage(layout)
++    errors: list[str] = []
++    for result in report.results:
++        if result.valid:
++            continue
++        mounts = [
++            name for name, mount in layout.mounts.items() if mount.path == result.path
++        ]
++        owner = f"mount {', '.join(mounts)}" if mounts else "tool configuration"
++        reason = result.reason or "invalid storage binding"
++        errors.append(
++            f"Ledgercore storage binding invalid for {owner} at {result.path}: {reason}"
++        )
++    return errors
++
++
+ def _verify_layout7(
+     context: TaskledgerContext, expected_plan_id: str | None = None
+ ) -> list[str]:
+     errors = _verify_layout7_metadata_and_residue(context)
++    errors.extend(_verify_layout7_storage_bindings(context))
+     errors.extend(_verify_layout7_directories(context))
+     task_errors, tasks_dir = _verify_layout7_tasks(context)
+     errors.extend(task_errors)
+@@ -1352,6 +1388,132 @@ def _revalidate(context: TaskledgerContext, plan: MigrationPlan, step: Any) -> N
+         )
+ 
+ 
++def _layout7_storage_binding_evidence(
++    plan_data: dict[str, Any],
++) -> list[dict[str, Any]]:
++    target = plan_data.get("target")
++    bindings = target.get("storage_bindings") if isinstance(target, dict) else None
++    if not isinstance(bindings, list) or not all(
++        isinstance(item, dict) for item in bindings
++    ):
++        raise ApplyError(
++            "Taskledger storage-binding plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    return bindings
++
++
++def _stage_layout7_storage_bindings(
++    context: TaskledgerContext,
++    stage_roots: dict[str, Path],
++    bindings: list[dict[str, Any]],
++) -> None:
++    layout = context.ledger_layout
++    if layout is None:
++        if bindings:
++            raise ApplyError(
++                "Storage-binding plan evidence has no resolved Ledgercore layout.",
++                code="LEDGERMIGRATE_INVALID_PLAN",
++            )
++        return
++
++    by_mount = {item.get("mount"): item for item in bindings}
++    if len(by_mount) != len(bindings) or set(by_mount) != set(layout.mounts):
++        raise ApplyError(
++            "Storage-binding plan evidence does not match the resolved mounts.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    for name, mount in layout.mounts.items():
++        if name not in stage_roots or context.mounts.get(name) != mount.path:
++            raise ApplyError(
++                f"Resolved Ledgercore mount does not match Taskledger mount {name!r}.",
++                code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++            )
++        evidence = by_mount[name]
++        marker = mount.path / ".ledger-project.toml"
++        staged_marker = stage_roots[name] / ".ledger-project.toml"
++        expected = StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid=layout.project_uuid,
++            project_name=None,
++            tool=layout.ledger_name,
++            mount=name,
++            storage=cast(BindingStorage, mount.storage),
++        )
++        marker_existed = marker.exists() or marker.is_symlink()
++        if (
++            evidence.get("root") != str(mount.path)
++            or evidence.get("marker_path") != str(marker)
++            or evidence.get("storage") != mount.storage
++            or evidence.get("expected_binding") != storage_binding_to_mapping(expected)
++            or evidence.get("marker_existed") is not marker_existed
++        ):
++            raise ApplyError(
++                f"Storage-binding evidence changed for mount {name!r}.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"mount": name, "path": str(marker)},
++            )
++        action = evidence.get("action")
++        if marker_existed:
++            if marker.is_symlink() or not marker.is_file():
++                raise ApplyError(
++                    f"Existing Ledgercore binding is unsafe for mount {name!r}.",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                    details={"mount": name, "path": str(marker)},
++                )
++            validation = validate_storage_binding(mount)
++            if not validation.valid:
++                raise ApplyError(
++                    f"Existing Ledgercore binding conflicts with mount {name!r}: "
++                    f"{validation.reason}",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                    details={"mount": name, "path": str(marker)},
++                )
++            try:
++                marker_sha256 = hashlib.sha256(marker.read_bytes()).hexdigest()
++                marker_mode = stat.S_IMODE(marker.stat().st_mode)
++            except OSError as exc:
++                raise ApplyError(
++                    f"Unable to read Ledgercore binding for mount {name!r}: {exc}",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                    details={"mount": name, "path": str(marker)},
++                ) from exc
++            if (
++                action != "preserve"
++                or evidence.get("marker_sha256") != marker_sha256
++                or evidence.get("marker_mode") != marker_mode
++            ):
++                raise ApplyError(
++                    f"Storage-binding evidence changed for mount {name!r}.",
++                    code="LEDGERMIGRATE_STALE_PLAN",
++                    details={"mount": name, "path": str(marker)},
++                )
++            shutil.copy2(marker, staged_marker)
++            continue
++        if (
++            action != "initialize"
++            or evidence.get("marker_sha256") is not None
++            or evidence.get("marker_mode") is not None
++        ):
++            raise ApplyError(
++                f"Storage-binding evidence changed for mount {name!r}.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"mount": name, "path": str(marker)},
++            )
++        staged_mount = replace(
++            mount, path=stage_roots[name], binding_path=staged_marker
++        )
++        try:
++            initialize_storage_binding(staged_mount, require_empty=False)
++        except StorageBindingError as exc:
++            raise ApplyError(
++                f"Unable to stage Ledgercore binding for mount {name!r}: {exc}",
++                code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                details={"mount": name, "path": str(marker)},
++            ) from exc
++
++
+ def _populate_layout7_stage(
+     context: TaskledgerContext,
+     plan: MigrationPlan,
+@@ -1476,12 +1638,24 @@ def _populate_layout7_stage(
+             details={"blockers": blockers},
+         )
+     _write_indexes(stage_roots["data"], stage_roots["runtime"], stage_roots["indexes"])
++    migration_plan = plan.provider_data.get("migration_plan")
++    if not isinstance(migration_plan, dict):
++        raise ApplyError(
++            "Taskledger migration plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    binding_evidence = _layout7_storage_binding_evidence(migration_plan)
++    _stage_layout7_storage_bindings(context, stage_roots, binding_evidence)
+     _verify_stage(stage_base, expected_uuids)
+     groups = _mount_groups(context)
+     compose_physical_mount_stages(groups, stage_base)
+ 
+ 
+-def _assert_stage_marker(stage: Path, plan_id: str) -> None:
++def _assert_stage_marker(
++    stage: Path,
++    plan_id: str,
++    storage_bindings: list[dict[str, Any]] | None = None,
++) -> None:
+     marker = stage / "stage-complete.json"
+     if stage.is_symlink() or marker.is_symlink() or not marker.is_file():
+         raise ApplyError(
+@@ -1499,6 +1673,10 @@ def _assert_stage_marker(stage: Path, plan_id: str) -> None:
+         not isinstance(saved, dict)
+         or saved.get("plan_id") != plan_id
+         or saved.get("stage_digest") != _stage_digest(stage, marker)
++        or (
++            storage_bindings is not None
++            and saved.get("storage_bindings") != storage_bindings
++        )
+     ):
+         raise ApplyError(
+             f"Taskledger migration stage does not match the plan: {stage}.",
+@@ -1528,8 +1706,15 @@ def _prepare_layout7_stage(
+             code="LEDGERMIGRATE_INVALID_PLAN",
+         )
+     expected_uuids = set(raw_uuids)
++    migration_plan = plan.provider_data.get("migration_plan")
++    if not isinstance(migration_plan, dict):
++        raise ApplyError(
++            "Taskledger migration plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    binding_evidence = _layout7_storage_binding_evidence(migration_plan)
+     if stage_marker.is_file() and not stage_marker.is_symlink():
+-        _assert_stage_marker(stage_base, plan.plan_id)
++        _assert_stage_marker(stage_base, plan.plan_id, binding_evidence)
+         _verify_stage(stage_base, expected_uuids)
+         return stage_base, expected_uuids, selected_active
+     if stage_base.exists():
+@@ -1547,6 +1732,7 @@ def _prepare_layout7_stage(
+             _json_text(
+                 {
+                     "plan_id": plan.plan_id,
++                    "storage_bindings": binding_evidence,
+                     "stage_digest": _stage_digest(stage_base, stage_marker),
+                 }
+             ),
+@@ -1680,11 +1866,12 @@ def _publish_layout7_roots(
+     plan_data: dict[str, Any],
+     stage_base: Path,
+ ) -> tuple[dict[str, str], list[dict[str, Any]], list[str], dict[Path, str], list[str]]:
++    binding_evidence = _layout7_storage_binding_evidence(plan_data)
+     try:
+-        _assert_stage_marker(stage_base, plan.plan_id)
++        _assert_stage_marker(stage_base, plan.plan_id, binding_evidence)
+         _revalidate(context, plan, step)
+         _assert_managed_targets_unchanged(plan_data)
+-        _assert_stage_marker(stage_base, plan.plan_id)
++        _assert_stage_marker(stage_base, plan.plan_id, binding_evidence)
+     except ApplyError:
+         shutil.rmtree(stage_base, ignore_errors=True)
+         raise
+@@ -1718,7 +1905,7 @@ def _publish_layout7_roots(
+     try:
+         _revalidate(context, plan, step)
+         _assert_managed_targets_unchanged(plan_data)
+-        _assert_stage_marker(stage_base, plan.plan_id)
++        _assert_stage_marker(stage_base, plan.plan_id, binding_evidence)
+     except ApplyError:
+         shutil.rmtree(stage_base, ignore_errors=True)
+         raise
+@@ -1774,6 +1961,7 @@ def _publish_layout7_roots(
+         "physical_backups": physical_backups,
+         "backup_digests": backup_digests,
+         "managed_deletions": deletions,
++        "storage_bindings": binding_evidence,
+         "active_task_recovery": _active_task_recovery_journal(
+             context, source, stage_base, physical_backups, backup_digests
+         ),
+@@ -1902,6 +2090,7 @@ def _finish_layout7_finalization(
+         storage_path=context.storage_path,
+         storage_metadata=updated_meta,
+         layout_version=7,
++        ledger_layout=context.ledger_layout,
+     )
+     _rebuild_committed_indexes(committed)
+     _update_layout7_journal(context, plan, status="indexes_rebuilt")
+@@ -1944,6 +2133,7 @@ def _finish_layout7_finalization(
+             "task_count": len(expected_uuids),
+             "physical_backups": physical_backups,
+             "published_physical_roots": published,
++            "storage_bindings": receipt.get("storage_bindings", []),
+         },
+     )
+ 
+@@ -2019,6 +2209,7 @@ def _finalize_layout7_migration(
+             "workspace_snapshot_resolutions", []
+         ),
+         "physical_mount_groups": plan_data.get("physical_mount_groups", []),
++        "storage_bindings": _layout7_storage_binding_evidence(plan_data),
+         "physical_backups": physical_backups,
+         "backup_paths": backup_paths,
+         "managed_replacements": target.get("managed_replacements", [])
+@@ -2449,12 +2640,24 @@ def _validate_layout7_journal_data(
+             details={"journal": str(journal_path)},
+         )
+     plan_data = plan.provider_data.get("migration_plan")
+-    source_summary = plan_data.get("source") if isinstance(plan_data, dict) else None
++    if not isinstance(plan_data, dict):
++        raise ApplyError(
++            "Taskledger migration plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    source_summary = plan_data.get("source")
+     if not isinstance(source_summary, dict):
+         raise ApplyError(
+             "Taskledger migration plan source evidence is invalid.",
+             code="LEDGERMIGRATE_INVALID_PLAN",
+         )
++    binding_evidence = _layout7_storage_binding_evidence(plan_data)
++    if journal.get("storage_bindings") != binding_evidence:
++        raise ApplyError(
++            "Taskledger journal storage-binding evidence differs from the plan.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            details={"journal": str(journal_path)},
++        )
+     _validate_layout7_active_task_recovery(
+         context,
+         stage,
+@@ -2491,7 +2694,7 @@ def _validate_layout7_journal_data(
+             code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+             details={"backup_paths": raw_backups},
+         )
+-    _assert_stage_marker(stage, plan.plan_id)
++    _assert_stage_marker(stage, plan.plan_id, binding_evidence)
+     _verify_stage(stage, set(raw_uuids))
+     return stage, raw_uuids, raw_backups, physical_backups, deletions
+ 
+@@ -2760,6 +2963,18 @@ def _rollback_layout7_transaction(
+     journal_path: Path,
+     journal: dict[str, Any],
+ ) -> None:
++    plan_data = plan.provider_data.get("migration_plan")
++    if not isinstance(plan_data, dict):
++        raise ApplyError(
++            "Taskledger migration plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    binding_evidence = _layout7_storage_binding_evidence(plan_data)
++    if journal.get("storage_bindings") != binding_evidence:
++        raise ApplyError(
++            "Taskledger journal storage-binding evidence differs from the plan.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
+     rollback = journal.get("rollback")
+     physical_backups = journal.get("physical_backups")
+     backup_digests = journal.get("backup_digests")
+@@ -2895,7 +3110,7 @@ def _rollback_layout7_transaction(
+                 code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+             )
+         if stage.exists():
+-            _assert_stage_marker(stage, plan.plan_id)
++            _assert_stage_marker(stage, plan.plan_id, binding_evidence)
+             shutil.rmtree(stage)
+         rollback["status"] = "complete"
+         journal["status"] = "rolled_back"
+@@ -3119,6 +3334,12 @@ def resume_layout7_finalization(
+             code="TASKLEDGER_LAYOUT7_RECEIPT_INVALID",
+         ) from exc
+     plan_data = plan.provider_data.get("migration_plan")
++    if not isinstance(plan_data, dict):
++        raise ApplyError(
++            "Taskledger migration plan evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    binding_evidence = _layout7_storage_binding_evidence(plan_data)
+     source = plan_data.get("source") if isinstance(plan_data, dict) else None
+     raw_uuids = source.get("live_task_uuids") if isinstance(source, dict) else None
+     raw_backups = receipt.get("backup_paths") if isinstance(receipt, dict) else None
+@@ -3135,6 +3356,7 @@ def resume_layout7_finalization(
+         or not isinstance(source, dict)
+         or not isinstance(raw_uuids, list)
+         or not all(isinstance(item, str) for item in raw_uuids)
++        or receipt.get("storage_bindings") != binding_evidence
+         or not isinstance(raw_backups, dict)
+         or not all(
+             isinstance(role, str) and isinstance(path, str)
+@@ -3163,7 +3385,7 @@ def resume_layout7_finalization(
+             code="TASKLEDGER_LAYOUT7_STAGE_INVALID",
+         )
+     if stage_base.exists():
+-        _assert_stage_marker(stage_base, plan.plan_id)
++        _assert_stage_marker(stage_base, plan.plan_id, binding_evidence)
+         _verify_stage(stage_base, set(raw_uuids))
+     return _finish_layout7_finalization(
+         context,
+@@ -3228,3 +3450,470 @@ def matching_layout7_receipt(
+         ):
+             return None
+     return path
++
++
++def _layout7_repair_error(
++    message: str, *, code: str = "TASKLEDGER_LAYOUT7_REPAIR_BLOCKED"
++) -> ApplyError:
++    return ApplyError(message, code=code)
++
++
++def _completed_layout7_repair_state(
++    context: TaskledgerContext,
++    plan: MigrationPlan,
++    provider_receipt_path: Path,
++    *,
++    validate_backups: bool = True,
++) -> dict[str, Any]:
++    layout = context.ledger_layout
++    if context.layout_version != 7 or layout is None:
++        raise _layout7_repair_error(
++            "Completed layout-7 binding repair requires the resolved current layout."
++        )
++    if any(
++        path.is_symlink()
++        for path in (
++            provider_receipt_path,
++            provider_receipt_path.parent,
++            provider_receipt_path.parent.parent,
++        )
++    ):
++        raise _layout7_repair_error(
++            "The completed Taskledger provider receipt is unsafe."
++        )
++    try:
++        receipt = json.loads(provider_receipt_path.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError) as exc:
++        raise _layout7_repair_error(
++            "The completed Taskledger provider receipt is unreadable."
++        ) from exc
++    if (
++        not isinstance(receipt, dict)
++        or receipt.get("plan_id") != plan.plan_id
++        or receipt.get("source_fingerprint") != plan.source_fingerprint
++        or receipt.get("status") != "complete"
++        or receipt.get("target_layout_version") != 7
++    ):
++        raise _layout7_repair_error(
++            "The completed Taskledger receipt does not match this reviewed plan."
++        )
++
++    journal_path = _layout7_journal_path(context, plan)
++    if any(
++        path.is_symlink()
++        for path in (journal_path, journal_path.parent, journal_path.parent.parent)
++    ):
++        raise _layout7_repair_error(
++            "The completed Taskledger migration journal is unsafe.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    journal = _load_layout7_journal(journal_path, plan)
++    physical_backups = receipt.get("physical_backups")
++    published_roots = receipt.get("published_physical_roots")
++    backup_paths = receipt.get("backup_paths")
++    backup_digests = journal.get("backup_digests")
++    if (
++        journal.get("status") != "complete"
++        or not isinstance(physical_backups, list)
++        or not all(isinstance(item, dict) for item in physical_backups)
++        or not isinstance(published_roots, list)
++        or not all(isinstance(item, str) for item in published_roots)
++        or not isinstance(backup_paths, dict)
++        or not all(
++            isinstance(role, str) and isinstance(path, str)
++            for role, path in backup_paths.items()
++        )
++        or physical_backups != journal.get("physical_backups")
++        or published_roots != journal.get("published_physical_roots")
++        or backup_paths != journal.get("backup_paths")
++        or not isinstance(backup_digests, dict)
++        or not all(
++            isinstance(root, str) and isinstance(digest, str)
++            for root, digest in backup_digests.items()
++        )
++        or len(set(published_roots)) != len(published_roots)
++    ):
++        raise _layout7_repair_error(
++            "Completed receipt and migration journal evidence is inconsistent.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++
++    groups = _mount_groups(context)
++    expected_roles = {str(group.root): list(group.logical_roles) for group in groups}
++    backup_roots: dict[str, dict[str, Any]] = {}
++    for item in physical_backups:
++        root = item.get("root")
++        if not isinstance(root, str) or root in backup_roots:
++            raise _layout7_repair_error(
++                "Completed receipt has duplicate or invalid physical-backup roots.",
++                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            )
++        if item.get("logical_roles") != expected_roles.get(root):
++            raise _layout7_repair_error(
++                "Completed receipt physical roots differ from current mount topology.",
++                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            )
++        backup_roots[root] = item
++    if (
++        set(backup_roots) != set(expected_roles)
++        or set(published_roots) != set(backup_roots)
++        or set(backup_digests) != set(backup_roots)
++    ):
++        raise _layout7_repair_error(
++            "Completed receipt does not prove publication of every backed-up root.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    if validate_backups:
++        _assert_layout7_backups(context, plan, physical_backups, backup_digests)
++
++    plan_data = plan.provider_data.get("migration_plan")
++    target = plan_data.get("target") if isinstance(plan_data, dict) else None
++    if isinstance(target, dict) and "storage_bindings" in target:
++        planned_bindings = target.get("storage_bindings")
++        if (
++            not isinstance(planned_bindings, list)
++            or receipt.get("storage_bindings") != planned_bindings
++            or journal.get("storage_bindings") != planned_bindings
++        ):
++            raise _layout7_repair_error(
++                "Completed binding evidence differs from the reviewed plan.",
++                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            )
++    return {
++        "receipt": receipt,
++        "journal": journal,
++        "journal_path": journal_path,
++        "physical_backups": physical_backups,
++        "published_roots": published_roots,
++        "backup_digests": backup_digests,
++        "backup_roots": set(backup_roots),
++    }
++
++
++def _current_layout7_binding_evidence(
++    context: TaskledgerContext,
++    state: dict[str, Any],
++    *,
++    extra_allowed_errors: set[str] | None = None,
++) -> list[dict[str, Any]]:
++    layout = context.ledger_layout
++    assert layout is not None
++    current: list[dict[str, Any]] = []
++    missing: dict[str, Any] = {}
++    for name, mount in sorted(layout.mounts.items()):
++        root = str(mount.path)
++        if root not in state["backup_roots"] or root not in state["published_roots"]:
++            raise _layout7_repair_error(
++                f"Mount {name!r} is not owned by the completed migration receipt."
++            )
++        if mount.path.is_symlink() or not mount.path.is_dir():
++            raise _layout7_repair_error(
++                f"Migration-owned mount {name!r} is missing or unsafe."
++            )
++        marker = mount.path / ".ledger-project.toml"
++        marker_existed = marker.exists() or marker.is_symlink()
++        action = "initialize"
++        marker_sha256: str | None = None
++        marker_mode: int | None = None
++        if marker_existed:
++            if marker.is_symlink() or not marker.is_file():
++                raise _layout7_repair_error(
++                    f"Existing binding marker is unsafe for mount {name!r}.",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                )
++            validation = validate_storage_binding(mount)
++            if not validation.valid:
++                raise _layout7_repair_error(
++                    f"Existing binding marker conflicts with mount {name!r}: "
++                    f"{validation.reason}",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                )
++            action = "preserve"
++            marker_sha256 = hashlib.sha256(marker.read_bytes()).hexdigest()
++            marker_mode = stat.S_IMODE(marker.stat().st_mode)
++        else:
++            missing[name] = mount
++        expected = StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid=layout.project_uuid,
++            project_name=None,
++            tool=layout.ledger_name,
++            mount=name,
++            storage=cast(BindingStorage, mount.storage),
++        )
++        current.append(
++            {
++                "mount": name,
++                "root": root,
++                "marker_path": str(marker),
++                "expected_binding": storage_binding_to_mapping(expected),
++                "action": action,
++                "before_sha256": marker_sha256,
++                "before_mode": marker_mode,
++            }
++        )
++
++    allowed_errors = set(extra_allowed_errors or ())
++    for mount in missing.values():
++        validation = validate_storage_binding(mount)
++        if validation.reason != f"unbound non-empty storage directory {mount.path}":
++            continue
++        owner_names = [
++            name for name, actual in layout.mounts.items() if actual.path == mount.path
++        ]
++        owner = f"mount {', '.join(owner_names)}"
++        allowed_errors.add(
++            f"Ledgercore storage binding invalid for {owner} at {mount.path}: "
++            f"{validation.reason}"
++        )
++    errors = verify_taskledger_layout7(context)
++    if any(error not in allowed_errors for error in errors):
++        raise _layout7_repair_error(
++            "Completed Taskledger content is not safe for binding-only repair.",
++            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
++        )
++    return current
++
++
++def _validate_binding_repair_rows(
++    saved_bindings: list[dict[str, Any]], current_bindings: list[dict[str, Any]]
++) -> tuple[dict[str, dict[str, Any]], set[str]]:
++    if not all(isinstance(item.get("mount"), str) for item in saved_bindings):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal has invalid mount identifiers.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    saved_by_mount: dict[str, dict[str, Any]] = {
++        item["mount"]: item for item in saved_bindings
++    }
++    current_by_mount = {item["mount"]: item for item in current_bindings}
++    if len(saved_by_mount) != len(saved_bindings) or set(saved_by_mount) != set(
++        current_by_mount
++    ):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal has incomplete marker evidence.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    for name, saved in saved_by_mount.items():
++        current = current_by_mount[name]
++        if any(
++            saved.get(key) != current.get(key)
++            for key in ("root", "marker_path", "expected_binding")
++        ):
++            raise _layout7_repair_error(
++                f"Binding-repair evidence changed for mount {name!r}.",
++                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            )
++        action = saved.get("action")
++        if action == "preserve":
++            unchanged = (
++                current.get("action") == "preserve"
++                and saved.get("before_sha256") == current.get("before_sha256")
++                and saved.get("before_mode") == current.get("before_mode")
++            )
++            if not unchanged:
++                raise _layout7_repair_error(
++                    f"Preserved binding changed for mount {name!r}.",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                )
++        elif action == "initialize":
++            unchanged = (
++                saved.get("before_sha256") is None
++                and saved.get("before_mode") is None
++                and current.get("action") in {"initialize", "preserve"}
++            )
++            if not unchanged:
++                raise _layout7_repair_error(
++                    f"Repair target changed for mount {name!r}.",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                )
++        else:
++            raise _layout7_repair_error(
++                "Taskledger binding-repair journal has an invalid action.",
++                code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++            )
++    initialize_names = {
++        name
++        for name, binding in saved_by_mount.items()
++        if binding.get("action") == "initialize"
++    }
++    return current_by_mount, initialize_names
++
++
++def _load_layout7_binding_repair_journal(
++    path: Path,
++    plan: MigrationPlan,
++    provider_receipt_path: Path,
++    state: dict[str, Any],
++    current_bindings: list[dict[str, Any]],
++) -> dict[str, Any] | None:
++    if not path.exists():
++        return None
++    if path.is_symlink() or not path.is_file():
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal is unsafe.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    try:
++        saved = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError) as exc:
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal is unreadable.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        ) from exc
++    if (
++        not isinstance(saved, dict)
++        or saved.get("schema_version") != 1
++        or saved.get("object_type") != "taskledger_layout7_binding_repair"
++        or saved.get("plan_id") != plan.plan_id
++        or saved.get("source_fingerprint") != plan.source_fingerprint
++        or saved.get("provider_receipt") != str(provider_receipt_path)
++        or saved.get("migration_journal") != str(state["journal_path"])
++        or saved.get("physical_backups") != state["physical_backups"]
++        or saved.get("published_physical_roots") != state["published_roots"]
++        or saved.get("backup_digests") != state["backup_digests"]
++        or saved.get("status") not in {"prepared", "complete"}
++    ):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal is not bound to this receipt.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    saved_bindings = saved.get("bindings")
++    if not isinstance(saved_bindings, list) or not all(
++        isinstance(item, dict) for item in saved_bindings
++    ):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal has invalid marker evidence.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    current_by_mount, initialize_names = _validate_binding_repair_rows(
++        saved_bindings, current_bindings
++    )
++    repaired = saved.get("repaired_mounts")
++    if (
++        not isinstance(repaired, list)
++        or not all(isinstance(name, str) for name in repaired)
++        or len(set(repaired)) != len(repaired)
++        or not set(repaired).issubset(initialize_names)
++    ):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal has invalid progress.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    if saved.get("status") == "complete" and (
++        set(repaired) != initialize_names
++        or any(
++            current_by_mount[name].get("action") != "preserve"
++            for name in initialize_names
++        )
++    ):
++        raise _layout7_repair_error(
++            "Completed binding-repair journal no longer matches the mount markers.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    return saved
++
++
++def repair_completed_layout7_bindings(
++    context: TaskledgerContext,
++    plan: MigrationPlan,
++    provider_receipt_path: Path,
++) -> dict[str, Any]:
++    if context.ledger_layout is None:
++        return {
++            "repair_performed": False,
++            "repaired_mounts": [],
++            "repair_journal_path": None,
++        }
++    state = _completed_layout7_repair_state(context, plan, provider_receipt_path)
++    current_bindings = _current_layout7_binding_evidence(context, state)
++    repair_path = (
++        context.config_path.parent
++        / _LAYOUT7_BINDING_REPAIR_DIR
++        / f"{plan.plan_id}.json"
++    )
++    if any(
++        path.is_symlink() for path in (repair_path.parent, repair_path.parent.parent)
++    ):
++        raise _layout7_repair_error(
++            "Taskledger binding-repair journal path is unsafe.",
++            code="TASKLEDGER_LAYOUT7_JOURNAL_INVALID",
++        )
++    repair_journal = _load_layout7_binding_repair_journal(
++        repair_path, plan, provider_receipt_path, state, current_bindings
++    )
++    if repair_journal is not None and repair_journal["status"] == "complete":
++        return {
++            "repair_performed": False,
++            "repaired_mounts": repair_journal["repaired_mounts"],
++            "repair_journal_path": str(repair_path),
++            "bindings": repair_journal["bindings"],
++        }
++    if repair_journal is None:
++        initialize_names = [
++            row["mount"] for row in current_bindings if row["action"] == "initialize"
++        ]
++        if not initialize_names:
++            return {
++                "repair_performed": False,
++                "repaired_mounts": [],
++                "repair_journal_path": None,
++            }
++        repair_journal = {
++            "schema_version": 1,
++            "object_type": "taskledger_layout7_binding_repair",
++            "status": "prepared",
++            "plan_id": plan.plan_id,
++            "source_fingerprint": plan.source_fingerprint,
++            "provider_receipt": str(provider_receipt_path),
++            "migration_journal": str(state["journal_path"]),
++            "physical_backups": state["physical_backups"],
++            "published_physical_roots": state["published_roots"],
++            "backup_digests": state["backup_digests"],
++            "bindings": current_bindings,
++            "repaired_mounts": [],
++        }
++    repair_path.parent.mkdir(parents=True, exist_ok=True)
++    atomic_write_text(repair_path, _json_text(repair_journal))
++    repaired = list(repair_journal["repaired_mounts"])
++    repair_performed = True
++    layout = context.ledger_layout
++    assert layout is not None
++    for row in repair_journal["bindings"]:
++        name = row["mount"]
++        if row["action"] != "initialize":
++            continue
++        mount = layout.mounts[name]
++        marker = mount.path / ".ledger-project.toml"
++        if not marker.exists():
++            try:
++                initialize_storage_binding(mount, require_empty=False)
++            except StorageBindingError as exc:
++                raise _layout7_repair_error(
++                    f"Unable to initialize binding for mount {name!r}: {exc}",
++                    code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++                ) from exc
++        if not validate_storage_binding(mount).valid:
++            raise _layout7_repair_error(
++                f"Repaired binding is invalid for mount {name!r}.",
++                code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++            )
++        if name not in repaired:
++            repaired.append(name)
++            repair_journal["repaired_mounts"] = repaired
++            atomic_write_text(repair_path, _json_text(repair_journal))
++    if verify_taskledger_layout7(context):
++        raise _layout7_repair_error(
++            "Taskledger binding repair did not produce a healthy layout-7 project.",
++            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
++        )
++    repair_journal["status"] = "complete"
++    repair_journal["repaired_mounts"] = repaired
++    atomic_write_text(repair_path, _json_text(repair_journal))
++    return {
++        "repair_performed": repair_performed,
++        "repaired_mounts": repaired,
++        "repair_journal_path": str(repair_path),
++        "bindings": repair_journal["bindings"],
++    }
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+index 19d258f..540d67c 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+@@ -5,15 +5,24 @@ from __future__ import annotations
+ import base64
+ import hashlib
+ import json
++import stat
+ from datetime import datetime, timezone
+ from pathlib import Path, PurePosixPath
+ from types import SimpleNamespace
+-from typing import Any
++from typing import Any, cast
+ from uuid import UUID
+ 
+ import yaml
+-from ledgercore import parse_uuid7
++from ledgercore import (
++    StorageBinding,
++    parse_uuid7,
++)
+ from ledgercore.frontmatter import read_front_matter_document
++from ledgercore.storage_binding import (
++    BindingStorage,
++    storage_binding_to_mapping,
++    validate_storage_binding,
++)
+ 
+ from ....errors import PlanError
+ from ....models import ProviderPlanResult
+@@ -1250,6 +1259,72 @@ def _layout6_source_summary(
+     return summary, warnings
+ 
+ 
++def _storage_binding_evidence(
++    context: TaskledgerContext, blockers: list[dict[str, object]]
++) -> list[dict[str, object]]:
++    layout = context.ledger_layout
++    if layout is None:
++        return []
++
++    evidence: list[dict[str, object]] = []
++    for name, mount in sorted(layout.mounts.items()):
++        marker = mount.path / ".ledger-project.toml"
++        marker_existed = marker.exists() or marker.is_symlink()
++        action = "initialize"
++        marker_sha256: str | None = None
++        marker_mode: int | None = None
++        reason: str | None = None
++        if marker_existed:
++            if marker.is_symlink() or not marker.is_file():
++                reason = f"binding marker is not a regular file: {marker}"
++            else:
++                validation = validate_storage_binding(mount)
++                if validation.valid:
++                    action = "preserve"
++                    try:
++                        marker_sha256 = hashlib.sha256(marker.read_bytes()).hexdigest()
++                        marker_mode = stat.S_IMODE(marker.stat().st_mode)
++                    except OSError as exc:
++                        action = "conflict"
++                        reason = f"unable to read binding marker {marker}: {exc}"
++                else:
++                    reason = validation.reason or "invalid storage binding"
++            if reason is not None:
++                action = "conflict"
++                blockers.append(
++                    {
++                        "code": "invalid_storage_binding",
++                        "mount": name,
++                        "root": str(mount.path),
++                        "path": str(marker),
++                        "reason": reason,
++                    }
++                )
++        expected = StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid=layout.project_uuid,
++            project_name=None,
++            tool=layout.ledger_name,
++            mount=name,
++            storage=cast(BindingStorage, mount.storage),
++        )
++        evidence.append(
++            {
++                "root": str(mount.path),
++                "marker_path": str(marker),
++                "mount": name,
++                "storage": mount.storage,
++                "expected_binding": storage_binding_to_mapping(expected),
++                "marker_existed": marker_existed,
++                "marker_sha256": marker_sha256,
++                "marker_mode": marker_mode,
++                "action": action,
++            }
++        )
++    return evidence
++
++
+ def build_layout6_provider_plan(
+     context: TaskledgerContext,
+     *,
+@@ -1539,6 +1614,7 @@ def build_layout6_provider_plan(
+     )
+     target_paths = _target_paths(context)
+     replacements = managed_replacement_candidates(physical_groups)
++    storage_bindings = _storage_binding_evidence(context, blockers)
+     backup_paths: dict[str, str] = {}
+     physical_backups: list[dict[str, object]] = []
+     for group in physical_groups:
+@@ -1567,6 +1643,7 @@ def build_layout6_provider_plan(
+             "paths": target_paths,
+             "managed_replacements": replacements,
+             "managed_deletions": managed_deletions,
++            "storage_bindings": storage_bindings,
+         },
+         "backup_paths": backup_paths,
+         "physical_backups": physical_backups,
+diff --git a/ledgermigrate/tools/taskledger/provider.py b/ledgermigrate/tools/taskledger/provider.py
+index c19e189..c2b3ef4 100644
+--- a/ledgermigrate/tools/taskledger/provider.py
++++ b/ledgermigrate/tools/taskledger/provider.py
+@@ -764,6 +764,7 @@ class TaskledgerProvider(ToolProvider):
+             matching_layout7_receipt,
+             pending_layout7_journal,
+             pending_layout7_receipt,
++            repair_completed_layout7_bindings,
+             resume_layout7_finalization,
+             resume_layout7_transaction,
+             verify_taskledger_layout7,
+@@ -817,6 +818,9 @@ class TaskledgerProvider(ToolProvider):
+         provider_receipt = matching_layout7_receipt(context, plan)
+         if provider_receipt is None:
+             return None
++        repair_details = repair_completed_layout7_bindings(
++            context, plan, provider_receipt
++        )
+         cleanup_completed_stage(context, plan)
+         errors = verify_taskledger_layout7(context)
+         if errors:
+@@ -836,13 +840,42 @@ class TaskledgerProvider(ToolProvider):
+             tool=self.name,
+             project_root=plan.project_root,
+             plan_id=plan.plan_id,
+-            status="already_applied",
+             receipt_path=None,
+             backup_path=backup_paths[0] if backup_paths else None,
+             steps=tuple(step.step_id for step in plan.steps),
+             backup_paths=backup_paths,
++            status=(
++                "applied" if repair_details["repair_performed"] else "already_applied"
++            ),
+             provider_receipt_path=str(provider_receipt),
+-            details={"already_applied": True},
++            details={
++                "already_applied": not repair_details["repair_performed"],
++                "recovered": repair_details["repair_performed"],
++                "binding_repair": repair_details,
++            },
++        )
++
++    def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
++        from .recovery import build_layout7_recovery_plan
++
++        context = _context_for_plan(Path(migration_plan.project_root))
++        return build_layout7_recovery_plan(context, migration_plan)
++
++    def apply_recovery_plan(
++        self,
++        recovery_plan: Mapping[str, Any],
++        migration_plan: MigrationPlan,
++        *,
++        accept_backup_drift: bool = False,
++    ) -> Mapping[str, Any]:
++        from .recovery import apply_layout7_recovery_plan
++
++        context = _context_for_plan(Path(migration_plan.project_root))
++        return apply_layout7_recovery_plan(
++            context,
++            dict(recovery_plan),
++            migration_plan,
++            accept_backup_drift=accept_backup_drift,
+         )
+ 
+     def verify_local(self, project_root: Path) -> Detection:
+diff --git a/ledgermigrate/tools/taskledger/recovery.py b/ledgermigrate/tools/taskledger/recovery.py
+new file mode 100644
+index 0000000..9a46d75
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/recovery.py
+@@ -0,0 +1,912 @@
++"""Reviewed recovery plans for completed layout-7 migrations."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import os
++import shutil
++import stat
++from pathlib import Path
++from typing import Any
++from uuid import uuid4
++
++import tomllib
++from ledgercore.atomic import atomic_write_text
++from ledgercore.storage_binding import (
++    initialize_storage_binding,
++    validate_storage_binding,
++)
++
++from ...errors import ApplyError, PlanError
++from ...models import MigrationPlan
++from .context import TaskledgerContext
++from .migrations.layout6_apply import (
++    _completed_layout7_repair_state,
++    _current_layout7_binding_evidence,
++    _json_text,
++    matching_layout7_receipt,
++    verify_taskledger_layout7,
++)
++from .migrations.layout6_mount_topology import path_digest
++
++_EMPTY_TREE_DIGEST = hashlib.sha256(b"[]").hexdigest()
++_RECOVERY_ROOT = ".ledgermigrate/recovery"
++
++
++def _canonical_digest(payload: dict[str, Any]) -> str:
++    canonical = json.dumps(
++        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
++    )
++    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
++
++
++def _plan_id(plan: dict[str, Any]) -> str:
++    unsigned = {key: value for key, value in plan.items() if key != "plan_id"}
++    return _canonical_digest(unsigned)
++
++
++def _validate_original_plan(plan: MigrationPlan) -> None:
++    from ...engine import _stored_plan_id
++
++    if (
++        plan.tool != "taskledger"
++        or plan.source_format != "taskledger:layout-6"
++        or plan.target_format != "taskledger:layout-7"
++        or _stored_plan_id(plan) != plan.plan_id
++    ):
++        raise PlanError(
++            "Recovery requires the exact reviewed Taskledger layout migration plan.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++        )
++
++
++def _top_level_receipt_path(
++    context: TaskledgerContext,
++    migration_plan: MigrationPlan,
++    provider_receipt: Path,
++) -> Path:
++    receipt_dir = context.project_root / ".ledgermigrate" / "receipts"
++    if receipt_dir.is_symlink() or not receipt_dir.is_dir():
++        raise PlanError(
++            "The top-level Ledgermigrate receipt directory is missing or unsafe.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    matches: list[Path] = []
++    for path in sorted(receipt_dir.glob("*.toml")):
++        if path.is_symlink() or not path.is_file():
++            raise PlanError(
++                f"A top-level migration receipt is unsafe: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            )
++        try:
++            receipt = tomllib.loads(path.read_text(encoding="utf-8"))
++        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
++            raise PlanError(
++                f"A top-level migration receipt is unreadable: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            ) from exc
++        if (
++            receipt.get("tool") != migration_plan.tool
++            or receipt.get("plan_id") != migration_plan.plan_id
++        ):
++            continue
++        if (
++            receipt.get("status") != "applied"
++            or receipt.get("source_fingerprint") != migration_plan.source_fingerprint
++            or receipt.get("provider_receipt_path") != str(provider_receipt)
++        ):
++            raise PlanError(
++                f"Top-level receipt conflicts with the completed migration: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            )
++        matches.append(path)
++    if len(matches) != 1:
++        raise PlanError(
++            "Recovery requires exactly one matching top-level Ledgermigrate receipt.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            details={"matches": [str(path) for path in matches]},
++        )
++    return matches[0]
++
++
++def _immutable_evidence(
++    context: TaskledgerContext,
++    migration_plan: MigrationPlan,
++    provider_receipt: Path,
++    migration_journal: Path,
++) -> list[dict[str, str]]:
++    top_level_receipt = _top_level_receipt_path(
++        context, migration_plan, provider_receipt
++    )
++    paths = (
++        ("top_level_receipt", top_level_receipt),
++        ("provider_receipt", provider_receipt),
++        ("migration_journal", migration_journal),
++    )
++    evidence: list[dict[str, str]] = []
++    for kind, path in paths:
++        if path.is_symlink() or not path.is_file():
++            raise PlanError(
++                f"Migration evidence is missing or unsafe: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            )
++        evidence.append(
++            {
++                "kind": kind,
++                "path": str(path),
++                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
++            }
++        )
++    return evidence
++
++
++def _backup_evidence(state: dict[str, Any]) -> list[dict[str, Any]]:
++    journal = state["journal"]
++    digests = journal["backup_digests"]
++    evidence: list[dict[str, Any]] = []
++    for item in state["physical_backups"]:
++        backup = Path(str(item["backup"]))
++        root = str(item["root"])
++        expected = digests[root]
++        if backup.is_symlink():
++            status = "unsafe"
++            actual = None
++        elif not backup.exists() and expected == _EMPTY_TREE_DIGEST:
++            status = "missing_empty"
++            actual = _EMPTY_TREE_DIGEST
++        else:
++            actual = path_digest(backup)
++            status = "verified" if actual == expected else "drifted"
++        evidence.append(
++            {
++                "root": root,
++                "backup": str(backup),
++                "expected_digest": expected,
++                "actual_digest": actual,
++                "status": status,
++            }
++        )
++    return evidence
++
++
++def _task_index_mtime_patch(
++    context: TaskledgerContext,
++) -> tuple[dict[str, Any] | None, set[str], list[str]]:
++    index_path = context.mounts["indexes"] / "tasks.json"
++    try:
++        original = index_path.read_bytes()
++        index = json.loads(original.decode("utf-8"))
++    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
++        return None, set(), [f"Task index is unreadable: {index_path}: {exc}"]
++    if not isinstance(index, dict) or not isinstance(index.get("entries"), list):
++        return None, set(), [f"Task index has an invalid shape: {index_path}"]
++
++    data_root = context.mounts["data"].resolve()
++    tasks_root = (data_root / "tasks").resolve()
++    seen: set[str] = set()
++    changes: list[dict[str, Any]] = []
++    stale_errors: set[str] = set()
++    blockers: list[str] = []
++    for entry in index["entries"]:
++        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
++            blockers.append("Task index contains an invalid entry.")
++            continue
++        relative = entry["path"]
++        if relative in seen:
++            blockers.append(f"Task index contains duplicate path {relative!r}.")
++            continue
++        seen.add(relative)
++        candidate = data_root / relative
++        if candidate.is_symlink():
++            blockers.append(f"Task index points through a symlink: {candidate}")
++            continue
++        task_path = candidate.resolve()
++        if not task_path.is_relative_to(tasks_root) or not task_path.is_file():
++            blockers.append(f"Task index path is invalid: {task_path}")
++            continue
++        file_stat = task_path.stat()
++        if entry.get("size") != file_stat.st_size:
++            blockers.append(f"Task index size differs from its task file: {task_path}")
++            continue
++        old_mtime = entry.get("mtime_ns")
++        if not isinstance(old_mtime, int):
++            blockers.append(f"Task index mtime is invalid for {task_path}")
++            continue
++        if old_mtime != file_stat.st_mtime_ns:
++            entry["mtime_ns"] = file_stat.st_mtime_ns
++            changes.append(
++                {
++                    "path": str(task_path),
++                    "relative_path": relative,
++                    "size": file_stat.st_size,
++                    "before_mtime_ns": old_mtime,
++                    "after_mtime_ns": file_stat.st_mtime_ns,
++                }
++            )
++            stale_errors.add(f"task index entry is stale: {task_path}")
++    if blockers or not changes:
++        return None, stale_errors, blockers
++
++    updated_text = json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False)
++    updated = (updated_text + "\n").encode("utf-8")
++    patch = {
++        "path": str(index_path),
++        "before_sha256": hashlib.sha256(original).hexdigest(),
++        "after_sha256": hashlib.sha256(updated).hexdigest(),
++        "after_content_base64": base64.b64encode(updated).decode("ascii"),
++        "updated_entries": changes,
++    }
++    return patch, stale_errors, []
++
++
++def _safe_recovery_parent(project_root: Path, relative: str) -> Path:
++    path = project_root / relative
++    current = project_root
++    for part in Path(relative).parts:
++        current = current / part
++        if current.is_symlink():
++            raise ApplyError(
++                f"Recovery evidence path is unsafe: {current}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PATH_UNSAFE",
++            )
++    return path
++
++
++def build_layout7_recovery_plan(
++    context: TaskledgerContext, migration_plan: MigrationPlan
++) -> dict[str, Any]:
++    _validate_original_plan(migration_plan)
++    if context.layout_version != 7 or context.ledger_layout is None:
++        raise PlanError(
++            "Completed layout-7 recovery requires the current resolved "
++            "Taskledger layout.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    provider_receipt = matching_layout7_receipt(context, migration_plan)
++    if provider_receipt is None:
++        raise PlanError(
++            "No matching completed Taskledger migration receipt was found.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    state = _completed_layout7_repair_state(
++        context, migration_plan, provider_receipt, validate_backups=False
++    )
++    immutable_evidence = _immutable_evidence(
++        context,
++        migration_plan,
++        provider_receipt,
++        Path(state["journal_path"]),
++    )
++    project_root = Path(migration_plan.project_root).resolve()
++    journal_parent_path = _safe_recovery_parent(
++        project_root, f"{_RECOVERY_ROOT}/journals/taskledger-layout7"
++    )
++    existing = _find_recovery_journal(journal_parent_path, migration_plan, project_root)
++    if existing is not None and existing[1]["status"] == "prepared":
++        previous_plan = existing[1].get("plan")
++        if not isinstance(previous_plan, dict):
++            raise PlanError(
++                "Prepared recovery journal has no valid plan.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            )
++        return previous_plan
++    index_patch, stale_index_errors, index_blockers = _task_index_mtime_patch(context)
++    bindings = _current_layout7_binding_evidence(
++        context, state, extra_allowed_errors=stale_index_errors
++    )
++    blockers = list(index_blockers)
++    backup_evidence = _backup_evidence(state)
++    published_roots = set(state["published_roots"])
++    snapshots: dict[str, dict[str, Any]] = {}
++    for name, mount in context.ledger_layout.mounts.items():
++        root = str(mount.path)
++        if root in published_roots:
++            snapshots.setdefault(root, {"root": root, "mounts": []})["mounts"].append(
++                name
++            )
++    if set(snapshots) != published_roots:
++        blockers.append("Published roots differ from resolved Ledgercore mounts.")
++    snapshot_roots: list[dict[str, Any]] = []
++    for root, item in sorted(snapshots.items()):
++        digest = path_digest(Path(root))
++        if digest is None:
++            blockers.append(f"Recovery snapshot root is unsafe: {root}")
++        snapshot_roots.append({**item, "before_digest": digest})
++    errors = verify_taskledger_layout7(context)
++    allowed = set(stale_index_errors)
++    for row in bindings:
++        if row["action"] == "initialize":
++            mount = context.ledger_layout.mounts[row["mount"]]
++            validation = validate_storage_binding(mount)
++            if validation.reason == f"unbound non-empty storage directory {mount.path}":
++                owner = f"mount {row['mount']}"
++                allowed.add(
++                    f"Ledgercore storage binding invalid for {owner} at {mount.path}: "
++                    f"{validation.reason}"
++                )
++    blockers.extend(error for error in errors if error not in allowed)
++    snapshot_parent = str(
++        _safe_recovery_parent(
++            project_root, f"{_RECOVERY_ROOT}/snapshots/taskledger-layout7"
++        )
++    )
++    journal_parent = str(journal_parent_path)
++    mount_digests = {
++        name: path_digest(mount.path)
++        for name, mount in context.ledger_layout.mounts.items()
++    }
++    if any(value is None for value in mount_digests.values()):
++        blockers.append("A Taskledger mount is unsafe or cannot be fingerprinted.")
++    completed = existing is not None and existing[1]["status"] == "complete"
++    previous_plan = existing[1]["plan"] if completed and existing is not None else {}
++    already_current = (
++        completed
++        and not blockers
++        and not any(row["action"] == "initialize" for row in bindings)
++        and index_patch is None
++        and immutable_evidence == previous_plan.get("immutable_evidence")
++        and backup_evidence == previous_plan.get("backup_evidence")
++    )
++    if (
++        not already_current
++        and not any(row["action"] == "initialize" for row in bindings)
++        and index_patch is None
++    ):
++        blockers.append("No repairable binding or task-index metadata drift was found.")
++    unsigned: dict[str, Any] = {
++        "schema_version": 1,
++        "object_type": "taskledger_layout7_recovery_plan",
++        "tool": "taskledger",
++        "status": "current" if already_current else "ready",
++        "completed_recovery_plan_id": (
++            previous_plan.get("plan_id") if already_current else None
++        ),
++        "completed_recovery_journal": (
++            str(existing[0]) if already_current and existing is not None else None
++        ),
++        "project_root": str(project_root),
++        "migration_plan_id": migration_plan.plan_id,
++        "source_fingerprint": migration_plan.source_fingerprint,
++        "provider_receipt": str(provider_receipt),
++        "immutable_evidence": immutable_evidence,
++        "migration_journal": str(state["journal_path"]),
++        "published_physical_roots": state["published_roots"],
++        "backup_evidence": backup_evidence,
++        "current_mount_digests": mount_digests,
++        "bindings": bindings,
++        "task_index_patch": index_patch,
++        "snapshot_roots": snapshot_roots,
++        "snapshot_parent": snapshot_parent,
++        "journal_parent": journal_parent,
++        "blockers": sorted(set(blockers)),
++        "warnings": [
++            f"Original backup evidence is {row['status']} for {row['root']}."
++            for row in backup_evidence
++            if row["status"] not in {"verified", "missing_empty"}
++        ],
++    }
++    return {**unsigned, "plan_id": _canonical_digest(unsigned)}
++
++
++def _read_recovery_journal(path: Path, plan: dict[str, Any]) -> dict[str, Any] | None:
++    if not path.exists():
++        return None
++    if path.is_symlink() or not path.is_file():
++        raise ApplyError(
++            f"Recovery journal is unsafe: {path}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    try:
++        journal = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
++        raise ApplyError(
++            f"Recovery journal is unreadable: {path}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        ) from exc
++    if (
++        not isinstance(journal, dict)
++        or journal.get("schema_version") != 1
++        or journal.get("object_type") != "taskledger_layout7_recovery"
++        or journal.get("plan_id") != plan["plan_id"]
++        or journal.get("migration_plan_id") != plan["migration_plan_id"]
++        or journal.get("source_fingerprint") != plan["source_fingerprint"]
++        or journal.get("status") not in {"prepared", "complete"}
++        or journal.get("plan") != plan
++    ):
++        raise ApplyError(
++            "Recovery journal does not match the reviewed recovery plan.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    return journal
++
++
++def _find_recovery_journal(
++    journal_parent: Path,
++    migration_plan: MigrationPlan,
++    project_root: Path,
++) -> tuple[Path, dict[str, Any]] | None:
++    if not journal_parent.exists():
++        return None
++    if journal_parent.is_symlink() or not journal_parent.is_dir():
++        raise PlanError(
++            f"Recovery journal directory is unsafe: {journal_parent}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    matches: list[tuple[Path, dict[str, Any]]] = []
++    for path in sorted(journal_parent.glob("*.json")):
++        if path.is_symlink() or not path.is_file():
++            raise PlanError(
++                f"Recovery journal is unsafe: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            )
++        try:
++            raw = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
++            raise PlanError(
++                f"Recovery journal is unreadable: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            ) from exc
++        if not isinstance(raw, dict):
++            raise PlanError(
++                f"Recovery journal is invalid: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            )
++        if raw.get("migration_plan_id") != migration_plan.plan_id:
++            continue
++        plan = raw.get("plan")
++        if (
++            not isinstance(plan, dict)
++            or plan.get("project_root") != str(project_root)
++            or plan.get("source_fingerprint") != migration_plan.source_fingerprint
++        ):
++            raise PlanError(
++                f"Recovery journal conflicts with the completed migration: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            )
++        journal = _read_recovery_journal(path, plan)
++        if journal is None:
++            raise PlanError(
++                f"Recovery journal disappeared while reading: {path}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++            )
++        matches.append((path, journal))
++    if len(matches) > 1:
++        raise PlanError(
++            "Multiple recovery journals match this completed migration.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_AMBIGUOUS",
++            details={"journals": [str(path) for path, _ in matches]},
++        )
++    return matches[0] if matches else None
++
++
++def _snapshot_recovery_roots(plan: dict[str, Any]) -> list[dict[str, Any]]:
++    project_root = Path(plan["project_root"])
++    snapshot_root = Path(plan["snapshot_parent"]) / plan["plan_id"]
++    _assert_recovery_path(project_root, snapshot_root)
++    snapshot_root.mkdir(parents=True, exist_ok=True)
++    result: list[dict[str, Any]] = []
++    for item in plan["snapshot_roots"]:
++        root = Path(item["root"])
++        source_digest = item["before_digest"]
++        mount_name = item["mounts"][0]
++        destination = snapshot_root / mount_name
++        _assert_recovery_path(project_root, destination)
++        if not isinstance(source_digest, str) or path_digest(root) != source_digest:
++            raise ApplyError(
++                f"Taskledger mount changed after recovery planning: {root}",
++                code="LEDGERMIGRATE_STALE_PLAN",
++            )
++        if destination.exists():
++            snapshot_digest = path_digest(destination)
++        else:
++            staging = snapshot_root / f".{mount_name}.{uuid4().hex}.partial"
++            _assert_recovery_path(project_root, staging)
++            shutil.copytree(root, staging)
++            if path_digest(staging) != source_digest:
++                raise ApplyError(
++                    f"Recovery snapshot does not match its source: {staging}",
++                    code="TASKLEDGER_LAYOUT7_RECOVERY_SNAPSHOT_INVALID",
++                )
++            os.replace(staging, destination)
++            snapshot_digest = path_digest(destination)
++        if snapshot_digest != source_digest:
++            raise ApplyError(
++                f"Recovery snapshot does not match its source: {destination}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_SNAPSHOT_INVALID",
++            )
++        result.append(
++            {
++                "root": str(root),
++                "snapshot": str(destination),
++                "digest": snapshot_digest,
++                "mounts": item["mounts"],
++            }
++        )
++    return result
++
++
++def _filtered_digest(root: Path, excluded: set[str]) -> str | None:
++    if root.is_symlink() or not root.is_dir():
++        return None
++    records: list[dict[str, Any]] = []
++    for entry in (root, *sorted(root.rglob("*"))):
++        relative = "." if entry == root else entry.relative_to(root).as_posix()
++        if relative in excluded:
++            continue
++        if entry.is_symlink():
++            return None
++        mode = stat.S_IMODE(entry.stat().st_mode)
++        record: dict[str, Any] = {
++            "path": relative,
++            "kind": "directory" if entry.is_dir() else "file",
++            "mode": format(mode, "04o"),
++        }
++        if entry.is_file():
++            record["sha256"] = hashlib.sha256(entry.read_bytes()).hexdigest()
++        elif not entry.is_dir():
++            return None
++        records.append(record)
++    encoded = json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")
++    return hashlib.sha256(encoded).hexdigest()
++
++
++def _validate_recovery_snapshot_state(
++    context: TaskledgerContext, plan: dict[str, Any], journal: dict[str, Any]
++) -> None:
++    snapshots = journal.get("snapshots")
++    if not isinstance(snapshots, list):
++        raise ApplyError(
++            "Recovery journal has invalid snapshot evidence.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    if not all(
++        isinstance(item, dict) and isinstance(item.get("root"), str)
++        for item in snapshots
++    ):
++        raise ApplyError(
++            "Recovery journal has invalid snapshot entries.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    snapshot_by_root = {item["root"]: item for item in snapshots}
++    if len(snapshot_by_root) != len(snapshots):
++        raise ApplyError(
++            "Recovery journal has duplicate snapshot roots.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_JOURNAL_INVALID",
++        )
++    for item in plan["snapshot_roots"]:
++        root = Path(item["root"])
++        saved = snapshot_by_root.get(str(root))
++        expected_snapshot = (
++            Path(plan["snapshot_parent"]) / plan["plan_id"] / item["mounts"][0]
++        )
++        if (
++            saved is None
++            or not isinstance(saved.get("snapshot"), str)
++            or Path(saved["snapshot"]) != expected_snapshot
++            or saved.get("digest") != item["before_digest"]
++            or path_digest(expected_snapshot) != item["before_digest"]
++        ):
++            raise ApplyError(
++                f"Recovery snapshot is missing or changed for {root}.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_SNAPSHOT_INVALID",
++            )
++        excluded: set[str] = set()
++        if item["root"] == str(context.mounts["indexes"]) and plan["task_index_patch"]:
++            excluded.add("tasks.json")
++        for binding in plan["bindings"]:
++            if binding["action"] == "initialize" and binding["root"] == item["root"]:
++                excluded.add(".ledger-project.toml")
++        if _filtered_digest(root, excluded) != _filtered_digest(
++            Path(saved["snapshot"]), excluded
++        ):
++            raise ApplyError(
++                f"Unexpected content changed during Taskledger recovery: {root}.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_CONFLICT",
++            )
++    snapshotted_roots = {item["root"] for item in plan["snapshot_roots"]}
++    layout = context.ledger_layout
++    if layout is None:
++        raise ApplyError(
++            "Taskledger layout is unavailable during recovery.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    for name, expected_digest in plan["current_mount_digests"].items():
++        mount_root = str(layout.mounts[name].path)
++        if (
++            mount_root not in snapshotted_roots
++            and path_digest(Path(mount_root)) != expected_digest
++        ):
++            raise ApplyError(
++                f"Taskledger mount changed during recovery: {mount_root}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_CONFLICT",
++            )
++
++
++def _assert_recovery_path(project_root: Path, path: Path) -> None:
++    normalized = Path(os.path.abspath(path))
++    if not normalized.is_relative_to(project_root):
++        raise ApplyError(
++            f"Recovery evidence path is outside the project: {path}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_PATH_UNSAFE",
++        )
++    _safe_recovery_parent(project_root, normalized.relative_to(project_root).as_posix())
++
++
++def _validate_recovery_request(
++    context: TaskledgerContext,
++    recovery_plan: dict[str, Any],
++    migration_plan: MigrationPlan,
++    *,
++    accept_backup_drift: bool,
++) -> tuple[Path, list[dict[str, Any]]]:
++    _validate_original_plan(migration_plan)
++    project_root = Path(migration_plan.project_root).resolve()
++    if (
++        recovery_plan.get("object_type") != "taskledger_layout7_recovery_plan"
++        or recovery_plan.get("tool") != "taskledger"
++        or recovery_plan.get("plan_id") != _plan_id(recovery_plan)
++        or recovery_plan.get("migration_plan_id") != migration_plan.plan_id
++        or recovery_plan.get("source_fingerprint") != migration_plan.source_fingerprint
++        or recovery_plan.get("project_root") != str(project_root)
++        or context.project_root.resolve() != project_root
++    ):
++        raise ApplyError(
++            "Recovery plan contents do not match its reviewed plan ID and project.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++        )
++    blockers = recovery_plan.get("blockers")
++    if not isinstance(blockers, list) or blockers:
++        raise ApplyError(
++            "Taskledger recovery plan contains blockers.",
++            code="LEDGERMIGRATE_MIGRATION_BLOCKED",
++            details={"blockers": blockers},
++        )
++    provider_receipt = matching_layout7_receipt(context, migration_plan)
++    if provider_receipt is None:
++        raise ApplyError(
++            "The completed Taskledger receipt changed after recovery planning.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    state = _completed_layout7_repair_state(
++        context, migration_plan, provider_receipt, validate_backups=False
++    )
++    immutable_evidence = _immutable_evidence(
++        context,
++        migration_plan,
++        provider_receipt,
++        Path(state["journal_path"]),
++    )
++    if (
++        str(state["journal_path"]) != recovery_plan.get("migration_journal")
++        or state["published_roots"] != recovery_plan.get("published_physical_roots")
++        or _backup_evidence(state) != recovery_plan.get("backup_evidence")
++        or immutable_evidence != recovery_plan.get("immutable_evidence")
++    ):
++        raise ApplyError(
++            "Migration or backup evidence changed after recovery planning.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    drifted = [
++        item
++        for item in recovery_plan["backup_evidence"]
++        if item["status"] not in {"verified", "missing_empty"}
++    ]
++    if drifted and not accept_backup_drift and recovery_plan.get("status") != "current":
++        raise ApplyError(
++            "Recovery requires explicit acceptance of drifted backup evidence.",
++            code="TASKLEDGER_LAYOUT7_BACKUP_DRIFT_REVIEW_REQUIRED",
++            details={"backup_evidence": drifted},
++        )
++    journal_parent = Path(recovery_plan["journal_parent"])
++    snapshot_parent = Path(recovery_plan["snapshot_parent"])
++    _assert_recovery_path(project_root, journal_parent)
++    _assert_recovery_path(project_root, snapshot_parent)
++    journal_path = journal_parent / f"{recovery_plan['plan_id']}.json"
++    _assert_recovery_path(project_root, journal_path)
++    if recovery_plan.get("status") == "current":
++        current = build_layout7_recovery_plan(context, migration_plan)
++        if current["plan_id"] != recovery_plan["plan_id"]:
++            raise ApplyError(
++                "Current recovery plan changed after inspection.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++            )
++    return journal_path, drifted
++
++
++def _prepare_recovery_journal(
++    context: TaskledgerContext,
++    recovery_plan: dict[str, Any],
++    migration_plan: MigrationPlan,
++    journal_path: Path,
++    drifted_backups: list[dict[str, Any]],
++    accept_backup_drift: bool,
++) -> dict[str, Any]:
++    journal = _read_recovery_journal(journal_path, recovery_plan)
++    if journal is not None:
++        return journal
++    current = build_layout7_recovery_plan(context, migration_plan)
++    if current["plan_id"] != recovery_plan["plan_id"]:
++        raise ApplyError(
++            "Taskledger recovery plan is stale. Regenerate and review it.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    snapshots = _snapshot_recovery_roots(recovery_plan)
++    journal = {
++        "schema_version": 1,
++        "object_type": "taskledger_layout7_recovery",
++        "status": "prepared",
++        "plan_id": recovery_plan["plan_id"],
++        "migration_plan_id": migration_plan.plan_id,
++        "source_fingerprint": migration_plan.source_fingerprint,
++        "plan": recovery_plan,
++        "snapshots": snapshots,
++        "index_repair_applied": False,
++        "repaired_mounts": [],
++        "accepted_backup_drift": bool(drifted_backups and accept_backup_drift),
++    }
++    journal_path.parent.mkdir(parents=True, exist_ok=True)
++    atomic_write_text(journal_path, _json_text(journal))
++    return journal
++
++
++def _apply_task_index_patch(
++    patch: dict[str, Any], journal: dict[str, Any], journal_path: Path
++) -> None:
++    index_path = Path(patch["path"])
++    if index_path.is_symlink() or not index_path.is_file():
++        raise ApplyError(
++            f"Recovery task index is missing or unsafe: {index_path}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_CONFLICT",
++        )
++    current_digest = hashlib.sha256(index_path.read_bytes()).hexdigest()
++    if current_digest == patch["before_sha256"]:
++        try:
++            content = base64.b64decode(patch["after_content_base64"], validate=True)
++            text = content.decode("utf-8")
++        except (ValueError, UnicodeDecodeError) as exc:
++            raise ApplyError(
++                "Recovery task-index patch is not valid UTF-8 base64 content.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++            ) from exc
++        if hashlib.sha256(content).hexdigest() != patch["after_sha256"]:
++            raise ApplyError(
++                "Recovery task-index patch failed its content hash.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++            )
++        atomic_write_text(index_path, text)
++    elif current_digest != patch["after_sha256"]:
++        raise ApplyError(
++            f"Task index changed after recovery planning: {index_path}",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_CONFLICT",
++        )
++    journal["index_repair_applied"] = True
++    atomic_write_text(journal_path, _json_text(journal))
++
++
++def _apply_binding_repairs(
++    context: TaskledgerContext,
++    recovery_plan: dict[str, Any],
++    journal: dict[str, Any],
++    journal_path: Path,
++) -> None:
++    layout = context.ledger_layout
++    if layout is None:
++        raise ApplyError(
++            "Taskledger layout is unavailable during recovery.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    for row in recovery_plan["bindings"]:
++        name = row["mount"]
++        if name not in layout.mounts:
++            raise ApplyError(
++                f"Recovery plan names an unknown mount: {name}",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++            )
++        mount = layout.mounts[name]
++        marker = mount.path / ".ledger-project.toml"
++        if row["action"] == "preserve":
++            validation = validate_storage_binding(mount)
++            if (
++                not validation.valid
++                or not marker.is_file()
++                or hashlib.sha256(marker.read_bytes()).hexdigest()
++                != row["before_sha256"]
++                or stat.S_IMODE(marker.stat().st_mode) != row["before_mode"]
++            ):
++                raise ApplyError(
++                    f"Existing binding changed after recovery planning for {name!r}.",
++                    code="TASKLEDGER_LAYOUT7_RECOVERY_CONFLICT",
++                )
++            continue
++        if row["action"] != "initialize":
++            raise ApplyError(
++                f"Recovery plan has an unknown binding action for {name!r}.",
++                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
++            )
++        if not marker.exists():
++            initialize_storage_binding(mount, require_empty=False)
++        validation = validate_storage_binding(mount)
++        if not validation.valid:
++            raise ApplyError(
++                f"Binding recovery failed for mount {name!r}: {validation.reason}",
++                code="TASKLEDGER_LAYOUT7_BINDING_CONFLICT",
++            )
++        if name not in journal["repaired_mounts"]:
++            journal["repaired_mounts"].append(name)
++            atomic_write_text(journal_path, _json_text(journal))
++
++
++def _recovery_result(
++    status: str, plan: dict[str, Any], journal_path: Path, journal: dict[str, Any]
++) -> dict[str, Any]:
++    return {
++        "status": status,
++        "plan_id": plan["plan_id"],
++        "recovery_journal": str(journal_path),
++        "snapshots": journal["snapshots"],
++        "repaired_mounts": journal["repaired_mounts"],
++        "accepted_backup_drift": journal["accepted_backup_drift"],
++        "index_repair_applied": journal["index_repair_applied"],
++    }
++
++
++def apply_layout7_recovery_plan(
++    context: TaskledgerContext,
++    recovery_plan: dict[str, Any],
++    migration_plan: MigrationPlan,
++    *,
++    accept_backup_drift: bool = False,
++) -> dict[str, Any]:
++    journal_path, drifted_backups = _validate_recovery_request(
++        context,
++        recovery_plan,
++        migration_plan,
++        accept_backup_drift=accept_backup_drift,
++    )
++    if recovery_plan.get("status") == "current":
++        return {
++            "status": "already_recovered",
++            "plan_id": recovery_plan["plan_id"],
++            "completed_recovery_plan_id": recovery_plan["completed_recovery_plan_id"],
++            "recovery_journal": recovery_plan["completed_recovery_journal"],
++            "snapshots": [],
++            "repaired_mounts": [],
++            "accepted_backup_drift": False,
++            "index_repair_applied": False,
++        }
++    journal = _prepare_recovery_journal(
++        context,
++        recovery_plan,
++        migration_plan,
++        journal_path,
++        drifted_backups,
++        accept_backup_drift,
++    )
++    _validate_recovery_snapshot_state(context, recovery_plan, journal)
++    if journal["status"] == "complete":
++        errors = verify_taskledger_layout7(context)
++        if errors:
++            raise ApplyError(
++                "Completed recovery no longer verifies.",
++                code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
++                details={"errors": errors},
++            )
++        return _recovery_result(
++            "already_recovered", recovery_plan, journal_path, journal
++        )
++    patch = recovery_plan.get("task_index_patch")
++    if isinstance(patch, dict):
++        _apply_task_index_patch(patch, journal, journal_path)
++    _apply_binding_repairs(context, recovery_plan, journal, journal_path)
++    errors = verify_taskledger_layout7(context)
++    if errors:
++        raise ApplyError(
++            "Taskledger recovery did not produce a healthy layout-7 project.",
++            code="TASKLEDGER_LAYOUT7_VERIFY_FAILED",
++            details={"errors": errors},
++        )
++    journal["status"] = "complete"
++    atomic_write_text(journal_path, _json_text(journal))
++    return _recovery_result("recovered", recovery_plan, journal_path, journal)
+diff --git a/skills/ledgermigrate/SKILL.md b/skills/ledgermigrate/SKILL.md
+index 74ab97b..e6b5c59 100644
+--- a/skills/ledgermigrate/SKILL.md
++++ b/skills/ledgermigrate/SKILL.md
+@@ -2,6 +2,7 @@
+ name: ledgermigrate
+ description: Inspect, plan, apply, and verify historical Ledgerwerk migrations safely, and develop migration support using historical benchmarks and current tool doctors.
+ ---
++
+ # ledgermigrate skill
+ 
+ Use this skill when a Ledgerwerk tool reports that its on-disk format is old,
+@@ -82,13 +83,30 @@ post-removal tag benchmark passed 41/41; its report and logs are retained under
+ `/tmp/taskledger-41tag-benchmark-0003/`. Re-run the full benchmark for each
+ candidate. Classification alone is not a passing benchmark result.
+ 
+-The recovery suite supplements release-created fixtures with ten synthetic
+-cases. Each case documents why the state is synthetic. Review its source-byte,
+-receipt, identity, relationship, pointer, doctor, and blocker assertions before
+-changing recovery behavior. Do not direct operators to the removed product
++The recovery suite supplements historical release-tag benchmarks with eleven
++synthetic cases. Each case documents why the state is synthetic. These cases do not
++expand historical release coverage. Review source-byte, receipt, identity,
++relationship, pointer, doctor, and blocker assertions before changing recovery
++behavior.
++
++Layout 7 also requires valid Ledgercore binding markers for every actual declared
++mount. Logical aliases are not separate ownership claims. Completed-receipt repair
++may initialize only missing markers after same-plan receipt, journal, backup, and
++published-root checks. It must not recopy task data. Do not direct operators to
+ migration CLI. Taskledger now reports `TASKLEDGER_MIGRATION_REQUIRED` and
+ hands the project to Ledgermigrate.
+ 
++If original backup evidence has drifted or an empty backup path is missing, never rewrite
++its hash or bypass strict same-plan repair. Use `ledgermigrate recovery-plan` to create a
++separate content-bound plan. Review the drift, journal evidence for missing empty roots,
++fresh snapshots, marker actions, and any derived-index mtime repair. The live recovery
++plan requires explicit approval before `apply-recovery`; `--accept-backup-drift` is an
++additional acknowledgement, not evidence that old backup bytes were recovered. Recovery
++must preserve original receipts, migration journal, backups, task records, and source.
++After success, rerunning `recovery-plan` must report `status: current`; applying
++that no-op plan must return `already_recovered` without creating another
++snapshot or journal.
++
+ Releaseledger and Archledger detection exists, but their mutating migration
+ steps remain unimplemented. Never describe those providers as migration-ready.
+ 
+diff --git a/tests/test_benchmark.py b/tests/test_benchmark.py
+index 588c9cf..c1a36d1 100644
+--- a/tests/test_benchmark.py
++++ b/tests/test_benchmark.py
+@@ -552,7 +552,7 @@ def test_taskledger_recovery_catalog_covers_release_readiness_states() -> None:
+     fixtures = load_recovery_fixtures("taskledger")
+     by_name = {fixture.name: fixture for fixture in fixtures}
+ 
+-    assert len(fixtures) == 10
++    assert len(fixtures) == 11
+     assert by_name["receipt-relationship-active-rebind"].expected == "apply"
+     assert by_name["grouped-event-attribution-v2"].assertions == (
+         "event_group_coverage",
+@@ -567,6 +567,12 @@ def test_taskledger_recovery_catalog_covers_release_readiness_states() -> None:
+     assert by_name["corrupted-backup-blocks-recovery"].blocker == (
+         "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
+     )
++    binding_repair = by_name["completed-receipt-binding-repair"]
++    assert binding_repair.scenario == "completed_binding_repair"
++    assert binding_repair.expected == "apply"
++    assert "ledgermigrate_verify" in binding_repair.assertions
++    assert "storage_validate" in binding_repair.assertions
++    assert "idempotent_apply" in binding_repair.assertions
+     assert all(fixture.synthetic_reason for fixture in fixtures)
+ 
+ 
+diff --git a/tests/test_taskledger_context.py b/tests/test_taskledger_context.py
+index d83bffa..67861e5 100644
+--- a/tests/test_taskledger_context.py
++++ b/tests/test_taskledger_context.py
+@@ -4,7 +4,14 @@ from pathlib import Path
+ from typing import Any
+ 
+ import yaml
+-from ledgercore import parse_ledger_manifest_v3, write_ledger_manifest
++from ledgercore import (
++    StorageBinding,
++    initialize_config_binding,
++    initialize_storage_binding,
++    parse_ledger_manifest_v3,
++    write_ledger_manifest,
++    write_storage_binding,
++)
+ 
+ from ledgermigrate.engine import build_plan
+ from ledgermigrate.tools.taskledger import provider as provider_module
+@@ -12,6 +19,9 @@ from ledgermigrate.tools.taskledger.context import (
+     TaskledgerContext,
+     load_taskledger_context,
+ )
++from ledgermigrate.tools.taskledger.migrations.layout6_apply import (
++    verify_taskledger_layout7,
++)
+ from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
+ 
+ 
+@@ -180,3 +190,105 @@ def test_canonical_project_without_taskledger_registration_is_not_taskledger(
+ 
+     assert load_taskledger_context(project) is None
+     assert TaskledgerProvider().detect(project).status == "not_found"
++
++
++def test_layout7_verification_reports_nonempty_unbound_mount(tmp_path: Path) -> None:
++    project = tmp_path / "project"
++    project.mkdir()
++    manifest = parse_ledger_manifest_v3(
++        {
++            "schema_version": 3,
++            "project": {
++                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
++                "name": "migration-fixture",
++            },
++            "ledgers": {
++                "taskledger": {
++                    "mounts": {
++                        name: {"storage": "project"}
++                        for name in ("data", "logs", "runtime", "indexes")
++                    }
++                }
++            },
++        }
++    )
++    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
++
++    context = load_taskledger_context(project)
++    assert context is not None
++    context.mounts["data"].mkdir(parents=True)
++    context.storage_path.write_text(
++        yaml.safe_dump({"storage_layout_version": 7, "record_schema_version": 1}),
++        encoding="utf-8",
++    )
++    context = load_taskledger_context(project)
++    assert context is not None
++    runtime = context.mounts["runtime"]
++    runtime.mkdir(parents=True)
++    (runtime / "legacy-runtime.log").write_text("history\n", encoding="utf-8")
++
++    errors = verify_taskledger_layout7(context)
++
++    assert any(
++        "unbound non-empty storage directory" in error and str(runtime) in error
++        for error in errors
++    )
++    assert not (runtime / ".ledger-project.toml").exists()
++
++
++def test_layout7_binding_validation_allows_missing_valid_and_rejects_mismatch(
++    tmp_path: Path,
++) -> None:
++    project = tmp_path / "project"
++    project.mkdir()
++    manifest = parse_ledger_manifest_v3(
++        {
++            "schema_version": 3,
++            "project": {
++                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
++                "name": "migration-fixture",
++            },
++            "ledgers": {
++                "taskledger": {
++                    "mounts": {
++                        name: {"storage": "project"}
++                        for name in ("data", "logs", "runtime", "indexes")
++                    }
++                }
++            },
++        }
++    )
++    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
++    context = load_taskledger_context(project)
++    assert context is not None
++    assert context.ledger_layout is not None
++
++    errors = verify_taskledger_layout7(context)
++    assert not any("Ledgercore storage binding invalid" in error for error in errors)
++    assert not any(
++        (mount / ".ledger-project.toml").exists() for mount in context.mounts.values()
++    )
++
++    runtime = context.ledger_layout.mounts["runtime"]
++    initialize_storage_binding(runtime)
++    initialize_config_binding(context.ledger_layout)
++    (runtime.path / "runtime.log").write_text("history\n", encoding="utf-8")
++    errors = verify_taskledger_layout7(context)
++    assert not any("Ledgercore storage binding invalid" in error for error in errors), (
++        errors
++    )
++
++    write_storage_binding(
++        runtime.path,
++        StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
++            project_name="other-project",
++            tool="taskledger",
++            mount="runtime",
++            storage="project",
++        ),
++    )
++    errors = verify_taskledger_layout7(context)
++    assert any("binding mismatch" in error and "runtime" in error for error in errors)
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index a67f638..2249c7e 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import base64
+ import hashlib
+ import json
++import os
+ import stat
+ from dataclasses import replace
+ from pathlib import Path
+@@ -10,14 +11,27 @@ from typing import Any
+ 
+ import pytest
+ import yaml
+-from ledgercore import uuid7
++from ledgercore import (
++    StorageBinding,
++    initialize_config_binding,
++    initialize_external_store,
++    initialize_storage_binding,
++    parse_ledger_manifest_v3,
++    read_storage_binding,
++    uuid7,
++    validate_ledger_layout_storage,
++    write_ledger_manifest,
++    write_storage_binding,
++)
+ 
+ from ledgermigrate.engine import apply_plan, build_plan
+ from ledgermigrate.errors import ApplyError, PlanError
+ from ledgermigrate.tools.taskledger import provider as provider_module
++from ledgermigrate.tools.taskledger import recovery as recovery_module
+ from ledgermigrate.tools.taskledger.context import (
+     TaskledgerContext,
+     fingerprint_mounts,
++    load_taskledger_context,
+ )
+ from ledgermigrate.tools.taskledger.migrations import layout6_apply as apply_module
+ from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
+@@ -77,6 +91,62 @@ def _context(
+     return context
+ 
+ 
++def _ledgercore_context(
++    tmp_path: Path,
++    monkeypatch: Any,
++    *,
++    mount_names: tuple[str, ...] = ("data", "logs", "runtime", "indexes"),
++) -> TaskledgerContext:
++    project = tmp_path / "project"
++    project.mkdir()
++    manifest = parse_ledger_manifest_v3(
++        {
++            "schema_version": 3,
++            "project": {"uuid": _PROJECT_UUID, "name": "migration-fixture"},
++            "ledgers": {
++                "taskledger": {
++                    "mounts": {
++                        name: {
++                            "storage": "external",
++                            "root": f"../external-{name}",
++                        }
++                        for name in mount_names
++                    }
++                }
++            },
++        }
++    )
++    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
++    context = load_taskledger_context(project)
++    assert context is not None
++    assert context.ledger_layout is not None
++    for mount in context.ledger_layout.mounts.values():
++        assert mount.root is not None
++        initialize_external_store(mount.root)
++    initialize_config_binding(context.ledger_layout)
++    initialize_storage_binding(context.ledger_layout.mounts["data"])
++    initialize_storage_binding(context.ledger_layout.mounts["indexes"])
++    context.storage_path.write_text(
++        "storage_layout_version: 6\n"
++        "record_schema_version: 1\n"
++        "created_with_taskledger: test\n"
++        "created_at: '2026-01-01T00:00:00+00:00'\n",
++        encoding="utf-8",
++    )
++    for role in ("logs", "runtime"):
++        mount = context.mounts[role]
++        mount.mkdir(parents=True, exist_ok=True)
++        (mount / f"legacy-{role}.txt").write_text("history\n", encoding="utf-8")
++
++    def load_context(_root: Path) -> TaskledgerContext | None:
++        return load_taskledger_context(project)
++
++    monkeypatch.setattr(provider_module, "load_taskledger_context", load_context)
++    updated = load_taskledger_context(project)
++    assert updated is not None
++    return updated
++
++
+ def _write_task(
+     context: TaskledgerContext,
+     task_id: str = "task-0001",
+@@ -108,6 +178,35 @@ def _write_task(
+     return task_uuid
+ 
+ 
++def _complete_layout7_migration(
++    tmp_path: Path, monkeypatch: Any
++) -> tuple[TaskledgerContext, TaskledgerProvider, Any, Any]:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    _write_task(context)
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++    result = apply_plan(provider, plan)
++    assert result.status == "applied"
++    return context, provider, plan, result
++
++
++def _nonbinding_mount_fingerprint(context: TaskledgerContext) -> str:
++    digest = hashlib.sha256()
++    roots = sorted({Path(path).resolve() for path in context.mounts.values()})
++    for root in roots:
++        digest.update(root.as_posix().encode("utf-8"))
++        for path in (root, *sorted(root.rglob("*"))):
++            if path.name == ".ledger-project.toml":
++                continue
++            info = path.lstat()
++            relative = "." if path == root else path.relative_to(root).as_posix()
++            digest.update(relative.encode("utf-8"))
++            digest.update(str(stat.S_IMODE(info.st_mode)).encode("ascii"))
++            if path.is_file():
++                digest.update(hashlib.sha256(path.read_bytes()).digest())
++    return digest.hexdigest()
++
++
+ def _write_task_event(
+     context: TaskledgerContext,
+     ledger_ref: str,
+@@ -169,6 +268,322 @@ def test_layout6_plan_is_deterministic_and_read_only(
+     assert not list(tmp_path.glob("*.layout6-backup-*"))
+ 
+ 
++def test_apply_binds_nonempty_secondary_mounts_and_preserves_valid_markers(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    layout = context.ledger_layout
++    assert layout is not None
++    _write_task(context)
++    original_markers = {
++        name: (context.mounts[name] / ".ledger-project.toml").read_bytes()
++        for name in ("data", "indexes")
++    }
++
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++    repeated_plan = build_plan(provider, context.project_root)
++    binding_evidence = plan.provider_data["migration_plan"]["target"][
++        "storage_bindings"
++    ]
++    assert plan.plan_id == repeated_plan.plan_id
++    assert {row["mount"]: row["action"] for row in binding_evidence} == {
++        "data": "preserve",
++        "indexes": "preserve",
++        "logs": "initialize",
++        "runtime": "initialize",
++    }
++    staged_bindings: list[list[dict[str, Any]]] = []
++    assert_stage_marker = apply_module._assert_stage_marker
++
++    def capture_stage_marker(
++        stage: Path,
++        plan_id: str,
++        storage_bindings: list[dict[str, Any]] | None = None,
++    ) -> None:
++        stage_marker = json.loads(
++            (stage / "stage-complete.json").read_text(encoding="utf-8")
++        )
++        staged_bindings.append(stage_marker["storage_bindings"])
++        assert_stage_marker(stage, plan_id, storage_bindings)
++
++    monkeypatch.setattr(apply_module, "_assert_stage_marker", capture_stage_marker)
++    result = apply_plan(provider, plan)
++
++    assert result.status == "applied"
++    assert staged_bindings
++    assert all(item == binding_evidence for item in staged_bindings)
++    for name, mount in layout.mounts.items():
++        assert read_storage_binding(mount.path).mount == name
++    for name, content in original_markers.items():
++        assert (context.mounts[name] / ".ledger-project.toml").read_bytes() == content
++    assert (context.mounts["logs"] / "legacy-logs.txt").read_text() == "history\n"
++    assert (context.mounts["runtime"] / "legacy-runtime.txt").read_text() == "history\n"
++    assert validate_ledger_layout_storage(layout).valid
++    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
++    receipt = json.loads(Path(result.provider_receipt_path).read_text(encoding="utf-8"))
++    journal = json.loads(
++        apply_module._layout7_journal_path(context, plan).read_text(encoding="utf-8")
++    )
++    assert receipt["storage_bindings"] == binding_evidence
++    assert journal["storage_bindings"] == binding_evidence
++
++
++def test_apply_binds_only_declared_mounts_with_two_mount_aliases(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _ledgercore_context(
++        tmp_path, monkeypatch, mount_names=("data", "indexes")
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    assert set(layout.mounts) == {"data", "indexes"}
++    assert context.mounts["data"] == context.mounts["logs"] == context.mounts["runtime"]
++    _write_task(context)
++
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++    binding_evidence = plan.provider_data["migration_plan"]["target"][
++        "storage_bindings"
++    ]
++    assert {row["mount"] for row in binding_evidence} == {"data", "indexes"}
++
++    result = apply_plan(provider, plan)
++
++    assert result.status == "applied"
++    assert read_storage_binding(context.mounts["data"]).mount == "data"
++    assert read_storage_binding(context.mounts["indexes"]).mount == "indexes"
++    assert validate_ledger_layout_storage(layout).valid
++    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
++
++
++def test_completed_receipt_repairs_missing_bindings_once(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, _initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    assert _initial.receipt_path is not None
++    top_level_receipt_path = Path(_initial.receipt_path)
++    top_level_receipt_bytes = top_level_receipt_path.read_bytes()
++    assert _initial.provider_receipt_path is not None
++    provider_receipt_path = Path(_initial.provider_receipt_path)
++    provider_receipt_bytes = provider_receipt_path.read_bytes()
++    migration_journal_path = apply_module._layout7_journal_path(context, plan)
++    migration_journal_bytes = migration_journal_path.read_bytes()
++    before_valid = fingerprint_mounts(context.mounts)
++    already_applied = apply_plan(provider, plan)
++    assert already_applied.status == "already_applied"
++    assert already_applied.details["binding_repair"]["repair_performed"] is False
++    assert already_applied.details["binding_repair"]["repair_journal_path"] is None
++    assert fingerprint_mounts(context.mounts) == before_valid
++
++    for name in ("logs", "runtime"):
++        (layout.mounts[name].path / ".ledger-project.toml").unlink()
++    content_before = _nonbinding_mount_fingerprint(context)
++    repaired = apply_plan(provider, plan)
++
++    assert repaired.status == "applied"
++    assert repaired.details["recovered"] is True
++    repair_details = repaired.details["binding_repair"]
++    assert set(repair_details["repaired_mounts"]) == {"logs", "runtime"}
++    assert _nonbinding_mount_fingerprint(context) == content_before
++    assert provider_receipt_path.read_bytes() == provider_receipt_bytes
++    assert migration_journal_path.read_bytes() == migration_journal_bytes
++    assert top_level_receipt_path.read_bytes() == top_level_receipt_bytes
++    assert validate_ledger_layout_storage(layout).valid
++    repair_path = Path(repair_details["repair_journal_path"])
++    repair_journal = json.loads(repair_path.read_text(encoding="utf-8"))
++    assert repair_journal["status"] == "complete"
++    assert repair_journal["plan_id"] == plan.plan_id
++    assert repair_journal["source_fingerprint"] == plan.source_fingerprint
++
++    after_repair = fingerprint_mounts(context.mounts)
++    repair_journal_mtime = repair_path.stat().st_mtime_ns
++    original_atomic_write = apply_module.atomic_write_text
++
++    def reject_repair_journal_write(path: Path, content: str) -> None:
++        if path == repair_path:
++            raise AssertionError("completed repair journal was rewritten")
++        original_atomic_write(path, content)
++
++    monkeypatch.setattr(apply_module, "atomic_write_text", reject_repair_journal_write)
++    repeated = apply_plan(provider, plan)
++    assert repeated.status == "already_applied"
++    assert repeated.details["binding_repair"]["repair_performed"] is False
++    assert repair_path.stat().st_mtime_ns == repair_journal_mtime
++    assert fingerprint_mounts(context.mounts) == after_repair
++
++
++def test_completed_receipt_repair_resumes_after_partial_marker_write(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, _initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    for name in ("logs", "runtime"):
++        (layout.mounts[name].path / ".ledger-project.toml").unlink()
++    content_before = _nonbinding_mount_fingerprint(context)
++    original_initialize = apply_module.initialize_storage_binding
++    interrupted = False
++
++    def initialize_then_interrupt(mount: Any, *, require_empty: bool) -> Any:
++        nonlocal interrupted
++        result = original_initialize(mount, require_empty=require_empty)
++        if mount.name == "logs" and not interrupted:
++            interrupted = True
++            raise KeyboardInterrupt("injected binding repair interruption")
++        return result
++
++    monkeypatch.setattr(
++        apply_module, "initialize_storage_binding", initialize_then_interrupt
++    )
++    with pytest.raises(KeyboardInterrupt, match="injected binding repair"):
++        apply_plan(provider, plan)
++
++    repair_path = (
++        context.config_path.parent
++        / "_recovery"
++        / "taskledger-layout7-binding-repairs"
++        / f"{plan.plan_id}.json"
++    )
++    pending = json.loads(repair_path.read_text(encoding="utf-8"))
++    assert pending["status"] == "prepared"
++    assert read_storage_binding(layout.mounts["logs"].path).mount == "logs"
++    assert not (layout.mounts["runtime"].path / ".ledger-project.toml").exists()
++
++    monkeypatch.setattr(apply_module, "initialize_storage_binding", original_initialize)
++    recovered = apply_plan(provider, plan)
++
++    assert recovered.status == "applied"
++    assert set(recovered.details["binding_repair"]["repaired_mounts"]) == {
++        "logs",
++        "runtime",
++    }
++    assert _nonbinding_mount_fingerprint(context) == content_before
++    assert validate_ledger_layout_storage(layout).valid
++
++
++def test_completed_receipt_repair_refuses_mismatched_marker(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, _initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    logs_marker = layout.mounts["logs"].path / ".ledger-project.toml"
++    logs_marker.unlink()
++    runtime = layout.mounts["runtime"]
++    runtime_marker = runtime.path / ".ledger-project.toml"
++    write_storage_binding(
++        runtime.path,
++        StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
++            project_name="other-project",
++            tool="taskledger",
++            mount="runtime",
++            storage="external",
++        ),
++    )
++    mismatched_bytes = runtime_marker.read_bytes()
++    content_before = _nonbinding_mount_fingerprint(context)
++
++    with pytest.raises(ApplyError) as conflict:
++        apply_plan(provider, plan)
++
++    assert conflict.value.code == "TASKLEDGER_LAYOUT7_BINDING_CONFLICT"
++    assert not logs_marker.exists()
++    assert runtime_marker.read_bytes() == mismatched_bytes
++    assert _nonbinding_mount_fingerprint(context) == content_before
++    repair_path = (
++        context.config_path.parent
++        / "_recovery"
++        / "taskledger-layout7-binding-repairs"
++        / f"{plan.plan_id}.json"
++    )
++    assert not repair_path.exists()
++
++
++def test_completed_receipt_repair_refuses_unpublished_mount(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    logs_root = str(layout.mounts["logs"].path)
++    logs_marker = layout.mounts["logs"].path / ".ledger-project.toml"
++    logs_marker.unlink()
++
++    receipt_path = Path(initial.provider_receipt_path)
++    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
++    receipt["published_physical_roots"].remove(logs_root)
++    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
++    journal_path = apply_module._layout7_journal_path(context, plan)
++    journal = json.loads(journal_path.read_text(encoding="utf-8"))
++    journal["published_physical_roots"].remove(logs_root)
++    journal_path.write_text(json.dumps(journal), encoding="utf-8")
++    content_before = _nonbinding_mount_fingerprint(context)
++
++    with pytest.raises(ApplyError) as unowned:
++        apply_plan(provider, plan)
++
++    assert unowned.value.code == "TASKLEDGER_LAYOUT7_JOURNAL_INVALID"
++    assert not logs_marker.exists()
++    assert _nonbinding_mount_fingerprint(context) == content_before
++    repair_path = (
++        context.config_path.parent
++        / "_recovery"
++        / "taskledger-layout7-binding-repairs"
++        / f"{plan.plan_id}.json"
++    )
++    assert not repair_path.exists()
++
++
++def test_apply_refuses_to_replace_a_mismatched_mount_binding(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    layout = context.ledger_layout
++    assert layout is not None
++    _write_task(context)
++    runtime = layout.mounts["runtime"]
++    runtime.path.mkdir(parents=True, exist_ok=True)
++    write_storage_binding(
++        runtime.path,
++        StorageBinding(
++            schema_version=1,
++            layout_version=3,
++            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
++            project_name="other-project",
++            tool="taskledger",
++            mount="runtime",
++            storage="external",
++        ),
++    )
++    marker = runtime.path / ".ledger-project.toml"
++    original_marker = marker.read_bytes()
++    plan = build_plan(TaskledgerProvider(), context.project_root)
++
++    assert any(
++        blocker.get("code") == "invalid_storage_binding" for blocker in plan.blockers
++    )
++    with pytest.raises(ApplyError) as conflict:
++        apply_plan(TaskledgerProvider(), plan)
++
++    assert conflict.value.code == "LEDGERMIGRATE_MIGRATION_BLOCKED"
++    assert marker.read_bytes() == original_marker
++    assert not list(tmp_path.rglob("*.layout6-backup-*"))
++
++
+ def test_active_task_input_is_normalized_and_bound_to_plan_id(
+     tmp_path: Path, monkeypatch: Any
+ ) -> None:
+@@ -1085,6 +1500,64 @@ def test_apply_resumes_after_partial_root_publication(
+     assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
+ 
+ 
++def test_apply_resumes_after_publishing_a_mount_binding(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    layout = context.ledger_layout
++    assert layout is not None
++    _write_task(context)
++    existing_markers = {
++        name: (mount.path / ".ledger-project.toml").read_bytes()
++        for name, mount in layout.mounts.items()
++        if (mount.path / ".ledger-project.toml").is_file()
++    }
++    missing_name, missing_mount = next(
++        (name, mount)
++        for name, mount in layout.mounts.items()
++        if not (mount.path / ".ledger-project.toml").exists()
++    )
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++    binding_evidence = plan.provider_data["migration_plan"]["target"][
++        "storage_bindings"
++    ]
++    original_publish = apply_module._publish_stage
++    interrupted = False
++
++    def publish_then_interrupt(
++        stage: Path, root: Path, managed: dict[Path, str]
++    ) -> None:
++        nonlocal interrupted
++        original_publish(stage, root, managed)
++        if root.resolve() == missing_mount.path.resolve() and not interrupted:
++            interrupted = True
++            raise KeyboardInterrupt("injected binding publication interruption")
++
++    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_interrupt)
++    with pytest.raises(KeyboardInterrupt, match="injected binding publication"):
++        apply_plan(provider, plan)
++
++    assert interrupted
++    assert read_storage_binding(missing_mount.path).mount == missing_name
++    journal_path = apply_module._layout7_journal_path(context, plan)
++    journal = json.loads(journal_path.read_text(encoding="utf-8"))
++    assert journal["status"] == "publishing"
++    assert journal["storage_bindings"] == binding_evidence
++
++    monkeypatch.setattr(apply_module, "_publish_stage", original_publish)
++    recovered = apply_plan(provider, plan)
++
++    assert recovered.status == "applied"
++    for name, mount in layout.mounts.items():
++        assert read_storage_binding(mount.path).mount == name
++    for name, content in existing_markers.items():
++        marker = layout.mounts[name].path / ".ledger-project.toml"
++        assert marker.read_bytes() == content
++    assert validate_ledger_layout_storage(layout).valid
++    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
++
++
+ def test_resume_rejects_unmanaged_source_change_after_partial_publication(
+     tmp_path: Path, monkeypatch: Any
+ ) -> None:
+@@ -1866,3 +2339,251 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
+     assert metadata["id"] == "task-0002"
+     assert metadata["title"] == "Later task"
+     assert "Later task body." in migrated.read_text(encoding="utf-8")
++
++
++def _make_layout7_index_stale(context: TaskledgerContext) -> tuple[Path, bytes, bytes]:
++    index_path = context.mounts["indexes"] / "tasks.json"
++    index_bytes = index_path.read_bytes()
++    index = json.loads(index_bytes)
++    assert index["entries"]
++    entry = index["entries"][0]
++    task_path = context.mounts["data"] / entry["path"]
++    task_bytes = task_path.read_bytes()
++    info = task_path.stat()
++    os.utime(task_path, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
++    return index_path, index_bytes, task_bytes
++
++
++def _without_mtime_fields(value: Any) -> Any:
++    if isinstance(value, dict):
++        return {
++            key: _without_mtime_fields(item)
++            for key, item in value.items()
++            if key != "mtime_ns"
++        }
++    if isinstance(value, list):
++        return [_without_mtime_fields(item) for item in value]
++    return value
++
++
++def test_layout7_recovery_records_backup_drift_and_empty_missing_backups(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    context = provider_module.load_taskledger_context(context.project_root)
++    assert context is not None
++    layout = context.ledger_layout
++    assert layout is not None
++    (layout.mounts["logs"].path / ".ledger-project.toml").unlink()
++    state = apply_module._completed_layout7_repair_state(
++        context,
++        plan,
++        Path(initial.provider_receipt_path),
++        validate_backups=False,
++    )
++    data_backup = next(
++        Path(item["backup"])
++        for item in state["physical_backups"]
++        if item["root"] == str(layout.mounts["data"].path)
++    )
++    (data_backup / "drifted-evidence.txt").write_text("preserve\n", encoding="utf-8")
++
++    recovery_plan = provider.build_recovery_plan(plan)
++    assert recovery_plan["blockers"] == []
++    assert any(item["status"] == "drifted" for item in recovery_plan["backup_evidence"])
++    assert recovery_plan == provider.build_recovery_plan(plan)
++    recovery_journal = (
++        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
++    )
++    snapshot_root = Path(recovery_plan["snapshot_parent"]) / recovery_plan["plan_id"]
++    with pytest.raises(ApplyError) as review_required:
++        provider.apply_recovery_plan(recovery_plan, plan)
++    assert (
++        review_required.value.code == "TASKLEDGER_LAYOUT7_BACKUP_DRIFT_REVIEW_REQUIRED"
++    )
++    assert not recovery_journal.exists()
++    assert not snapshot_root.exists()
++
++    result = provider.apply_recovery_plan(recovery_plan, plan, accept_backup_drift=True)
++    assert result["status"] == "recovered"
++    assert result["accepted_backup_drift"] is True
++    assert (data_backup / "drifted-evidence.txt").read_text(
++        encoding="utf-8"
++    ) == "preserve\n"
++    assert all(
++        path_digest(Path(item["snapshot"])) == item["digest"]
++        for item in result["snapshots"]
++    )
++
++    missing_empty = tmp_path / "missing-empty-backup"
++    evidence = recovery_module._backup_evidence(
++        {
++            "journal": {
++                "backup_digests": {
++                    str(missing_empty): recovery_module._EMPTY_TREE_DIGEST
++                }
++            },
++            "physical_backups": [
++                {"root": str(missing_empty), "backup": str(missing_empty)}
++            ],
++        }
++    )
++    assert evidence[0]["status"] == "missing_empty"
++
++
++def test_layout7_recovery_repairs_index_metadata_and_is_idempotent(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    context = provider_module.load_taskledger_context(context.project_root)
++    assert context is not None
++    layout = context.ledger_layout
++    assert layout is not None
++    index_path, old_index_bytes, task_bytes = _make_layout7_index_stale(context)
++    old_index = json.loads(old_index_bytes)
++    for name in ("logs", "runtime"):
++        (layout.mounts[name].path / ".ledger-project.toml").unlink()
++    provider_receipt = Path(initial.provider_receipt_path)
++    top_level_receipt = Path(initial.receipt_path)
++    migration_journal = apply_module._layout7_journal_path(context, plan)
++    evidence_before = {
++        path: path.read_bytes()
++        for path in (provider_receipt, top_level_receipt, migration_journal)
++    }
++    state = apply_module._completed_layout7_repair_state(
++        context, plan, provider_receipt, validate_backups=False
++    )
++    backup_digests = {
++        Path(item["backup"]): path_digest(Path(item["backup"]))
++        for item in state["physical_backups"]
++    }
++
++    recovery_plan = provider.build_recovery_plan(plan)
++    assert recovery_plan["blockers"] == []
++    assert recovery_plan["task_index_patch"] is not None
++    assert len(recovery_plan["task_index_patch"]["updated_entries"]) == 1
++    assert recovery_plan == provider.build_recovery_plan(plan)
++    result = provider.apply_recovery_plan(recovery_plan, plan)
++
++    assert result["status"] == "recovered"
++    assert result["index_repair_applied"] is True
++    assert set(result["repaired_mounts"]) == {"logs", "runtime"}
++    assert apply_module.verify_taskledger_layout7(context) == []
++    new_index = json.loads(index_path.read_bytes())
++    assert _without_mtime_fields(old_index) == _without_mtime_fields(new_index)
++    assert old_index["entries"][0]["size"] == new_index["entries"][0]["size"]
++    task_path = context.mounts["data"] / old_index["entries"][0]["path"]
++    assert task_path.read_bytes() == task_bytes
++    assert {path: path_digest(path) for path in backup_digests} == backup_digests
++    assert {path: path.read_bytes() for path in evidence_before} == evidence_before
++    assert all(
++        path_digest(Path(item["snapshot"])) == item["digest"]
++        for item in result["snapshots"]
++    )
++
++    recovery_journal = Path(result["recovery_journal"])
++    journal_mtime = recovery_journal.stat().st_mtime_ns
++    repeated = provider.apply_recovery_plan(recovery_plan, plan)
++    assert repeated["status"] == "already_recovered"
++    assert recovery_journal.stat().st_mtime_ns == journal_mtime
++    current_plan = provider.build_recovery_plan(plan)
++    assert current_plan["status"] == "current"
++    assert current_plan["blockers"] == []
++    assert current_plan["task_index_patch"] is None
++    assert current_plan["completed_recovery_plan_id"] == recovery_plan["plan_id"]
++    current_result = provider.apply_recovery_plan(current_plan, plan)
++    assert current_result["status"] == "already_recovered"
++    assert current_result["completed_recovery_plan_id"] == recovery_plan["plan_id"]
++    assert recovery_journal.stat().st_mtime_ns == journal_mtime
++
++
++def test_layout7_recovery_rejects_stale_mounts_and_resumes_interruption(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context, provider, plan, initial = _complete_layout7_migration(
++        tmp_path, monkeypatch
++    )
++    layout = context.ledger_layout
++    assert layout is not None
++    _make_layout7_index_stale(context)
++    for name in ("logs", "runtime"):
++        (layout.mounts[name].path / ".ledger-project.toml").unlink()
++    recovery_plan = provider.build_recovery_plan(plan)
++    top_level_receipt = Path(initial.receipt_path)
++    original_receipt_bytes = top_level_receipt.read_bytes()
++    top_level_receipt.write_bytes(original_receipt_bytes + b"\n")
++    with pytest.raises(ApplyError) as changed_receipt:
++        provider.apply_recovery_plan(recovery_plan, plan)
++    assert changed_receipt.value.code == "LEDGERMIGRATE_STALE_PLAN"
++    top_level_receipt.write_bytes(original_receipt_bytes)
++    late_change = layout.mounts["data"].path / "late-change.txt"
++    late_change.write_text("changed\n", encoding="utf-8")
++    with pytest.raises(ApplyError) as stale:
++        provider.apply_recovery_plan(recovery_plan, plan)
++    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
++    assert not (
++        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
++    ).exists()
++
++    (layout.mounts["data"].path / "late-change.txt").unlink()
++    recovery_plan = provider.build_recovery_plan(plan)
++    original_copytree = recovery_module.shutil.copytree
++    snapshot_interrupted = False
++
++    def copy_then_interrupt(
++        source: Any, destination: Any, *args: Any, **kwargs: Any
++    ) -> Any:
++        nonlocal snapshot_interrupted
++        result = original_copytree(source, destination, *args, **kwargs)
++        if not snapshot_interrupted:
++            snapshot_interrupted = True
++            raise KeyboardInterrupt("injected snapshot interruption")
++        return result
++
++    monkeypatch.setattr(recovery_module.shutil, "copytree", copy_then_interrupt)
++    with pytest.raises(KeyboardInterrupt, match="injected snapshot interruption"):
++        provider.apply_recovery_plan(recovery_plan, plan)
++    snapshot_journal = (
++        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
++    )
++    assert not snapshot_journal.exists()
++    monkeypatch.setattr(recovery_module.shutil, "copytree", original_copytree)
++    original_initialize = recovery_module.initialize_storage_binding
++    interrupted = False
++
++    def initialize_then_interrupt(mount: Any, *, require_empty: bool) -> Any:
++        nonlocal interrupted
++        result = original_initialize(mount, require_empty=require_empty)
++        if mount.name == "logs" and not interrupted:
++            interrupted = True
++            raise KeyboardInterrupt("injected recovery interruption")
++        return result
++
++    monkeypatch.setattr(
++        recovery_module, "initialize_storage_binding", initialize_then_interrupt
++    )
++    with pytest.raises(KeyboardInterrupt, match="injected recovery interruption"):
++        provider.apply_recovery_plan(recovery_plan, plan)
++    pending = json.loads(
++        (
++            Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
++        ).read_text(encoding="utf-8")
++    )
++    assert pending["status"] == "prepared"
++    assert pending["index_repair_applied"] is True
++    assert (layout.mounts["logs"].path / ".ledger-project.toml").is_file()
++    assert not (layout.mounts["runtime"].path / ".ledger-project.toml").exists()
++
++    monkeypatch.setattr(
++        recovery_module, "initialize_storage_binding", original_initialize
++    )
++    resumed = provider.apply_recovery_plan(recovery_plan, plan)
++    assert resumed["status"] == "recovered"
++    assert set(resumed["repaired_mounts"]) == {"logs", "runtime"}
++    verified_context = provider_module.load_taskledger_context(context.project_root)
++    assert verified_context is not None
++    assert apply_module.verify_taskledger_layout7(verified_context) == []

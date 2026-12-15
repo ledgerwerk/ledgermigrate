@@ -1,0 +1,74 @@
+ tests/test_taskledger_layout5_migration.py      | 2 ++
+ tests/test_taskledger_layout6_mount_topology.py | 2 +-
+ tests/test_taskledger_layout6_plan.py           | 2 +-
+ tests/test_taskledger_premeta_migration.py      | 4 +++-
+ 4 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/tests/test_taskledger_layout5_migration.py b/tests/test_taskledger_layout5_migration.py
+index 93996fa..aa5bfae 100644
+--- a/tests/test_taskledger_layout5_migration.py
++++ b/tests/test_taskledger_layout5_migration.py
+@@ -87,6 +87,7 @@ def _write_task(
+     task_path.write_text(
+         "---\n" + yaml.safe_dump(metadata, sort_keys=False) + "---\nTask body.\n",
+         encoding="utf-8",
++        newline="\n",
+     )
+     return task_path
+ 
+@@ -115,6 +116,7 @@ def _write_requirement(context: TaskledgerContext) -> Path:
+         + yaml.safe_dump(metadata, sort_keys=False)
+         + "---\nRequirement body.\n",
+         encoding="utf-8",
++        newline="\n",
+     )
+     return requirement_path
+ 
+diff --git a/tests/test_taskledger_layout6_mount_topology.py b/tests/test_taskledger_layout6_mount_topology.py
+index 6528388..c48583e 100644
+--- a/tests/test_taskledger_layout6_mount_topology.py
++++ b/tests/test_taskledger_layout6_mount_topology.py
+@@ -151,7 +151,7 @@ def test_source_fingerprint_and_backup_bind_file_modes(tmp_path: Path) -> None:
+     backup_paths, _backups = backup_physical_mount_groups(groups, fingerprint)
+     original_digest = fingerprint_physical_mount_groups(groups, [])
+ 
+-    payload.chmod(0o600)
++    payload.chmod(0o444)
+ 
+     assert fingerprint_physical_mount_groups(groups, []) != original_digest
+     with pytest.raises(PlanError) as changed_mode:
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index 2249c7e..85cc385 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -713,7 +713,7 @@ def test_embedded_attribution_content_changes_plan_identity(
+         "workspace_snapshots: []\n"
+     )
+     reviewed_file = tmp_path / "review.yaml"
+-    reviewed_file.write_text(content, encoding="utf-8")
++    reviewed_file.write_text(content, encoding="utf-8", newline="\n")
+     first = build_plan(
+         provider,
+         context.project_root,
+diff --git a/tests/test_taskledger_premeta_migration.py b/tests/test_taskledger_premeta_migration.py
+index 3945842..8c4542e 100644
+--- a/tests/test_taskledger_premeta_migration.py
++++ b/tests/test_taskledger_premeta_migration.py
+@@ -29,6 +29,7 @@ def _legacy_project(
+     project.mkdir()
+     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
++    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+     config = project / ".taskledger.toml"
+     config.write_text(
+         f'project_uuid = "{_PROJECT_UUID}"\n'
+@@ -229,7 +230,8 @@ def test_premeta_blocks_ambiguous_source_and_identity(
+             (duplicate / path.name).write_bytes(path.read_bytes())
+     config = project / "taskledger.toml"
+     config.write_text(
+-        f'project_uuid = "{_PROJECT_UUID}"\ntaskledger_dir = "{duplicate}"\n',
++        f'project_uuid = "{_PROJECT_UUID}"\n'
++        f'taskledger_dir = "{duplicate.as_posix()}"\n',
+         encoding="utf-8",
+     )
+ 

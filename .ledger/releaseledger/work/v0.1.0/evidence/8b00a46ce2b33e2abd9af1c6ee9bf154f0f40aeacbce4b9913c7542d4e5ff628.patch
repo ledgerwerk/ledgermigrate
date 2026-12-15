@@ -1,0 +1,16 @@
+ .github/workflows/tests.yml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+index 5b40310..66fb45c 100644
+--- a/.github/workflows/tests.yml
++++ b/.github/workflows/tests.yml
+@@ -6,7 +6,7 @@ jobs:
+     strategy:
+       matrix:
+         os: [ubuntu-latest, windows-latest, macos-latest]
+-        python-version: ["3.10", "3.11", "3.12", "3.13"]
++        python-version: ["3.11", "3.12", "3.13"]
+     steps:
+     - uses: actions/checkout@master
+     - name: Setup Python

@@ -1,0 +1,418 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 1
+release_version: v0.1.0
+git_base_ref: d9139d8
+git_base_sha: d9139d89a58abb59d7e349578423a9462489134a9f19ff85d552e4b12ee38042
+git_head_ref: HEAD
+git_head_sha: 709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+git_range: d9139d89a58abb59d7e349578423a9462489134a9f19ff85d552e4b12ee38042..709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+commit_count: 14
+rows:
+- sha: 9b10ab4efe1aa289cfe02125dceb70799d7a73a63524e77387b10b173984c1f3
+  source_ref: git:9b10ab4efe1aa289cfe02125dceb70799d7a73a63524e77387b10b173984c1f3
+  short_sha: 9b10ab4
+  changed_paths:
+  - .github/workflows/codecov.yml
+  - .github/workflows/pre-commit.yml
+  - .github/workflows/python-publish.yml
+  - .github/workflows/tests.yml
+  - .gitignore
+  - .ledger/ledger.toml
+  - .ledger/taskledger/.ledger-project.toml
+  - .ledger/taskledger/config.toml
+  - .pre-commit-config.yaml
+  - .ruff.toml
+  - AGENTS.md
+  - BOOTSTRAP_NOTES.md
+  - README.md
+  - benchmarks/archledger.toml
+  - benchmarks/releaseledger.toml
+  - benchmarks/taskledger.toml
+  - docs/ARCHITECTURE.md
+  - docs/Makefile
+  - docs/PORTING.md
+  - docs/PRODUCT_INTEGRATION.md
+  - docs/REMOVAL_GATE.md
+  - docs/conf.py
+  - docs/requirements.txt
+  - ledgermigrate/__init__.py
+  - ledgermigrate/__main__.py
+  - ledgermigrate/backup.py
+  - ledgermigrate/benchmark/__init__.py
+  - ledgermigrate/benchmark/git.py
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/engine.py
+  - ledgermigrate/errors.py
+  - ledgermigrate/fingerprints.py
+  - ledgermigrate/io.py
+  - ledgermigrate/launcher.py
+  - ledgermigrate/models.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/py.typed
+  - ledgermigrate/receipts.py
+  - ledgermigrate/registry.py
+  - ledgermigrate/tools/__init__.py
+  - ledgermigrate/tools/archledger/__init__.py
+  - ledgermigrate/tools/archledger/migrations/__init__.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/common.py
+  - ledgermigrate/tools/releaseledger/__init__.py
+  - ledgermigrate/tools/releaseledger/migrations/__init__.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - ledgermigrate/tools/taskledger/__init__.py
+  - ledgermigrate/tools/taskledger/migrations/__init__.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - pyproject.toml
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_detection.py
+  - tests/test_engine.py
+  - tests/test_no_product_runtime_imports.py
+  stats:
+    files_changed: 58
+    insertions: 2852
+    deletions: 1
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: initial verison'
+- sha: 54412ad3a7a92184d60d2af4e20b4e5c212adfe5e529892748c00e9d3f611254
+  source_ref: git:54412ad3a7a92184d60d2af4e20b4e5c212adfe5e529892748c00e9d3f611254
+  short_sha: 54412ad
+  changed_paths:
+  - .codecrate.toml
+  - benchmarks/taskledger.toml
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/engine.py
+  - ledgermigrate/errors.py
+  - ledgermigrate/models.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/receipts.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_branch_layout.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_identity_resolution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mount_topology.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_root_overlay.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - tests/test_benchmark.py
+  - tests/test_cli.py
+  - tests/test_engine.py
+  - tests/test_provider_hooks.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_branch_layout.py
+  - tests/test_taskledger_layout6_identity_resolution.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  - tests/test_taskledger_layout6_root_overlay.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  - tests/test_taskledger_migration_import_boundary.py
+  stats:
+    files_changed: 34
+    insertions: 10560
+    deletions: 80
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: add migration for taskledger'
+- sha: 1231a8a77c29f9190e7bdcdc0a00ad7845d18af31994496fadb2618243719e00
+  source_ref: git:1231a8a77c29f9190e7bdcdc0a00ad7845d18af31994496fadb2618243719e00
+  short_sha: 1231a8a
+  changed_paths:
+  - ledgermigrate/__init__.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/registry.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - tests/test_no_product_runtime_imports.py
+  stats:
+    files_changed: 7
+    insertions: 32
+    deletions: 25
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'chore: mypy'
+- sha: 89f38ccbe69c9b6ee1fdecbe082712eef2c7a42047ae66aacf3cf82b11f2c6ac
+  source_ref: git:89f38ccbe69c9b6ee1fdecbe082712eef2c7a42047ae66aacf3cf82b11f2c6ac
+  short_sha: 89f38cc
+  changed_paths:
+  - AGENTS.md
+  - README.md
+  - benchmarks/taskledger.toml
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/benchmark/data/releaseledger.toml
+  - ledgermigrate/benchmark/data/taskledger.toml
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout4_topology_migration.py
+  - ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/premeta_migration.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - pyproject.toml
+  - tests/test_benchmark.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout4_migration.py
+  - tests/test_taskledger_layout5_migration.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_premeta_migration.py
+  stats:
+    files_changed: 26
+    insertions: 7659
+    deletions: 135
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: add more missing migrations'
+- sha: 251a233c0b8ade33c58037e8aa54a16044dae7c4e9ee00aa0fd8ba73ccd72050
+  source_ref: git:251a233c0b8ade33c58037e8aa54a16044dae7c4e9ee00aa0fd8ba73ccd72050
+  short_sha: 251a233
+  changed_paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  stats:
+    files_changed: 6
+    insertions: 1037
+    deletions: 16
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: add more migrations'
+- sha: 6795689f8c9dec117e1a951803212247253be115cfe99a3d9be3cffd5a09180b
+  source_ref: git:6795689f8c9dec117e1a951803212247253be115cfe99a3d9be3cffd5a09180b
+  short_sha: '6795689'
+  changed_paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_identity_resolution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  stats:
+    files_changed: 8
+    insertions: 756
+    deletions: 87
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: add layout 6 migration fixes'
+- sha: f17c5696cd6266ec3b9770cb2fad2fb976ad020dc7770eef2b3b0a94161e17e9
+  source_ref: git:f17c5696cd6266ec3b9770cb2fad2fb976ad020dc7770eef2b3b0a94161e17e9
+  short_sha: f17c569
+  changed_paths:
+  - AGENTS.md
+  - README.md
+  - benchmarks/taskledger_recovery.toml
+  - docs/PORTING.md
+  - docs/PRODUCT_INTEGRATION.md
+  - docs/REMOVAL_GATE.md
+  - docs/bug-reports/taskledger-layout6-divergent-bundles.md
+  - ledgermigrate/benchmark/data/taskledger_recovery.toml
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/recovery.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mount_topology.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_benchmark.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  stats:
+    files_changed: 24
+    insertions: 4114
+    deletions: 136
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: move more migration from taskledger'
+- sha: a02c80ce9e4809f9c299562be52a5ca5c4ce393271ceab6f6903edc8ba4ba458
+  source_ref: git:a02c80ce9e4809f9c299562be52a5ca5c4ce393271ceab6f6903edc8ba4ba458
+  short_sha: a02c80c
+  changed_paths:
+  - skills/ledgermigrate/SKILL.md
+  stats:
+    files_changed: 1
+    insertions: 4
+    deletions: 0
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'chore: skill description'
+- sha: fa13eb2e709388a0b944cd55472ed4ea8ebede60af96fad609c38aa3a206294f
+  source_ref: git:fa13eb2e709388a0b944cd55472ed4ea8ebede60af96fad609c38aa3a206294f
+  short_sha: fa13eb2
+  changed_paths:
+  - README.md
+  - benchmarks/taskledger_recovery.toml
+  - docs/PORTING.md
+  - ledgermigrate/benchmark/data/taskledger_recovery.toml
+  - ledgermigrate/benchmark/recovery.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_benchmark.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout6_plan.py
+  stats:
+    files_changed: 16
+    insertions: 3016
+    deletions: 32
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'feat: fix mount bindings and other fixtures'
+- sha: 8b00a46ce2b33e2abd9af1c6ee9bf154f0f40aeacbce4b9913c7542d4e5ff628
+  source_ref: git:8b00a46ce2b33e2abd9af1c6ee9bf154f0f40aeacbce4b9913c7542d4e5ff628
+  short_sha: 8b00a46
+  changed_paths:
+  - .github/workflows/tests.yml
+  stats:
+    files_changed: 1
+    insertions: 1
+    deletions: 1
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'chore: ci'
+- sha: e64b68ec7d4dd98433af04b1cb870683448989d7da5589012da4eaa7e94c9348
+  source_ref: git:e64b68ec7d4dd98433af04b1cb870683448989d7da5589012da4eaa7e94c9348
+  short_sha: e64b68e
+  changed_paths:
+  - .github/workflows/tests.yml
+  - tests/test_benchmark.py
+  stats:
+    files_changed: 2
+    insertions: 3
+    deletions: 3
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'fix: pytest'
+- sha: b07560c5b98605c25bd31b34c25b809715aceeaba5974ecabb4014bdeb01af90
+  source_ref: git:b07560c5b98605c25bd31b34c25b809715aceeaba5974ecabb4014bdeb01af90
+  short_sha: b07560c
+  changed_paths:
+  - .github/workflows/codecov.yml
+  - .github/workflows/pre-commit.yml
+  stats:
+    files_changed: 2
+    insertions: 2
+    deletions: 2
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'chore: ci'
+- sha: ce98e3f256aba01228cfd7c8da5a3ea2dcd65ce0423bc2c659436f3b5810a7e5
+  source_ref: git:ce98e3f256aba01228cfd7c8da5a3ea2dcd65ce0423bc2c659436f3b5810a7e5
+  short_sha: ce98e3f
+  changed_paths:
+  - .ledger/ledger.toml
+  - .ledger/releaseledger/.ledger-project.toml
+  - .ledger/releaseledger/config.toml
+  - .ledger/releaseledger/data/.ledger-project.toml
+  - README.md
+  - docs/REMOVAL_GATE.md
+  stats:
+    files_changed: 6
+    insertions: 91
+    deletions: 25
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'doc: update readme'
+- sha: 709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+  source_ref: git:709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+  short_sha: 709f530
+  changed_paths:
+  - tests/test_taskledger_layout5_migration.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_premeta_migration.py
+  stats:
+    files_changed: 4
+    insertions: 7
+    deletions: 3
+  inspected: false
+  inspected_paths: []
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  stale: false
+  evidence_subject: 'fix: windows fix'

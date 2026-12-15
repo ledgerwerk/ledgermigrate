@@ -1,0 +1,1202 @@
+ .../tools/taskledger/migrations/layout6_apply.py   |  53 ++-
+ .../migrations/layout6_mixed_recovery.py           | 529 +++++++++++++++++++++
+ .../tools/taskledger/migrations/layout6_plan.py    |  86 +++-
+ .../tools/taskledger/migrations/layout6_primary.py |  35 +-
+ tests/test_taskledger_layout6_plan.py              | 145 ++++++
+ tests/test_taskledger_layout6_recovery.py          | 205 ++++++++
+ 6 files changed, 1037 insertions(+), 16 deletions(-)
+
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+index 8a14f8c..ef4542f 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+@@ -24,6 +24,10 @@ from .layout6_attribution import (
+ )
+ from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
+ from .layout6_identity_resolution import Layout6IdentityResolver
++from .layout6_mixed_recovery import (
++    _git_conflict_blockers,
++    plan_completed_receipt_recovery,
++)
+ from .layout6_mount_topology import (
+     PhysicalMountGroup,
+     backup_physical_mount_groups,
+@@ -170,7 +174,15 @@ def _migration_sources(
+     bytes | None,
+ ]:
+     namespaces = _namespaces(context)
+-    inventory = scan_layout6_tasks(namespaces, context.project_uuid)
++    completed_receipt_recovery = plan_completed_receipt_recovery(
++        namespaces, context.project_uuid, project_root=context.project_root
++    )
++    reallocated_task_uuids = {
++        item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
++    }
++    inventory = scan_layout6_tasks(
++        namespaces, context.project_uuid, reallocated_task_uuids
++    )
+     introductions = collect_introductions(namespaces)
+     task_blockers, _, _ = reconcile_duplicate_identities(
+         inventory, introductions.id_map
+@@ -183,6 +195,7 @@ def _migration_sources(
+         context.config_path.parent
+     )
+     blockers = [
++        *completed_receipt_recovery.blockers,
+         *inventory.blockers,
+         *introductions.blockers,
+         *task_blockers,
+@@ -196,6 +209,23 @@ def _migration_sources(
+             code="LEDGERMIGRATE_STALE_PLAN",
+             details={"blockers": blockers},
+         )
++    stored_plan_data = plan.provider_data.get("migration_plan")
++    stored_source = (
++        stored_plan_data.get("source") if isinstance(stored_plan_data, dict) else None
++    )
++    recovery_rows = completed_receipt_recovery.plan_rows()
++    for row, item in zip(
++        recovery_rows, completed_receipt_recovery.reallocated, strict=True
++    ):
++        row["proposed_task_id"] = inventory.project_aliases[item.task_uuid]
++    if (
++        not isinstance(stored_source, dict)
++        or stored_source.get("completed_receipt_reallocations") != recovery_rows
++    ):
++        raise ApplyError(
++            "Taskledger completed-receipt recovery changed during staging.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
+     aliases = inventory.project_aliases
+     event_assessment = assess_events(
+         namespaces, inventory.resolver, aliases, event_history
+@@ -1368,6 +1398,21 @@ def _publish_layout7_roots(
+     except ApplyError:
+         shutil.rmtree(stage_base, ignore_errors=True)
+         raise
++    source = plan_data.get("source")
++    recovery_rows = (
++        source.get("completed_receipt_reallocations")
++        if isinstance(source, dict)
++        else None
++    )
++    if isinstance(recovery_rows, list) and recovery_rows:
++        git_blockers = _git_conflict_blockers(context.project_root)
++        if git_blockers:
++            shutil.rmtree(stage_base, ignore_errors=True)
++            raise ApplyError(
++                "Git conflict state changed during completed-receipt recovery.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"blockers": git_blockers},
++            )
+     groups = _mount_groups(context)
+     try:
+         backup_paths, physical_backups = backup_physical_mount_groups(
+@@ -1615,6 +1660,12 @@ def _finalize_layout7_migration(
+         "target_layout_version": 7,
+         "source_fingerprint": plan.source_fingerprint,
+         "selected_source_ledger_ref": source_summary.get("selected_ledger_ref"),
++        "completed_receipt_reallocations": source_summary.get(
++            "completed_receipt_reallocations", []
++        ),
++        "reviewed_active_pointer_resolution": source_summary.get(
++            "reviewed_active_pointer_resolution", []
++        ),
+         "alias_mapping": source_summary.get("alias_mapping", []),
+         "introduction_remaps": source_summary.get("introduction_remaps", []),
+         "active_task_selection_rule": source_summary.get(
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py b/ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+new file mode 100644
+index 0000000..b39ba88
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+@@ -0,0 +1,529 @@
++"""Completed layout-5 receipt recovery for mixed layout-6 task directories."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++import subprocess
++from dataclasses import dataclass
++from datetime import datetime
++from pathlib import Path
++from uuid import UUID
++
++from ledgercore import parse_uuid7
++from ledgercore.frontmatter import read_front_matter_document
++
++from .layout6_branch_layout import Layout6Namespace
++from .layout6_mount_topology import path_digest
++
++_LEGACY_TASK_ID = re.compile(r"task-(\d{4,})\Z")
++_REUSE_RECEIPT = "task-directory-migration-v5-to-v6.json"
++_UUID7_RANDOM_BITS = 74
++
++
++@dataclass(frozen=True, slots=True)
++class ReallocatedTask:
++    namespace: Layout6Namespace
++    path: Path
++    task_uuid: UUID
++    legacy_task_id: str
++    historical_task_uuid: UUID
++    candidate_fingerprint: str
++    receipt_path: Path
++    receipt_sha256: str
++    completed_at: str
++    created_at: str
++
++    def to_dict(self) -> dict[str, object]:
++        return {
++            "source_ledger_ref": self.namespace.ref,
++            "source_path": self.path.relative_to(self.namespace.data_dir).as_posix(),
++            "legacy_task_id": self.legacy_task_id,
++            "task_uuid": str(self.task_uuid),
++            "historical_owner": {
++                "path": f"tasks/{self.historical_task_uuid}",
++                "task_uuid": str(self.historical_task_uuid),
++            },
++            "candidate_fingerprint": self.candidate_fingerprint,
++            "receipt_path": self.receipt_path.relative_to(
++                self.namespace.data_dir
++            ).as_posix(),
++            "receipt_sha256": self.receipt_sha256,
++            "completed_at": self.completed_at,
++            "created_at": self.created_at,
++        }
++
++
++@dataclass(frozen=True, slots=True)
++class CompletedReceiptRecovery:
++    reallocated: tuple[ReallocatedTask, ...]
++    blockers: tuple[dict[str, object], ...]
++
++    @property
++    def task_uuids_by_path(self) -> dict[Path, UUID]:
++        return {item.path: item.task_uuid for item in self.reallocated}
++
++    def plan_rows(self) -> list[dict[str, object]]:
++        return [item.to_dict() for item in self.reallocated]
++
++
++def _timestamp(value: object) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    except ValueError:
++        return None
++    if parsed.tzinfo is None or parsed.utcoffset() is None:
++        return None
++    return parsed
++
++
++def _legacy_number(value: object) -> int | None:
++    if not isinstance(value, str):
++        return None
++    match = _LEGACY_TASK_ID.fullmatch(value)
++    if match is None:
++        return None
++    number = int(match.group(1))
++    return number if number > 0 and f"task-{number:04d}" == value else None
++
++
++def _receipt_claims(payload: object) -> dict[str, dict[str, str]] | None:
++    if not isinstance(payload, dict):
++        return None
++    if (
++        payload.get("schema_version") != 1
++        or payload.get("object_type") != "task_directory_migration"
++        or payload.get("from_layout") != 5
++        or payload.get("to_layout") != 6
++        or payload.get("status") != "complete"
++        or _timestamp(payload.get("completed_at")) is None
++    ):
++        return None
++    rows = payload.get("task_renames")
++    if not isinstance(rows, list):
++        return None
++    claims: dict[str, dict[str, str]] = {}
++    seen_uuids: set[str] = set()
++    for row in rows:
++        if not isinstance(row, dict):
++            return None
++        alias = row.get("legacy_task_id")
++        task_uuid = row.get("task_uuid")
++        if (
++            not isinstance(alias, str)
++            or _legacy_number(alias) is None
++            or not isinstance(task_uuid, str)
++            or row.get("old") != f"tasks/{alias}"
++            or row.get("new") != f"tasks/{task_uuid}"
++        ):
++            return None
++        try:
++            parsed_uuid = parse_uuid7(task_uuid)
++        except ValueError:
++            return None
++        if str(parsed_uuid) != task_uuid or alias in claims or task_uuid in seen_uuids:
++            return None
++        claims[alias] = row
++        seen_uuids.add(task_uuid)
++    return claims
++
++
++def _task_metadata(path: Path) -> tuple[dict[str, object], str] | None:
++    if path.is_symlink() or not path.is_file():
++        return None
++    try:
++        metadata, body = read_front_matter_document(path)
++    except (OSError, ValueError, TypeError):
++        return None
++    if not isinstance(metadata, dict) or not isinstance(body, str):
++        return None
++    return metadata, body
++
++
++def _reallocated_uuid(
++    *,
++    project_uuid: str,
++    ledger_ref: str,
++    alias: str,
++    source_path: str,
++    source_fingerprint: str,
++    timestamp_ms: int,
++) -> UUID:
++    seed = (
++        f"{project_uuid}\0{ledger_ref}\0{alias}\0{source_path}\0{source_fingerprint}"
++    ).encode()
++    entropy = int.from_bytes(hashlib.sha256(seed).digest(), "big")
++    entropy &= (1 << _UUID7_RANDOM_BITS) - 1
++    rand_a = entropy >> 62
++    rand_b = entropy & ((1 << 62) - 1)
++    value = (timestamp_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
++    return parse_uuid7(UUID(int=value))
++
++
++@dataclass(frozen=True, slots=True)
++class _Candidate:
++    namespace: Layout6Namespace
++    path: Path
++    legacy_task_id: str
++    historical_task_uuid: UUID
++    candidate_fingerprint: str
++    receipt_path: Path
++    receipt_sha256: str
++    completed_at: str
++    created_at: str
++
++
++def _read_completed_receipt(
++    namespace: Layout6Namespace,
++) -> (
++    tuple[dict[str, object], dict[str, dict[str, str]], tuple[UUID, ...], str, str]
++    | dict[str, object]
++):
++    receipt_path = namespace.data_dir / _REUSE_RECEIPT
++    if receipt_path.is_symlink() or not receipt_path.is_file():
++        return {
++            "code": "completed_receipt_missing",
++            "source_ledger_ref": namespace.ref,
++            "path": str(receipt_path),
++        }
++    try:
++        receipt_bytes = receipt_path.read_bytes()
++        payload = json.loads(receipt_bytes)
++    except (OSError, json.JSONDecodeError):
++        return {
++            "code": "completed_receipt_invalid",
++            "source_ledger_ref": namespace.ref,
++            "path": str(receipt_path),
++        }
++    claims = _receipt_claims(payload)
++    if claims is None or not isinstance(payload, dict):
++        return {
++            "code": "completed_receipt_invalid",
++            "source_ledger_ref": namespace.ref,
++            "path": str(receipt_path),
++        }
++    identity_uuids = [UUID(row["task_uuid"]) for row in claims.values()]
++    for key in ("tombstone_renames", "reservation_creates"):
++        rows = payload.get(key, [])
++        if not isinstance(rows, list):
++            return {
++                "code": "completed_receipt_invalid",
++                "source_ledger_ref": namespace.ref,
++                "path": str(receipt_path),
++            }
++        for row in rows:
++            if not isinstance(row, dict) or not isinstance(row.get("task_uuid"), str):
++                return {
++                    "code": "completed_receipt_invalid",
++                    "source_ledger_ref": namespace.ref,
++                    "path": str(receipt_path),
++                }
++            try:
++                task_uuid = parse_uuid7(row["task_uuid"])
++            except ValueError:
++                return {
++                    "code": "completed_receipt_invalid",
++                    "source_ledger_ref": namespace.ref,
++                    "path": str(receipt_path),
++                }
++            if str(task_uuid) != row["task_uuid"]:
++                return {
++                    "code": "completed_receipt_invalid",
++                    "source_ledger_ref": namespace.ref,
++                    "path": str(receipt_path),
++                }
++            identity_uuids.append(task_uuid)
++    completed_at = payload["completed_at"]
++    assert isinstance(completed_at, str)
++    return (
++        payload,
++        claims,
++        tuple(identity_uuids),
++        completed_at,
++        hashlib.sha256(receipt_bytes).hexdigest(),
++    )
++
++
++def _candidate_from_receipt(
++    namespace: Layout6Namespace,
++    candidate_path: Path,
++    claims: dict[str, dict[str, str]],
++    receipt_path: Path,
++    receipt_sha256: str,
++    completed_at: str,
++) -> _Candidate | dict[str, object]:
++    alias = candidate_path.name
++    if (
++        _legacy_number(alias) is None
++        or candidate_path.is_symlink()
++        or not candidate_path.is_dir()
++    ):
++        return {
++            "code": "invalid_reappeared_task_path",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path),
++        }
++    row = claims.get(alias)
++    if row is None:
++        return {
++            "code": "completed_receipt_mismatch",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path),
++            "legacy_task_id": alias,
++        }
++    historical_uuid = UUID(row["task_uuid"])
++    historical_path = namespace.tasks_dir / str(historical_uuid)
++    historical_record = _task_metadata(historical_path / "task.md")
++    candidate_record = _task_metadata(candidate_path / "task.md")
++    if (
++        historical_path.is_symlink()
++        or not historical_path.is_dir()
++        or historical_record is None
++        or candidate_record is None
++    ):
++        return {
++            "code": "completed_receipt_owner_invalid",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path),
++            "historical_owner": str(historical_path),
++        }
++    historical_metadata, _ = historical_record
++    metadata, _ = candidate_record
++    if (
++        historical_metadata.get("object_type") != "task"
++        or historical_metadata.get("id") != alias
++        or historical_metadata.get("task_uuid") not in (None, str(historical_uuid))
++        or historical_metadata.get("legacy_task_id") not in (None, alias)
++        or metadata.get("object_type") != "task"
++        or metadata.get("id") != alias
++        or metadata.get("task_uuid") is not None
++        or metadata.get("legacy_task_id") not in (None, alias)
++    ):
++        return {
++            "code": "completed_receipt_identity_invalid",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path / "task.md"),
++            "legacy_task_id": alias,
++        }
++    candidate_created = _timestamp(metadata.get("created_at"))
++    historical_created = _timestamp(historical_metadata.get("created_at"))
++    receipt_boundary = _timestamp(completed_at)
++    task_path = candidate_path / "task.md"
++    historical_task_path = historical_path / "task.md"
++    if (
++        candidate_created is None
++        or historical_created is None
++        or receipt_boundary is None
++        or candidate_created <= receipt_boundary
++        or candidate_created <= historical_created
++        or task_path.read_bytes() == historical_task_path.read_bytes()
++    ):
++        return {
++            "code": "completed_receipt_stale_candidate",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path),
++            "legacy_task_id": alias,
++        }
++    fingerprint = path_digest(candidate_path)
++    created_at = metadata.get("created_at")
++    if fingerprint is None or not isinstance(created_at, str):
++        return {
++            "code": "unsafe_reappeared_task_path",
++            "source_ledger_ref": namespace.ref,
++            "path": str(candidate_path),
++        }
++    return _Candidate(
++        namespace=namespace,
++        path=candidate_path,
++        legacy_task_id=alias,
++        historical_task_uuid=historical_uuid,
++        candidate_fingerprint=fingerprint,
++        receipt_path=receipt_path,
++        receipt_sha256=receipt_sha256,
++        completed_at=completed_at,
++        created_at=created_at,
++    )
++
++
++def _existing_uuid_timestamps(namespaces: tuple[Layout6Namespace, ...]) -> list[int]:
++    timestamps: list[int] = []
++    for namespace in namespaces:
++        tasks_dir = namespace.tasks_dir
++        if tasks_dir.is_dir() and not tasks_dir.is_symlink():
++            for entry in tasks_dir.iterdir():
++                try:
++                    task_uuid = parse_uuid7(entry.name)
++                except ValueError:
++                    continue
++                timestamps.append(task_uuid.int >> 80)
++        tombstones_dir = namespace.tombstones_dir
++        if tombstones_dir.is_dir() and not tombstones_dir.is_symlink():
++            for entry in tombstones_dir.iterdir():
++                if entry.is_symlink() or not entry.is_file() or entry.suffix != ".toml":
++                    continue
++                try:
++                    task_uuid = parse_uuid7(entry.stem)
++                except ValueError:
++                    continue
++                timestamps.append(task_uuid.int >> 80)
++    return timestamps
++
++
++def _git_conflict_blockers(project_root: Path) -> list[dict[str, object]]:
++    try:
++        probe = subprocess.run(
++            ["git", "rev-parse", "--is-inside-work-tree"],
++            cwd=project_root,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++    except OSError:
++        return []
++    if probe.returncode != 0 or probe.stdout.strip() != "true":
++        return []
++    try:
++        result = subprocess.run(
++            ["git", "diff", "--name-only", "--diff-filter=U"],
++            cwd=project_root,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++    except OSError as exc:
++        return [
++            {
++                "code": "git_conflict_probe_failed",
++                "path": str(project_root),
++                "message": str(exc),
++            }
++        ]
++    if result.returncode != 0:
++        return [
++            {
++                "code": "git_conflict_probe_failed",
++                "path": str(project_root),
++                "message": result.stderr.strip(),
++            }
++        ]
++    conflicts = [line.strip() for line in result.stdout.splitlines() if line.strip()]
++    if not conflicts:
++        return []
++    return [
++        {
++            "code": "unresolved_git_conflicts",
++            "path": str(project_root),
++            "paths": conflicts,
++        }
++    ]
++
++
++def plan_completed_receipt_recovery(
++    namespaces: tuple[Layout6Namespace, ...],
++    project_uuid: str,
++    project_root: Path | None = None,
++) -> CompletedReceiptRecovery:
++    candidates: list[_Candidate] = []
++    blockers: list[dict[str, object]] = []
++    receipt_uuids: list[UUID] = []
++    for namespace in namespaces:
++        tasks_dir = namespace.tasks_dir
++        if not tasks_dir.exists() or tasks_dir.is_symlink() or not tasks_dir.is_dir():
++            continue
++        numeric_paths = [
++            path
++            for path in sorted(tasks_dir.iterdir(), key=lambda item: item.name)
++            if path.name.startswith("task-")
++        ]
++        if not numeric_paths:
++            continue
++        receipt = _read_completed_receipt(namespace)
++        if isinstance(receipt, dict):
++            blockers.append(receipt)
++            continue
++        _payload, claims, identities, completed_at, receipt_sha256 = receipt
++        receipt_uuids.extend(identities)
++        receipt_path = namespace.data_dir / _REUSE_RECEIPT
++        for candidate_path in numeric_paths:
++            candidate = _candidate_from_receipt(
++                namespace,
++                candidate_path,
++                claims,
++                receipt_path,
++                receipt_sha256,
++                completed_at,
++            )
++            if isinstance(candidate, dict):
++                blockers.append(candidate)
++            else:
++                candidates.append(candidate)
++    if candidates and project_root is not None:
++        blockers.extend(_git_conflict_blockers(project_root))
++    if not candidates:
++        return CompletedReceiptRecovery((), tuple(blockers))
++    try:
++        project = str(UUID(project_uuid))
++    except ValueError:
++        return CompletedReceiptRecovery(
++            (), (*blockers, {"code": "invalid_project_uuid", "value": project_uuid})
++        )
++    timestamp_ms = (
++        max(
++            [uuid.int >> 80 for uuid in receipt_uuids]
++            + _existing_uuid_timestamps(namespaces),
++            default=0,
++        )
++        + 1
++    )
++    existing_uuids = set(receipt_uuids)
++    reallocated: list[ReallocatedTask] = []
++    for candidate in sorted(
++        candidates, key=lambda item: (item.namespace.ref, item.legacy_task_id)
++    ):
++        relative = candidate.path.relative_to(candidate.namespace.data_dir).as_posix()
++        task_uuid = _reallocated_uuid(
++            project_uuid=project,
++            ledger_ref=candidate.namespace.ref,
++            alias=candidate.legacy_task_id,
++            source_path=relative,
++            source_fingerprint=candidate.candidate_fingerprint,
++            timestamp_ms=timestamp_ms,
++        )
++        timestamp_ms += 1
++        if task_uuid in existing_uuids:
++            blockers.append(
++                {
++                    "code": "completed_receipt_uuid_collision",
++                    "source_ledger_ref": candidate.namespace.ref,
++                    "path": str(candidate.path),
++                    "task_uuid": str(task_uuid),
++                }
++            )
++            continue
++        existing_uuids.add(task_uuid)
++        reallocated.append(
++            ReallocatedTask(
++                namespace=candidate.namespace,
++                path=candidate.path,
++                task_uuid=task_uuid,
++                legacy_task_id=candidate.legacy_task_id,
++                historical_task_uuid=candidate.historical_task_uuid,
++                candidate_fingerprint=candidate.candidate_fingerprint,
++                receipt_path=candidate.receipt_path,
++                receipt_sha256=candidate.receipt_sha256,
++                completed_at=candidate.completed_at,
++                created_at=candidate.created_at,
++            )
++        )
++    return CompletedReceiptRecovery(tuple(reallocated), tuple(blockers))
++
++
++def _metadata_created_at(path: Path) -> str | None:
++    record = _task_metadata(path / "task.md")
++    if record is None:
++        return None
++    created_at = record[0].get("created_at")
++    return created_at if isinstance(created_at, str) else None
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+index d32b7d5..6433444 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+@@ -29,6 +29,7 @@ from .layout6_identity_resolution import (
+     Layout6IdentityResolver,
+     reference_blocker,
+ )
++from .layout6_mixed_recovery import plan_completed_receipt_recovery
+ from .layout6_mount_topology import (
+     PhysicalMountGroup,
+     discover_physical_mount_groups,
+@@ -370,6 +371,56 @@ def _active_task_candidates(
+     return candidates, blockers
+ 
+ 
++def _review_ambiguous_active_task_references(
++    blockers: list[dict[str, object]],
++    override: str | None,
++    source_fingerprint: str,
++) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
++    if override is None:
++        return [], blockers
++    selected_uuid: UUID | None = None
++    if override != "clear":
++        try:
++            selected_uuid = parse_uuid7(override)
++        except ValueError:
++            return [], blockers
++        if str(selected_uuid) != override:
++            return [], blockers
++
++    reviewed: list[dict[str, object]] = []
++    remaining: list[dict[str, object]] = []
++    for blocker in blockers:
++        candidate_uuids = blocker.get("candidate_task_uuids")
++        if (
++            blocker.get("code") != "ambiguous_task_alias_reference"
++            or blocker.get("field") != "task_id"
++            or not isinstance(candidate_uuids, list)
++            or not all(isinstance(item, str) for item in candidate_uuids)
++            or (
++                override != "clear"
++                and selected_uuid is not None
++                and str(selected_uuid) not in candidate_uuids
++            )
++        ):
++            remaining.append(blocker)
++            continue
++        reviewed.append(
++            {
++                "source_ledger_ref": blocker.get("source_ledger_ref"),
++                "path": blocker.get("path"),
++                "stored_task_id": blocker.get("task_id"),
++                "stored_task_uuid": blocker.get("task_uuid"),
++                "candidate_task_uuids": candidate_uuids,
++                "source_fingerprint": source_fingerprint,
++                "decision": "clear" if override == "clear" else "rebind",
++                "target_task_uuid": (
++                    str(selected_uuid) if selected_uuid is not None else None
++                ),
++            }
++        )
++    return reviewed, remaining
++
++
+ def _select_active_task(
+     candidates: list[dict[str, object]],
+     blockers: list[dict[str, object]],
+@@ -790,7 +841,16 @@ def build_layout6_provider_plan(
+     source_digest = fingerprint_physical_mount_groups(physical_groups, blockers)
+     source_fingerprint = f"sha256:{source_digest}"
+ 
+-    inventory = scan_layout6_tasks(namespaces, context.project_uuid)
++    completed_receipt_recovery = plan_completed_receipt_recovery(
++        namespaces, context.project_uuid, project_root=context.project_root
++    )
++    blockers.extend(completed_receipt_recovery.blockers)
++    reallocated_task_uuids = {
++        item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
++    }
++    inventory = scan_layout6_tasks(
++        namespaces, context.project_uuid, reallocated_task_uuids
++    )
+     blockers.extend(inventory.blockers)
+     blockers.extend(
+         {
+@@ -825,10 +885,25 @@ def build_layout6_provider_plan(
+     candidates, active_blockers = _active_task_candidates(
+         source.selected_ref, namespaces, inventory.resolver, inventory.project_aliases
+     )
++    reviewed_active_pointer_resolution, active_blockers = (
++        _review_ambiguous_active_task_references(
++            active_blockers, active_task, source_fingerprint
++        )
++    )
+     blockers.extend(active_blockers)
+     selected_active = _select_active_task(
+         candidates, blockers, inventory.project_aliases, active_task
+     )
++    if selected_active is not None and reviewed_active_pointer_resolution:
++        preferred = next(
++            (
++                row["path"]
++                for row in reviewed_active_pointer_resolution
++                if row.get("source_ledger_ref") == source.selected_ref
++            ),
++            reviewed_active_pointer_resolution[0]["path"],
++        )
++        selected_active = {**selected_active, "path": preferred}
+     event_history, history_blockers = _read_event_identity_history(
+         context.config_path.parent
+     )
+@@ -922,6 +997,15 @@ def build_layout6_provider_plan(
+         control_choices=control_choices,
+         control_warnings=control_warnings,
+     )
++    recovery_rows = completed_receipt_recovery.plan_rows()
++    for row, item in zip(
++        recovery_rows, completed_receipt_recovery.reallocated, strict=True
++    ):
++        row["proposed_task_id"] = inventory.project_aliases[item.task_uuid]
++    source_summary["completed_receipt_reallocations"] = recovery_rows
++    source_summary["reviewed_active_pointer_resolution"] = (
++        reviewed_active_pointer_resolution
++    )
+     source_summary["live_task_uuids"] = sorted(
+         str(task.task_uuid) for task in inventory.tasks
+     )
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+index 12dcc7f..29afd7c 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+@@ -208,6 +208,7 @@ def _validate_task_record(
+ def _scan_task_directories(
+     namespace: Layout6Namespace,
+     blockers: list[dict[str, object]],
++    reallocated_task_uuids: dict[Path, UUID] | None = None,
+ ) -> tuple[list[Layout6IdentitySource], list[Layout6TaskSource]]:
+     identities: list[Layout6IdentitySource] = []
+     tasks: list[Layout6TaskSource] = []
+@@ -230,18 +231,22 @@ def _scan_task_directories(
+             continue
+         if not path.is_dir():
+             continue
+-        try:
+-            task_uuid = parse_uuid7(path.name)
+-        except ValueError:
+-            blockers.append(
+-                {
+-                    "code": "invalid_task_identity_path",
+-                    "source_ledger_ref": namespace.ref,
+-                    "path": str(path),
+-                }
+-            )
+-            continue
+-        if str(task_uuid) != path.name:
++        reallocated_uuid = (reallocated_task_uuids or {}).get(path)
++        if reallocated_uuid is None:
++            try:
++                task_uuid = parse_uuid7(path.name)
++            except ValueError:
++                blockers.append(
++                    {
++                        "code": "invalid_task_identity_path",
++                        "source_ledger_ref": namespace.ref,
++                        "path": str(path),
++                    }
++                )
++                continue
++        else:
++            task_uuid = reallocated_uuid
++        if reallocated_uuid is None and str(task_uuid) != path.name:
+             blockers.append(
+                 {
+                     "code": "invalid_task_identity_path",
+@@ -391,7 +396,9 @@ def _claims_for_namespace(
+ 
+ 
+ def scan_layout6_tasks(
+-    namespaces: tuple[Layout6Namespace, ...], project_uuid: str
++    namespaces: tuple[Layout6Namespace, ...],
++    project_uuid: str,
++    reallocated_task_uuids: dict[Path, UUID] | None = None,
+ ) -> Layout6PrimaryInventory:
+     identities: list[Layout6IdentitySource] = []
+     tasks: list[Layout6TaskSource] = []
+@@ -399,7 +406,7 @@ def scan_layout6_tasks(
+     claims: list[AliasClaim] = []
+     for namespace in sorted(namespaces, key=lambda item: item.ref):
+         namespace_identities, namespace_tasks = _scan_task_directories(
+-            namespace, blockers
++            namespace, blockers, reallocated_task_uuids
+         )
+         namespace_identities.extend(_scan_tombstones(namespace, project_uuid, blockers))
+         claims.extend(
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index b596f19..3776d5d 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -901,3 +901,148 @@ def test_apply_does_not_overwrite_unmanaged_targets(
+     assert not (context.mounts["data"] / "tasks").exists()
+     metadata = yaml.safe_load(context.storage_path.read_text(encoding="utf-8"))
+     assert metadata["storage_layout_version"] == 6
++
++
++def test_completed_receipt_reallocation_is_planned_and_applied(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    tasks = context.mounts["data"] / "ledgers" / "main" / "tasks"
++    historical_uuid = str(uuid7())
++
++    def write_record(
++        task_path: Path, *, created_at: str, title: str, include_identity: bool
++    ) -> None:
++        task_path.parent.mkdir(parents=True, exist_ok=True)
++        identity = (
++            f"task_uuid: {historical_uuid}\nlegacy_task_id: task-0001\n"
++            if include_identity
++            else ""
++        )
++        task_path.write_text(
++            "---\n"
++            "schema_version: 1\n"
++            "object_type: task\n"
++            "id: task-0001\n"
++            f"title: {title}\n"
++            f"slug: {title.lower().replace(' ', '-')}\n"
++            "status_stage: draft\n"
++            f'created_at: "{created_at}"\n'
++            f"{identity}"
++            "---\n"
++            f"{title} body.\n",
++            encoding="utf-8",
++        )
++
++    write_record(
++        tasks / historical_uuid / "task.md",
++        created_at="2024-01-01T00:00:00+00:00",
++        title="Historical owner",
++        include_identity=True,
++    )
++    write_record(
++        tasks / "task-0001" / "task.md",
++        created_at="2026-01-03T00:00:00+00:00",
++        title="Later task",
++        include_identity=False,
++    )
++    receipt = {
++        "schema_version": 1,
++        "object_type": "task_directory_migration",
++        "from_layout": 5,
++        "to_layout": 6,
++        "status": "complete",
++        "completed_at": "2025-01-02T00:00:00+00:00",
++        "task_renames": [
++            {
++                "old": "tasks/task-0001",
++                "new": f"tasks/{historical_uuid}",
++                "legacy_task_id": "task-0001",
++                "task_uuid": historical_uuid,
++            }
++        ],
++        "tombstone_renames": [],
++        "reservation_creates": [],
++    }
++    receipt_path = tasks.parent / "task-directory-migration-v5-to-v6.json"
++    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
++    provider = TaskledgerProvider()
++
++    initial_plan = build_plan(provider, context.project_root)
++    initial_source = initial_plan.provider_data["migration_plan"]["source"]
++    initial_action = initial_source["completed_receipt_reallocations"][0]
++    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
++    active_path.parent.mkdir(parents=True, exist_ok=True)
++    active_path.write_text(
++        yaml.safe_dump(
++            {
++                "object_type": "active_task",
++                "schema_version": 1,
++                "activated_at": "2025-01-03T00:00:00+00:00",
++                "task_id": "task-0001",
++            }
++        ),
++        encoding="utf-8",
++    )
++    ambiguous_plan = build_plan(provider, context.project_root)
++    assert any(
++        blocker["code"] == "ambiguous_task_alias_reference"
++        for blocker in ambiguous_plan.provider_data["migration_plan"]["blockers"]
++    )
++    clear_plan = build_plan(
++        provider, context.project_root, inputs={"active_task": "clear"}
++    )
++    clear_source = clear_plan.provider_data["migration_plan"]["source"]
++    assert clear_source["active_task_target"] is None
++    assert clear_source["reviewed_active_pointer_resolution"][0]["decision"] == "clear"
++    plan = build_plan(
++        provider,
++        context.project_root,
++        inputs={"active_task": initial_action["task_uuid"]},
++    )
++    source = plan.provider_data["migration_plan"]["source"]
++    actions = source["completed_receipt_reallocations"]
++    assert len(actions) == 1
++    assert actions[0]["legacy_task_id"] == "task-0001"
++    assert actions[0]["historical_owner"]["task_uuid"] == historical_uuid
++    assert actions[0]["proposed_task_id"] == "task-0002"
++    assert source["active_task_target"]["task_uuid"] == actions[0]["task_uuid"]
++    active_decisions = source["reviewed_active_pointer_resolution"]
++    assert len(active_decisions) == 1
++    assert active_decisions[0]["decision"] == "rebind"
++    assert active_decisions[0]["target_task_uuid"] == actions[0]["task_uuid"]
++    assert plan.provider_data["migration_plan"]["blockers"] == []
++
++    original_git_probe = apply_module._git_conflict_blockers
++    monkeypatch.setattr(
++        apply_module,
++        "_git_conflict_blockers",
++        lambda _root: [{"code": "unresolved_git_conflicts"}],
++    )
++    with pytest.raises(ApplyError) as changed_git_state:
++        apply_plan(provider, plan)
++    assert changed_git_state.value.code == "LEDGERMIGRATE_STALE_PLAN"
++    physical_backups = plan.provider_data["migration_plan"]["physical_backups"]
++    assert not any(Path(item["backup"]).exists() for item in physical_backups)
++    assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
++    monkeypatch.setattr(apply_module, "_git_conflict_blockers", original_git_probe)
++
++    result = apply_plan(provider, plan)
++
++    assert result.status == "applied"
++    assert provider.verify_local(context.project_root).status == "current"
++    receipt_value = json.loads(
++        Path(result.provider_receipt_path).read_text(encoding="utf-8")
++    )
++    active_payload = yaml.safe_load(
++        (context.mounts["runtime"] / "active-task.yaml").read_text(encoding="utf-8")
++    )
++    assert active_payload["task_uuid"] == actions[0]["task_uuid"]
++    assert active_payload["activated_at"] == "2025-01-03T00:00:00+00:00"
++    assert receipt_value["completed_receipt_reallocations"] == actions
++    assert receipt_value["reviewed_active_pointer_resolution"] == active_decisions
++    migrated = context.mounts["data"] / "tasks" / actions[0]["task_uuid"] / "task.md"
++    metadata = yaml.safe_load(migrated.read_text(encoding="utf-8").split("---", 2)[1])
++    assert metadata["id"] == "task-0002"
++    assert metadata["title"] == "Later task"
++    assert "Later task body." in migrated.read_text(encoding="utf-8")
+diff --git a/tests/test_taskledger_layout6_recovery.py b/tests/test_taskledger_layout6_recovery.py
+new file mode 100644
+index 0000000..477c91b
+--- /dev/null
++++ b/tests/test_taskledger_layout6_recovery.py
+@@ -0,0 +1,205 @@
++from __future__ import annotations
++
++import json
++import subprocess
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from uuid import UUID
++
++from ledgercore import uuid7
++
++from ledgermigrate.tools.taskledger.migrations.layout6_branch_layout import (
++    Layout6Namespace,
++)
++from ledgermigrate.tools.taskledger.migrations.layout6_mixed_recovery import (
++    plan_completed_receipt_recovery,
++)
++from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
++
++_PROJECT_UUID = "5c7db1cc-1b4e-4ab8-9d8a-f270695846ad"
++_ALIAS = "task-0001"
++_COMPLETED_AT = "2025-01-02T00:00:00+00:00"
++
++
++def _namespace(tmp_path: Path) -> Layout6Namespace:
++    data = tmp_path / "data" / "ledgers" / "main"
++    logs = tmp_path / "logs" / "ledgers" / "main"
++    indexes = tmp_path / "indexes" / "ledgers" / "main"
++    runtime = tmp_path / "runtime" / "ledgers" / "main"
++    for path in (data, logs, indexes, runtime):
++        path.mkdir(parents=True, exist_ok=True)
++    return Layout6Namespace("main", data, logs, indexes, runtime)
++
++
++def _write_task(
++    path: Path,
++    *,
++    task_id: str,
++    created_at: str,
++    title: str,
++    task_uuid: str | None = None,
++    legacy_task_id: str | None = None,
++) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    fields = [
++        "schema_version: 1",
++        "object_type: task",
++        f"id: {task_id}",
++        f"title: {title}",
++        f"slug: {title.lower().replace(' ', '-')}",
++        "status_stage: draft",
++        f'created_at: "{created_at}"',
++    ]
++    if task_uuid is not None:
++        fields.append(f"task_uuid: {task_uuid}")
++    if legacy_task_id is not None:
++        fields.append(f"legacy_task_id: {legacy_task_id}")
++    path.write_text("---\n" + "\n".join(fields) + "\n---\n" + title + "\n")
++
++
++def _completed_reuse_fixture(tmp_path: Path) -> tuple[Layout6Namespace, Path, UUID]:
++    namespace = _namespace(tmp_path)
++    historical_uuid = uuid7()
++    _write_task(
++        namespace.tasks_dir / str(historical_uuid) / "task.md",
++        task_id=_ALIAS,
++        created_at="2024-01-01T00:00:00+00:00",
++        title="Historical owner",
++        task_uuid=str(historical_uuid),
++        legacy_task_id=_ALIAS,
++    )
++    candidate_path = namespace.tasks_dir / _ALIAS
++    _write_task(
++        candidate_path / "task.md",
++        task_id=_ALIAS,
++        created_at="2026-01-03T00:00:00+00:00",
++        title="Later task",
++    )
++    receipt = {
++        "schema_version": 1,
++        "object_type": "task_directory_migration",
++        "from_layout": 5,
++        "to_layout": 6,
++        "status": "complete",
++        "completed_at": _COMPLETED_AT,
++        "task_renames": [
++            {
++                "old": f"tasks/{_ALIAS}",
++                "new": f"tasks/{historical_uuid}",
++                "legacy_task_id": _ALIAS,
++                "task_uuid": str(historical_uuid),
++            }
++        ],
++        "tombstone_renames": [],
++        "reservation_creates": [],
++    }
++    (namespace.data_dir / "task-directory-migration-v5-to-v6.json").write_text(
++        json.dumps(receipt, sort_keys=True) + "\n"
++    )
++    return namespace, candidate_path, historical_uuid
++
++
++def _snapshot(root: Path) -> dict[str, bytes]:
++    return {
++        path.relative_to(root).as_posix(): path.read_bytes()
++        for path in sorted(root.rglob("*"))
++        if path.is_file()
++    }
++
++
++def test_completed_receipt_reallocation_plan_is_deterministic_and_read_only(
++    tmp_path: Path,
++) -> None:
++    namespace, candidate_path, historical_uuid = _completed_reuse_fixture(tmp_path)
++    before = _snapshot(tmp_path)
++
++    first = plan_completed_receipt_recovery((namespace,), _PROJECT_UUID)
++    second = plan_completed_receipt_recovery((namespace,), _PROJECT_UUID)
++
++    assert not first.blockers
++    assert len(first.reallocated) == 1
++    planned = first.reallocated[0]
++    assert planned.path == candidate_path
++    assert planned.legacy_task_id == _ALIAS
++    assert planned.historical_task_uuid == historical_uuid
++    assert planned.task_uuid.version == 7
++    assert planned.task_uuid > historical_uuid
++    assert planned.task_uuid == second.reallocated[0].task_uuid
++    assert first.plan_rows() == second.plan_rows()
++    assert planned.candidate_fingerprint == path_digest(candidate_path)
++    assert _snapshot(tmp_path) == before
++
++
++def test_completed_receipt_reallocation_blocks_stale_candidate(tmp_path: Path) -> None:
++    namespace, candidate_path, _historical_uuid = _completed_reuse_fixture(tmp_path)
++    _write_task(
++        candidate_path / "task.md",
++        task_id=_ALIAS,
++        created_at=_COMPLETED_AT,
++        title="Not later than receipt",
++    )
++
++    result = plan_completed_receipt_recovery((namespace,), _PROJECT_UUID)
++
++    assert not result.reallocated
++    assert result.blockers[0]["code"] == "completed_receipt_stale_candidate"
++
++
++def test_completed_receipt_reallocation_requires_matching_receipt_owner(
++    tmp_path: Path,
++) -> None:
++    namespace, _candidate_path, _historical_uuid = _completed_reuse_fixture(tmp_path)
++    receipt_path = namespace.data_dir / "task-directory-migration-v5-to-v6.json"
++    receipt = json.loads(receipt_path.read_text())
++    receipt["task_renames"] = []
++    receipt_path.write_text(json.dumps(receipt))
++
++    result = plan_completed_receipt_recovery((namespace,), _PROJECT_UUID)
++
++    assert not result.reallocated
++    assert result.blockers[0]["code"] == "completed_receipt_mismatch"
++
++
++def test_completed_receipt_recovery_blocks_unmerged_git_paths(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    namespace, _candidate_path, _historical_uuid = _completed_reuse_fixture(tmp_path)
++    results = iter(
++        (
++            SimpleNamespace(returncode=0, stdout="true\n", stderr=""),
++            SimpleNamespace(returncode=0, stdout="conflicted.md\n", stderr=""),
++        )
++    )
++    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: next(results))
++
++    result = plan_completed_receipt_recovery(
++        (namespace,), _PROJECT_UUID, project_root=tmp_path
++    )
++
++    assert result.blockers[0]["code"] == "unresolved_git_conflicts"
++    assert result.blockers[0]["paths"] == ["conflicted.md"]
++
++
++def test_reallocation_uuid_timestamp_includes_existing_tombstones(
++    tmp_path: Path,
++) -> None:
++    namespace, _candidate_path, historical_uuid = _completed_reuse_fixture(tmp_path)
++    tombstone_timestamp = (historical_uuid.int >> 80) + 1000
++    tombstone_uuid = UUID(
++        int=(tombstone_timestamp << 80) | (0x7 << 76) | (0b10 << 62) | 1
++    )
++    tombstone_path = namespace.tombstones_dir / f"{tombstone_uuid}.toml"
++    tombstone_path.parent.mkdir(parents=True, exist_ok=True)
++    tombstone_path.write_text(
++        "schema_version = 2\n"
++        'object_type = "task_identity_tombstone"\n'
++        f'task_uuid = "{tombstone_uuid}"\n'
++        'reason = "test reservation"\n'
++        'created_at = "2026-01-03T00:00:00+00:00"\n',
++        encoding="utf-8",
++    )
++
++    result = plan_completed_receipt_recovery((namespace,), _PROJECT_UUID)
++
++    assert result.reallocated[0].task_uuid.int >> 80 > tombstone_timestamp

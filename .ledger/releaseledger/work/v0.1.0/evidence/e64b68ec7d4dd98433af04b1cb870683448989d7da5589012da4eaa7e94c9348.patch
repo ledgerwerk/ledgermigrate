@@ -1,0 +1,35 @@
+ .github/workflows/tests.yml | 2 +-
+ tests/test_benchmark.py     | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+index 66fb45c..12907fb 100644
+--- a/.github/workflows/tests.yml
++++ b/.github/workflows/tests.yml
+@@ -15,7 +15,7 @@ jobs:
+         python-version: ${{ matrix.python-version }}
+     - name: Install packages
+       run: |
+-        pip install pytest
++        pip install pytest build 'setuptools>=69' wheel 'setuptools_scm[toml]>=8.0'
+         pip install -e .
+     - name: Run tests
+       if: runner.os != 'Windows'
+diff --git a/tests/test_benchmark.py b/tests/test_benchmark.py
+index c1a36d1..65dc2d5 100644
+--- a/tests/test_benchmark.py
++++ b/tests/test_benchmark.py
+@@ -455,11 +455,11 @@ def test_installed_wheel_loads_recipes_outside_source_directory(
+             str(wheelhouse),
+         ],
+         cwd=project_root,
+-        check=True,
++        check=False,
+         capture_output=True,
+         text=True,
+     )
+-    assert build.returncode == 0
++    assert build.returncode == 0, build.stdout + build.stderr
+     wheel = next(wheelhouse.glob("*.whl"))
+     target = tmp_path / "installed"
+     subprocess.run(

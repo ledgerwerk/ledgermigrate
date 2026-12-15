@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
+import platformdirs
 import pytest
 import yaml
 from ledgercore import read_ledger_manifest
@@ -27,9 +28,14 @@ def _legacy_project(
 ) -> tuple[Path, Path]:
     project = tmp_path / "project"
     project.mkdir()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setattr(
+        platformdirs, "user_data_path", lambda *_args, **_kwargs: tmp_path / "user-data"
+    )
+    monkeypatch.setattr(
+        platformdirs,
+        "user_cache_path",
+        lambda *_args, **_kwargs: tmp_path / "user-cache",
+    )
     config = project / ".taskledger.toml"
     config.write_text(
         f'project_uuid = "{_PROJECT_UUID}"\n'
@@ -86,6 +92,8 @@ def test_premeta_plan_is_deterministic_and_read_only(
     assert [step.status for step in first.steps] == ["implemented"] * 4
     assert first.blockers == ()
     assert first.provider_data["premeta"]["project_uuid"] == _PROJECT_UUID
+    runtime = Path(first.provider_data["premeta"]["target_mounts"]["runtime"])
+    assert runtime.is_relative_to(tmp_path)
     assert task_path.read_bytes() == task_bytes
     assert (project / ".taskledger" / "storage.yaml").read_bytes() == storage_bytes
     assert not (project / ".ledger" / "ledger.toml").exists()

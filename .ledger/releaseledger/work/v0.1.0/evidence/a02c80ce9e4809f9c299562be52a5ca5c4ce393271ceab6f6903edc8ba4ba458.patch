@@ -1,0 +1,15 @@
+ skills/ledgermigrate/SKILL.md | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/skills/ledgermigrate/SKILL.md b/skills/ledgermigrate/SKILL.md
+index 652f595..74ab97b 100644
+--- a/skills/ledgermigrate/SKILL.md
++++ b/skills/ledgermigrate/SKILL.md
+@@ -1,3 +1,7 @@
++---
++name: ledgermigrate
++description: Inspect, plan, apply, and verify historical Ledgerwerk migrations safely, and develop migration support using historical benchmarks and current tool doctors.
++---
+ # ledgermigrate skill
+ 
+ Use this skill when a Ledgerwerk tool reports that its on-disk format is old,

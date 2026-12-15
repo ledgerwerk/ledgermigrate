@@ -1,0 +1,3245 @@
+ .github/workflows/codecov.yml                      |  20 ++
+ .github/workflows/pre-commit.yml                   |  31 ++
+ .github/workflows/python-publish.yml               |  39 +++
+ .github/workflows/tests.yml                        |  28 ++
+ .gitignore                                         |   4 +
+ .ledger/ledger.toml                                |  18 ++
+ .ledger/taskledger/.ledger-project.toml            |   6 +
+ .ledger/taskledger/config.toml                     |   3 +
+ .pre-commit-config.yaml                            |  66 ++++
+ .ruff.toml                                         |  27 ++
+ AGENTS.md                                          | 357 +++++++++++++++++++++
+ BOOTSTRAP_NOTES.md                                 |  23 ++
+ README.md                                          |  99 +++++-
+ benchmarks/archledger.toml                         |   8 +
+ benchmarks/releaseledger.toml                      |   9 +
+ benchmarks/taskledger.toml                         |  14 +
+ docs/ARCHITECTURE.md                               |  52 +++
+ docs/Makefile                                      |  33 ++
+ docs/PORTING.md                                    | 110 +++++++
+ docs/PRODUCT_INTEGRATION.md                        |  49 +++
+ docs/REMOVAL_GATE.md                               |  22 ++
+ docs/conf.py                                       |  72 +++++
+ docs/requirements.txt                              |   4 +
+ ledgermigrate/__init__.py                          |  13 +
+ ledgermigrate/__main__.py                          |   4 +
+ ledgermigrate/backup.py                            |  29 ++
+ ledgermigrate/benchmark/__init__.py                |   0
+ ledgermigrate/benchmark/git.py                     |  36 +++
+ ledgermigrate/benchmark/models.py                  |  21 ++
+ ledgermigrate/benchmark/recipes.py                 |  51 +++
+ ledgermigrate/benchmark/runner.py                  | 183 +++++++++++
+ ledgermigrate/cli.py                               | 252 +++++++++++++++
+ ledgermigrate/engine.py                            | 171 ++++++++++
+ ledgermigrate/errors.py                            |  19 ++
+ ledgermigrate/fingerprints.py                      |  61 ++++
+ ledgermigrate/io.py                                |  29 ++
+ ledgermigrate/launcher.py                          |   7 +
+ ledgermigrate/models.py                            |  99 ++++++
+ ledgermigrate/provider.py                          |  35 ++
+ ledgermigrate/py.typed                             |   0
+ ledgermigrate/receipts.py                          |  42 +++
+ ledgermigrate/registry.py                          |  25 ++
+ ledgermigrate/tools/__init__.py                    |   0
+ ledgermigrate/tools/archledger/__init__.py         |   0
+ .../tools/archledger/migrations/__init__.py        |   4 +
+ ledgermigrate/tools/archledger/provider.py         | 100 ++++++
+ ledgermigrate/tools/common.py                      |  27 ++
+ ledgermigrate/tools/releaseledger/__init__.py      |   0
+ .../tools/releaseledger/migrations/__init__.py     |   4 +
+ ledgermigrate/tools/releaseledger/provider.py      | 104 ++++++
+ ledgermigrate/tools/taskledger/__init__.py         |   0
+ .../tools/taskledger/migrations/__init__.py        |   4 +
+ ledgermigrate/tools/taskledger/provider.py         | 151 +++++++++
+ pyproject.toml                                     |  82 +++++
+ skills/ledgermigrate/SKILL.md                      |  95 ++++++
+ tests/test_detection.py                            |  29 ++
+ tests/test_engine.py                               |  61 ++++
+ tests/test_no_product_runtime_imports.py           |  21 ++
+ 58 files changed, 2852 insertions(+), 1 deletion(-)
+
+diff --git a/.github/workflows/codecov.yml b/.github/workflows/codecov.yml
+new file mode 100644
+index 0000000..dc035d3
+--- /dev/null
++++ b/.github/workflows/codecov.yml
+@@ -0,0 +1,20 @@
++name: CodeCov
++on: push
++jobs:
++  run:
++    runs-on: ubuntu-latest
++    env:
++      OS: ubuntu-latest
++    steps:
++    - uses: actions/checkout@master
++    - name: Setup Python
++      uses: actions/setup-python@master
++    - name: 'generate report'
++      run: |
++        pip install coverage click pytest pytest-cov
++        pip install -e .
++        pytest --cov --cov-branch --cov-report=xml
++    - name: Upload coverage to Codecov
++      uses: codecov/codecov-action@v5
++      with:
++        token: ${{ secrets.CODECOV_TOKEN }} # required
+diff --git a/.github/workflows/pre-commit.yml b/.github/workflows/pre-commit.yml
+new file mode 100644
+index 0000000..d607dbb
+--- /dev/null
++++ b/.github/workflows/pre-commit.yml
+@@ -0,0 +1,31 @@
++name: pre-commit
++
++on:
++  pull_request:
++  push:
++
++jobs:
++  pre-commit:
++    runs-on: ubuntu-latest
++
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.13"
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: "20"
++
++      - name: Install Python tools
++        run: |
++          python -m pip install --upgrade pip
++          python -m pip install "ruff==0.17.6"
++
++      - name: Install Node tools
++        run: |
++          npm install -g prettier@2.7.1 @prettier/plugin-xml@2.2.0 eslint
++
++      - uses: pre-commit/action@v3.0.1
+diff --git a/.github/workflows/python-publish.yml b/.github/workflows/python-publish.yml
+new file mode 100644
+index 0000000..94f71ec
+--- /dev/null
++++ b/.github/workflows/python-publish.yml
+@@ -0,0 +1,39 @@
++# This workflow will upload a Python Package using Twine when a release is created
++# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python#publishing-to-package-registries
++
++# This workflow uses actions that are not certified by GitHub.
++# They are provided by a third-party and are governed by
++# separate terms of service, privacy policy, and support
++# documentation.
++
++name: Upload Python Package
++
++on:
++  release:
++    types: [published]
++
++permissions:
++  contents: read
++
++jobs:
++  deploy:
++
++    runs-on: ubuntu-latest
++
++    steps:
++    - uses: actions/checkout@v3
++    - name: Set up Python
++      uses: actions/setup-python@v3
++      with:
++        python-version: '3.x'
++    - name: Install dependencies
++      run: |
++        python -m pip install --upgrade pip
++        pip install build
++    - name: Build package
++      run: python -m build
++    - name: Publish package
++      uses: pypa/gh-action-pypi-publish@v1.13.0
++      with:
++        user: __token__
++        password: ${{ secrets.PYPI_API_TOKEN }}
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+new file mode 100644
+index 0000000..5b40310
+--- /dev/null
++++ b/.github/workflows/tests.yml
+@@ -0,0 +1,28 @@
++name: Run tests
++on: [push]
++jobs:
++  run:
++    runs-on: ${{ matrix.os }}
++    strategy:
++      matrix:
++        os: [ubuntu-latest, windows-latest, macos-latest]
++        python-version: ["3.10", "3.11", "3.12", "3.13"]
++    steps:
++    - uses: actions/checkout@master
++    - name: Setup Python
++      uses: actions/setup-python@master
++      with:
++        python-version: ${{ matrix.python-version }}
++    - name: Install packages
++      run: |
++        pip install pytest
++        pip install -e .
++    - name: Run tests
++      if: runner.os != 'Windows'
++      run: python -m pytest
++    - name: Run tests on Windows
++      if: runner.os == 'Windows'
++      timeout-minutes: 60
++      env:
++        PYTHONFAULTHANDLER: "1"
++      run: python -X faulthandler -m pytest -vv
+diff --git a/.gitignore b/.gitignore
+index 3c911dd..943cc7d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -221,3 +221,7 @@ __marimo__/
+ 
+ # Streamlit
+ .streamlit/secrets.toml
++.ledgermigrate/
++.ledgermigrate-bench/
++ledgermigrate/_version.py
++context_ledgermigrate*.*
+diff --git a/.ledger/ledger.toml b/.ledger/ledger.toml
+new file mode 100644
+index 0000000..3ab52b3
+--- /dev/null
++++ b/.ledger/ledger.toml
+@@ -0,0 +1,18 @@
++schema_version = 3
++
++[project]
++uuid = "8a8e901e-85b2-4c4d-8a7c-cc77f2e436b2"
++name = "ledgermigrate"
++
++[ledgers.taskledger.mounts.data]
++storage = "external"
++root = "../ledger"
++
++[ledgers.taskledger.mounts.runtime]
++storage = "user-data"
++
++[ledgers.taskledger.mounts.logs]
++storage = "user-data"
++
++[ledgers.taskledger.mounts.indexes]
++storage = "cache"
+diff --git a/.ledger/taskledger/.ledger-project.toml b/.ledger/taskledger/.ledger-project.toml
+new file mode 100644
+index 0000000..5687200
+--- /dev/null
++++ b/.ledger/taskledger/.ledger-project.toml
+@@ -0,0 +1,6 @@
++schema_version = 1
++layout_version = 3
++project_uuid = "8a8e901e-85b2-4c4d-8a7c-cc77f2e436b2"
++tool = "taskledger"
++mount = "config"
++storage = "project"
+diff --git a/.ledger/taskledger/config.toml b/.ledger/taskledger/config.toml
+new file mode 100644
+index 0000000..f02d39b
+--- /dev/null
++++ b/.ledger/taskledger/config.toml
+@@ -0,0 +1,3 @@
++# Project-local Taskledger configuration.
++# Storage topology belongs to Ledgercore.
++config_version = 3
+diff --git a/.pre-commit-config.yaml b/.pre-commit-config.yaml
+new file mode 100644
+index 0000000..e3edb32
+--- /dev/null
++++ b/.pre-commit-config.yaml
+@@ -0,0 +1,66 @@
++exclude: |
++  # NOT INSTALLABLE ADDONS
++  # END NOT INSTALLABLE ADDONS
++  # Files and folders generated by bots, to avoid loops
++  ^setup/|/static/description/index\.html$|
++  # We don't want to mess with tool-generated files
++  .svg$|/tests/([^/]+/)?cassettes/|^.copier-answers.yml$|^.github/|^\.ledger/releaseledger/|^docs/changelog\.md$|
++  # Maybe reactivate this when all README files include prettier ignore tags?
++  ^README\.md$|
++  # Repos using Sphinx to generate docs don't need prettying
++  ^docs/_templates/.*\.html$|
++  # Don't bother non-technical authors with formatting issues in docs
++  readme/.*\.(rst|md)$|
++  # Ignore build and dist directories in addons
++  /build/|/dist/|/dev/|/notnebooks/
++  # You don't usually want a bot to modify your legal texts
++  (LICENSE.*|COPYING.*)|
++default_language_version:
++  python: python3
++repos:
++  - repo: local
++    hooks:
++      - id: ruff-check
++        name: ruff check
++        entry: ruff check --fix --exit-non-zero-on-fix --config=.ruff.toml --force-exclude
++        language: system
++        types_or: [python, pyi]
++      - id: ruff-format
++        name: ruff format
++        entry: ruff format --force-exclude
++        language: system
++        types_or: [python, pyi]
++  - repo: https://github.com/asottile/pyupgrade
++    rev: v3.21.2
++    hooks:
++      - id: pyupgrade
++        args: [--py310-plus]
++  - repo: https://github.com/pre-commit/pre-commit-hooks
++    rev: v6.0.0
++    hooks:
++      - id: check-toml
++      - id: check-yaml
++      - id: end-of-file-fixer
++      - id: trailing-whitespace
++      - id: check-symlinks
++      - id: check-xml
++      - id: mixed-line-ending
++        args: ["--fix=lf"]
++      - id: debug-statements
++      - id: check-case-conflict
++      - id: check-docstring-first
++      - id: check-executables-have-shebangs
++      - id: check-merge-conflict
++        # exclude files where underlines are not distinguishable from merge conflicts
++        exclude: /README\.rst$|^docs/.*\.rst$
++  - repo: https://github.com/pre-commit/mirrors-prettier
++    rev: v4.0.0-alpha.8
++    hooks:
++      - id: prettier
++        name: prettier (with plugin-xml)
++        additional_dependencies:
++          - "prettier@2.7.1"
++          - "@prettier/plugin-xml@2.2.0"
++        args:
++          - --plugin=@prettier/plugin-xml
++        files: \.(css|htm|html|js|json|jsx|less|md|scss|toml|ts|xml|yaml|yml)$
+diff --git a/.ruff.toml b/.ruff.toml
+new file mode 100644
+index 0000000..3020ce0
+--- /dev/null
++++ b/.ruff.toml
+@@ -0,0 +1,27 @@
++
++target-version = "py310"
++fix = true
++
++[lint]
++extend-select = [
++    "B",
++    "C90",
++    "E501",  # line too long (default 88)
++    "I",  # isort
++    "UP",  # pyupgrade
++]
++exclude = ["setup/*", "notebooks/*"]
++
++[format]
++exclude = ["setup/*", "notebooks/*"]
++
++[lint.per-file-ignores]
++"__init__.py" = ["F401", "F403", "I001"]  # ignore re-export imports in package initializers
++"tests/conftest.py" = ["E402"]  # path bootstrap must precede test-support imports
++"__manifest__.py" = ["B018"]  # useless expression
++
++[lint.isort]
++section-order = ["future", "standard-library", "third-party", "first-party", "local-folder"]
++
++[lint.mccabe]
++max-complexity = 20
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..b2123d9
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,357 @@
++# AGENTS.md — ledgermigrate
++
++## Mission
++
++`ledgermigrate` owns historical compatibility for Ledgerwerk tools. The first
++supported tools are **Taskledger**, **Releaseledger**, and **Archledger**.
++The project exists so those tools can eventually delete all historical
++migration code and focus only on their current canonical formats.
++
++A migration is not complete because files moved or a command returned zero. A
++migration is complete only when historical software produced the source state,
++current `ledgermigrate` migrated it, and the **current version of the owning
++tool validates it with `doctor`**.
++
++## Non-negotiable architecture rules
++
++1. **One distribution.** Everything ships in the `ledgermigrate` wheel. Do not
++   create separately installed Taskledger/Releaseledger/Archledger migration
++   plugins.
++2. **No `src/` layer.** Python packages live directly under `ledgermigrate/`.
++3. **Dynamic versioning.** Keep `dynamic = ["version"]` and `setuptools_scm`.
++   Never hand-edit a package version constant.
++4. **No runtime product imports.** Production code in this repo must not import
++   `taskledger`, `releaseledger`, or `archledger`. After extraction those
++   packages must be removable from a migration environment. Tests/benchmarks
++   may execute historical/current binaries in subprocesses.
++5. **Ledgercore is the shared primitive boundary.** Reuse stable Ledgercore
++   manifest, path, transaction, fingerprint, and atomic-I/O APIs where suitable.
++   Do not copy generic Ledgercore functionality into every provider.
++6. **No automatic guessing.** If historical ownership or identity is ambiguous,
++   produce a blocker plus an explicit reviewed-attribution input. Never select a
++   candidate merely because it sorts first or is newest.
++7. **Plan before apply.** Every mutating migration must have deterministic
++   inspection, a content-bound plan ID, stale-plan rejection, backup policy,
++   apply, and post-apply verification.
++8. **Preserve evidence.** Do not rewrite historical event bytes or discard old
++   records merely to make validation pass. When reinterpretation is required,
++   record provenance/attribution in a receipt or sidecar.
++9. **Idempotency is required.** Re-running inspect/plan/verify after success must
++   report current/up-to-date state. Re-running apply must be a no-op or a clear
++   already-applied result, not duplicate mutations.
++10. **Doctor is the release gate.** Provider-local checks are useful but do not
++    replace the current tool's doctor in historical benchmarks.
++
++## Repository map
++
++```text
++ledgermigrate/
++  cli.py                 # public CLI only
++  engine.py              # generic detect/plan/apply/verify orchestration
++  models.py              # stable data contracts
++  fingerprints.py        # content-bound source fingerprints
++  receipts.py            # migration receipt primitives
++  registry.py            # built-in provider registration
++  tools/
++    taskledger/
++      provider.py
++      migrations/        # ALL Taskledger historical transforms end here
++    releaseledger/
++      provider.py
++      migrations/        # ALL Releaseledger historical transforms end here
++    archledger/
++      provider.py
++      migrations/        # ALL Archledger historical transforms end here
++  benchmark/
++    runner.py             # git worktree + venv + scenario + migrate + doctor
++    recipes.py            # declarative version-range recipe loading
++benchmarks/
++  taskledger.toml
++  releaseledger.toml
++  archledger.toml
++skills/ledgermigrate/SKILL.md
++tests/
++```
++
++Keep tool-specific logic below `ledgermigrate/tools/<tool>/`. If generic engine
++code starts checking `if tool == "taskledger"`, stop and move that behavior
++into the provider.
++
++## Current canonical targets at bootstrap
++
++These constants were derived from the source snapshots used to create this MVP
++and must be updated only with tests when upstream canonical formats change:
++
++- Taskledger: storage layout **7**, record schema **1**, canonical config version
++  **3**.
++- Releaseledger: record schema **2**, canonical config version **2**, Ledgercore
++  project/mount layout **3**.
++- Archledger: source schema **4**, stable config version **12** (current runtime
++  also accepts canonical 11/12 during transition), Ledgercore project/mount
++  layout **3**.
++
++Do not infer that a product package version uniquely identifies an on-disk
++format. Detect the format from storage.
++
++## Required workflow for adding one migration version
++
++For every historical format transition, work in this order:
++
++### 1. Identify real producers
++
++Find the git tag(s) that actually produced the format. Read the historical
++source at those tags. Do not fabricate the source shape from memory or from the
++current parser.
++
++Record the version range in `benchmarks/<tool>.toml`. If CLI syntax changed,
++add a new recipe range rather than branching on versions in benchmark Python.
++
++### 2. Make the old release create the fixture
++
++Use the benchmark lab so the tagged release itself initializes the project and
++creates representative records. At minimum create one domain object, but prefer
++multiple states when the release supports them.
++
++For Taskledger, progressively cover:
++
++- initialized empty ledger;
++- one task;
++- multiple tasks;
++- task lifecycle state that existed in that release;
++- events/logs;
++- reservations/tombstones/deletions when supported;
++- snapshots/runtime state when supported;
++- multi-ledger/branch storage when supported.
++
++For Releaseledger, progressively cover:
++
++- initialized ledger;
++- release record;
++- at least one entry;
++- release-chain metadata/history;
++- audit/versioning metadata when supported.
++
++For Archledger, progressively cover:
++
++- initialized project;
++- canonical section/profile data;
++- at least one record;
++- source schema/config variants;
++- IDs/metadata/storage layouts that had dedicated migrations.
++
++Keep generated workspaces only for debugging. The authoritative regression is
++the recipe + historical tag, not a hand-maintained imitation fixture.
++
++### 3. Add a failing benchmark first
++
++Run:
++
++```bash
++ledgermigrate benchmark run --tool TOOL --repo ../TOOL \
++  --validator-repo ../TOOL --tag TAG --keep
++```
++
++The expected first failure should clearly identify an unsupported migration
++step. If fixture creation itself fails, fix the historical recipe before
++writing migration code.
++
++### 4. Port behavior, do not redesign it yet
++
++Locate the corresponding migration in the current source tool. Port the
++minimum behavior needed into `ledgermigrate/tools/<tool>/migrations/`.
++Remove product-package imports by extracting only the stable data parsing and
++mutation code required by the migration. Prefer small local data structures and
++Ledgercore primitives over copying the current product runtime wholesale.
++
++Preserve:
++
++- source-version detection;
++- blockers and error codes where useful;
++- backup semantics;
++- transaction/journal semantics;
++- content fingerprints;
++- plan IDs and stale-plan behavior;
++- recovery semantics;
++- attribution receipts;
++- postconditions.
++
++Do **not** preserve accidental coupling to the current product package.
++
++### 5. Register one explicit step
++
++A migration step must declare a stable ID, source format, target format,
++description, implementation status, and mutating function. Keep transitions
++small enough that a failed benchmark identifies a specific boundary.
++
++Example conceptual graph:
++
++```text
++legacy-A -> legacy-B -> canonical-N-1 -> canonical-N
++```
++
++The CLI may present this to the user as “historical -> current”, but internally
++the plan must list each exact step.
++
++### 6. Verify safety properties
++
++Add unit/integration tests for:
++
++- deterministic plan ID;
++- source fingerprint change => stale plan rejected;
++- no mutation during inspect/plan;
++- backup created before mutation;
++- interrupted apply is recoverable or explicitly non-started;
++- repeat apply is safe;
++- ambiguous attribution blocks;
++- reviewed attribution is exact and source-bound;
++- source bytes/evidence preservation where required;
++- target format detection after apply.
++
++### 7. Run the current doctor
++
++The historical benchmark is not green until the current tool's doctor succeeds.
++Use a validator environment installed from `--validator-repo`, never the old
++release's doctor.
++
++### 8. Add semantic assertions
++
++Doctor checks structural/current validity. Add benchmark assertions for facts
++that must survive migration: object counts, known titles/IDs, release entries,
++record bodies, event counts, or other stable meaning.
++
++### 9. Expand the tag range
++
++Run all tags that share the same persisted format. If a patch release changes
++storage or initialization behavior, split the recipe range and document why.
++
++## Benchmark policy
++
++### Local checkouts only by default
++
++The benchmark runner operates on a local git repository and uses `git worktree`
++to check out tags. It must not depend on network availability during the test.
++CI may prepare repositories beforehand.
++
++### Python compatibility
++
++Old tags may not install on the newest Python. Treat that as a benchmark
++infrastructure result, not a migration failure. Add an explicit per-version
++Python override/runner when needed; do not modify the historical source just to
++make it install.
++
++### Every release vs format representatives
++
++The runner must support every tag. Normal CI may test representative tags per
++persisted format for speed; scheduled/full CI should test all supported release
++tags. Never drop a tag silently. Unsupported historical releases need a
++machine-readable reason.
++
++### Readio/ttsforge-style pathological states
++
++If a state can be produced by a released version, reproduce it via the released
++version. If it cannot be produced naturally (partial write, interrupted
++migration, hand-corrupted legacy state), keep an explicit synthetic regression
++fixture/test and state why it is synthetic.
++
++## Ambiguous historical attribution
++
++When multiple modern identities can claim one legacy alias/event/snapshot:
++
++1. inspection must identify the exact source record (path plus event ID/line or
++   another stable selector);
++2. include candidate provenance;
++3. emit a reviewed-attribution template;
++4. require the reviewed decision to be bound to the exact source fingerprint;
++5. regenerate the migration plan after the decision;
++6. reject the previous plan ID;
++7. preserve the original historical bytes where possible;
++8. record the decision in the migration receipt.
++
++Global/sentinel records must be modeled explicitly. For example, Taskledger
++historically permits global events with `task_id = "*"`; such records must not
++be forced through task UUID attribution.
++
++## Source-tool integration contract
++
++After extraction, Taskledger/Releaseledger/Archledger doctors must **detect but
++never migrate** old formats. The preferred diagnostic shape is:
++
++```text
++CODE: <TOOL>_MIGRATION_REQUIRED
++Old storage format detected.
++Install/upgrade ledgermigrate and run:
++  ledgermigrate inspect --tool <tool>
++  ledgermigrate plan --tool <tool> --output /tmp/<tool>-migration.json
++  ledgermigrate apply --plan /tmp/<tool>-migration.json
++Then rerun:
++  <tool> doctor
++```
++
++Do not make the product tool depend on `ledgermigrate`; the message is a loose
++CLI contract. This avoids a dependency cycle and keeps normal installs small.
++
++Update each product's skill so an LLM follows that handoff instead of searching
++for removed `migrate` commands.
++
++## Removal gate for each source tool
++
++Migration code may be deleted from a source tool only when all are true:
++
++1. Every supported historical on-disk format has a `ledgermigrate` route.
++2. Historical benchmark coverage exists for every migration-producing release
++   family and full-tag runs show no unexplained failures.
++3. Current `doctor` succeeds after each supported migration.
++4. Existing special-case regression fixtures have moved or been recreated in
++   `ledgermigrate`.
++5. Migration documentation and skill instructions point to `ledgermigrate`.
++6. Product CLI migration commands are removed or replaced by a non-mutating
++   compatibility message for one deprecation release, as chosen by maintainers.
++7. Product runtime contains no historical mutation code.
++8. A clean current-format project still works with `ledgermigrate` absent.
++
++## Existing migration inventory to port
++
++The source snapshots used for this MVP contain approximately:
++
++- Taskledger: ~11.5k lines across layout/storage/task-directory migration code.
++  Important clusters include `migrations/layout6_to_layout7.py`, the
++  `layout6_*` helpers, `storage/task_directory_migration.py`,
++  `storage/migrations.py`, storage-layout planning/apply modules, and recovery
++  attribution/history helpers.
++- Releaseledger: ~7.4k lines centered on `releaseledger/migration.py` plus
++  `commands/migrate.py`, with dependencies on storage config/paths/locking,
++  Ledgercore binding, and storage health.
++- Archledger: ~3.8k migration-focused lines across `archledger/migrations/`,
++  project/storage/identity/metadata migration modules, with dependencies on
++  config parsing/rendering, IDs, project manifests, source-state, and
++  Ledgercore binding.
++
++`docs/PORTING.md` contains the concrete source-to-destination map.
++
++## Commands agents should run frequently
++
++```bash
++python -m pytest -q
++python -m ruff check .
++python -m mypy ledgermigrate
++python -m compileall -q ledgermigrate
++ledgermigrate providers
++ledgermigrate inspect --tool taskledger --project FIXTURE
++ledgermigrate plan --tool taskledger --project FIXTURE
++```
++
++For benchmark work:
++
++```bash
++ledgermigrate benchmark tags --tool taskledger --repo ../taskledger
++ledgermigrate benchmark all --tool taskledger --repo ../taskledger --validator-repo ../taskledger
++ledgermigrate benchmark run --tool taskledger --repo ../taskledger \
++  --validator-repo ../taskledger --tag TAG --keep
++```
++
++## Definition of done for the project MVP -> v1 transition
++
++The first release suitable for deleting migration code from the three products
++must migrate all declared supported formats for Taskledger, Releaseledger and
++Archledger, pass current doctors, retain audited receipts/backups, and have a
++full historical tag benchmark report with no unexplained gap.
+diff --git a/BOOTSTRAP_NOTES.md b/BOOTSTRAP_NOTES.md
+new file mode 100644
+index 0000000..c6cfb7d
+--- /dev/null
++++ b/BOOTSTRAP_NOTES.md
+@@ -0,0 +1,23 @@
++# Bootstrap notes
++
++This archive was designed against reconstructed snapshots of Ledgercore,
++Taskledger, Releaseledger and Archledger.
++
++Important observed boundaries:
++
++- all three product projects already use VCS-derived dynamic versions with
++  `setuptools_scm`;
++- Taskledger's current `TASKLEDGER_STORAGE_LAYOUT_VERSION` is 7 and its doctor
++  still tells old layouts to run `taskledger migrate apply --backup`;
++- Releaseledger current record schema is 2 and config version is 2;
++- Archledger current source schema is 4 and rendered canonical config version is
++  12;
++- both Releaseledger and Archledger current canonical Ledgercore bindings use
++  layout version 3;
++- the current source migration footprint is large enough to justify extraction:
++  about 11.5k migration-focused lines in Taskledger, 7.4k in Releaseledger and
++  3.8k in Archledger (approximate counts from the supplied snapshots).
++
++The bootstrap provider graphs are intentionally incomplete. They are a work
++queue, not a claim that every historical format has already been modeled.
++Historical tag benchmarks must refine the graph before v1.
+diff --git a/README.md b/README.md
+index 1e10a8c..7e61468 100644
+--- a/README.md
++++ b/README.md
+@@ -1 +1,98 @@
+-# ledgermigrate
+\ No newline at end of file
++# ledgermigrate
++
++`ledgermigrate` is the standalone migration boundary for Ledgerwerk projects.
++It is intended to become the **only package that contains historical migration
++code** for Taskledger, Releaseledger and Archledger.
++
++The current ledger tools should eventually do only two things when they see an
++old on-disk format:
++
++1. report that migration is required;
++2. tell the operator/agent to install or upgrade `ledgermigrate` and run it.
++
++They must not mutate old storage themselves.
++
++## MVP scope
++
++This bootstrap repository provides:
++
++- one installable distribution and one CLI: `ledgermigrate`;
++- no `src/` directory;
++- VCS-derived dynamic versioning via `setuptools_scm`;
++- built-in providers for `taskledger`, `releaseledger`, and `archledger`;
++- format detection without importing those three packages;
++- deterministic `inspect` and `plan` output;
++- source fingerprints and stale-plan rejection primitives;
++- a provider/step API for porting historical migrations into this repository;
++- a benchmark lab that checks out real historical tags in local git worktrees,
++  lets the old binary create data, migrates with current `ledgermigrate`, and
++  validates with the current ledger tool's `doctor` command;
++- `skills/ledgermigrate/SKILL.md` for LLM operators;
++- `AGENTS.md` for coding agents adding migration versions and benchmarks.
++
++The MVP intentionally marks historical mutation steps as `unimplemented`. That
++is safer than importing migration code from installed Taskledger,
++Releaseledger, or Archledger and preserves the removal goal. Port each existing
++migration into the matching `ledgermigrate/tools/<tool>/migrations/` module,
++make its historical benchmark pass, and only then delete the source-tool code.
++
++## Install
++
++```bash
++python -m pip install -e ".[dev]"
++ledgermigrate --help
++```
++
++Dynamic versions are derived from git tags. The source archive has a
++`0.0.0` fallback only so a bootstrap zip can still be installed before it is
++committed to a git repository.
++
++## Normal operator flow
++
++```bash
++ledgermigrate inspect --tool taskledger --project /path/to/project
++ledgermigrate plan --tool taskledger --project /path/to/project --output /tmp/plan.json
++ledgermigrate apply --plan /tmp/plan.json
++ledgermigrate verify --tool taskledger --project /path/to/project
++```
++
++`apply` refuses an unimplemented step and refuses a stale plan whose source
++fingerprint no longer matches the project.
++
++## Benchmark flow
++
++The benchmark uses **local repositories**, not network clones. The old release
++is installed from a detached git worktree and is the software that creates the
++historical fixture.
++
++```bash
++ledgermigrate benchmark tags --tool taskledger --repo ../taskledger
++ledgermigrate benchmark all --tool taskledger --repo ../taskledger --validator-repo ../taskledger
++
++ledgermigrate benchmark run \
++  --tool taskledger \
++  --repo ../taskledger \
++  --validator-repo ../taskledger \
++  --tag v0.8.0 \
++  --keep
++```
++
++A benchmark case is successful only when:
++
++1. the tagged historical tool installs;
++2. its configured scenario creates a real project;
++3. current `ledgermigrate` reaches the current canonical format;
++4. the current tool's `doctor` exits successfully;
++5. optional semantic assertions pass.
++
++Recipes live in `benchmarks/<tool>.toml`. Version-specific command changes are
++encoded there rather than hidden in Python conditionals.
++
++## Target ownership boundary
++
++Runtime imports from `taskledger`, `releaseledger`, or `archledger` are
++forbidden. `ledgermigrate` may depend on Ledgercore because Ledgercore is the
++shared storage primitive layer, but migrations for the three product ledgers
++must live in this repository.
++
++See `docs/ARCHITECTURE.md`, `docs/PORTING.md`, and `docs/REMOVAL_GATE.md`.
+diff --git a/benchmarks/archledger.toml b/benchmarks/archledger.toml
+new file mode 100644
+index 0000000..90894e8
+--- /dev/null
++++ b/benchmarks/archledger.toml
+@@ -0,0 +1,8 @@
++[[recipe]]
++name = "modern-record-create"
++versions = ">=0.6,<1"
++commands = [
++  ["archledger", "init", "--source-format", "markdown"],
++  ["archledger", "record", "create", "concept", "Migration benchmark record", "--section", "cross_cutting_concepts"],
++]
++assertions = []
+diff --git a/benchmarks/releaseledger.toml b/benchmarks/releaseledger.toml
+new file mode 100644
+index 0000000..346a98b
+--- /dev/null
++++ b/benchmarks/releaseledger.toml
+@@ -0,0 +1,9 @@
++[[recipe]]
++name = "modern-release-create"
++versions = ">=0.5,<1"
++commands = [
++  ["releaseledger", "init"],
++  ["releaseledger", "release", "create", "9.9.9", "--title", "Migration benchmark"],
++  ["releaseledger", "entry", "add", "9.9.9", "--kind", "changed", "--summary", "Benchmark entry"],
++]
++assertions = []
+diff --git a/benchmarks/taskledger.toml b/benchmarks/taskledger.toml
+new file mode 100644
+index 0000000..0838bfe
+--- /dev/null
++++ b/benchmarks/taskledger.toml
+@@ -0,0 +1,14 @@
++# Add one exact, non-overlapping recipe for every supported historical tag.
++# The tagged Taskledger binary itself must create the source data.
++
++[[recipe]]
++name = "modern-task-create"
++versions = ">=0.8,<0.9"
++commands = [
++  ["taskledger", "init"],
++  ["taskledger", "task", "create", "Migration benchmark task", "--slug", "migration-benchmark"],
++]
++assertions = []
++
++# Intentionally no catch-all recipe. Missing version coverage must fail loudly so
++# an agent investigates the historical CLI instead of guessing.
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+new file mode 100644
+index 0000000..01a6c9f
+--- /dev/null
++++ b/docs/ARCHITECTURE.md
+@@ -0,0 +1,52 @@
++# Architecture
++
++## Boundary
++
++`ledgermigrate` is a standalone compatibility product. The three ledger tools
++own only their **current** schema and doctor. `ledgermigrate` owns knowledge of
++historical formats and the transformations that reach current schemas.
++
++```text
++historical project
++      |
++      v
++ledgermigrate provider
++  detect -> plan -> backup -> apply steps -> local verify -> receipt
++      |
++      v
++current canonical project
++      |
++      v
++current TOOL doctor
++```
++
++The product doctor is outside the migration engine on purpose: migration must
++produce data accepted by the current product, not by a copied validator frozen
++inside the migration package.
++
++## One wheel, built-in providers
++
++Providers are Python subpackages inside `ledgermigrate/tools/`. There is no
++entry-point plugin ecosystem and no second distribution to install.
++
++## Migration graph
++
++A provider exposes exact format IDs and explicit directed steps. Planning finds
++a deterministic route from detected source format to the provider's current
++format. The plan includes every step and is hashed with its source fingerprint.
++
++A migration implementation should be small and format-specific. Shared
++transaction/fingerprint/receipt behavior belongs in the engine.
++
++## Dynamic versioning
++
++The package uses `setuptools_scm` and git tags. `_version.py` is generated, not
++maintained. A `0.0.0` fallback exists only so this bootstrap zip installs before
++its first git commit.
++
++## Data ownership
++
++The engine may create `.ledgermigrate/` for migration-only backups and receipts
++while the MVP evolves. Before v1, decide whether finalized receipts should be
++promoted into Ledgercore's canonical `.ledger/migrations/` receipt model. Do not
++silently mix incompatible receipt schemas.
+diff --git a/docs/Makefile b/docs/Makefile
+new file mode 100644
+index 0000000..3edab48
+--- /dev/null
++++ b/docs/Makefile
+@@ -0,0 +1,33 @@
++# Minimal makefile for Sphinx documentation
++#
++
++# You can set these variables from the command line, and also
++# from the environment for the first two.
++SPHINXOPTS    ?=
++SPHINXBUILD  ?= sphinx-build
++SOURCEDIR    = .
++BUILDDIR     = _build
++
++# Put it first so that "make" without argument is like "make help".
++help:
++	@$(SPHINXBUILD) -M help "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
++
++.PHONY: help Makefile
++
++# Catch-all target: route all unknown targets to Sphinx using the new
++# "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).
++%: Makefile
++	@$(SPHINXBUILD) -M $@ "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
++
++# Custom targets
++install:
++	pip install -r requirements.txt
++	pip install -e ..
++
++clean:
++	rm -rf $(BUILDDIR)/*
++
++livehtml:
++	sphinx-autobuild . $(BUILDDIR)/html
++
++.PHONY: install clean livehtml
+diff --git a/docs/PORTING.md b/docs/PORTING.md
+new file mode 100644
+index 0000000..c616c5f
+--- /dev/null
++++ b/docs/PORTING.md
+@@ -0,0 +1,110 @@
++# Porting existing migrations
++
++This MVP was prepared from current source snapshots of Ledgercore, Taskledger,
++Releaseledger, and Archledger. The objective is behavior-preserving extraction,
++followed by deletion of migration code from the product repositories.
++
++## Taskledger
++
++Current canonical target in the inspected snapshot:
++
++- storage layout: 7
++- record schema: 1
++- config version: 3
++
++Primary source migration files to move/replace:
++
++```text
++taskledger/cli_migrate.py
++taskledger/migrations/hooks.py
++taskledger/migrations/layout6_attribution.py
++taskledger/migrations/layout6_branch_layout.py
++taskledger/migrations/layout6_identity_resolution.py
++taskledger/migrations/layout6_mount_topology.py
++taskledger/migrations/layout6_root_overlay.py
++taskledger/migrations/layout6_secondary_merge.py
++taskledger/migrations/layout6_to_layout7.py
++taskledger/migrations/legacy_project_context.py
++taskledger/services/storage_migration.py
++taskledger/storage/layout_migration.py
++taskledger/storage/layout_migration_apply.py
++taskledger/storage/layout_migration_common.py
++taskledger/storage/layout_migration_inspection.py
++taskledger/storage/migration_quiescence.py
++taskledger/storage/migrations.py
++taskledger/storage/task_directory_migration.py
++```
++
++Important non-migration dependencies that must be reduced to portable parsing
++or replaced with Ledgercore/generic equivalents include task identity, event
++identity history/maps, mixed-layout journals, project binding/config/context,
++front matter, events, locks, storage metadata, task-directory provenance, and
++recovery transactions.
++
++Port order recommended by risk:
++
++1. layout 6 -> 7, including the reviewed-attribution fix and correct global
++   `task_id="*"` event semantics;
++2. layout 5 -> 6 UUID task-directory migration and completed-receipt recovery;
++3. layout 4 -> 5/internal canonical migrations;
++4. older project/config/storage migrations.
++
++## Releaseledger
++
++Current inspected targets:
++
++- record schema: 2
++- config version: 2
++- Ledgercore mount layout: 3
++
++Migration code is concentrated in:
++
++```text
++releaseledger/migration.py
++releaseledger/commands/migrate.py
++```
++
++Its main non-migration dependencies are storage config, storage paths, locking,
++storage store/health, errors, and the Ledgercore backend. Extract storage-format
++parsing and mutation behavior; do not depend on current Releaseledger services
++at ledgermigrate runtime.
++
++## Archledger
++
++Current inspected targets:
++
++- source schema: 4
++- config version: 12
++- Ledgercore mount layout: 3
++
++Primary migration files:
++
++```text
++archledger/migration.py
++archledger/metadata_migration.py
++archledger/identity_migration.py
++archledger/project_migration.py
++archledger/storage_migration.py
++archledger/migrations/domain_helpers.py
++archledger/migrations/identity_ledgercore.py
++archledger/migrations/metadata_versioned.py
++archledger/migrations/models.py
++archledger/migrations/plan_io.py
++archledger/migrations/project_layout.py
++archledger/migrations/receipts.py
++archledger/migrations/registry.py
++archledger/migrations/status.py
++archledger/migrations/storage_layout.py
++```
++
++Do not collapse metadata, identity, project-layout and storage-layout transitions
++into one opaque operation. Replace the bootstrap umbrella step with exact edges
++as historical benchmark tags establish producer formats.
++
++## Porting rule
++
++Do not `cp` a whole product package into `ledgermigrate`. Start from the
++migration entry point, identify the minimum historical data structures and I/O
++primitives it needs, and make those portable. The end state must still work if
++`taskledger`, `releaseledger`, and `archledger` are absent from the migration
++Python environment.
+diff --git a/docs/PRODUCT_INTEGRATION.md b/docs/PRODUCT_INTEGRATION.md
+new file mode 100644
+index 0000000..0b9a50d
+--- /dev/null
++++ b/docs/PRODUCT_INTEGRATION.md
+@@ -0,0 +1,49 @@
++# Product integration after migration extraction
++
++The product tools should not depend on `ledgermigrate`. Their doctor/startup
++code only needs a stable migration-required diagnostic.
++
++## Taskledger
++
++The inspected doctor currently tells users with an old storage layout to run:
++
++```text
++taskledger migrate apply --backup
++```
++
++Change that diagnostic after ledgermigrate supports the affected layouts to:
++
++```text
++TASKLEDGER_MIGRATION_REQUIRED
++Storage layout N requires migration to 7.
++Install or upgrade ledgermigrate, then run:
++  ledgermigrate inspect --tool taskledger
++  ledgermigrate plan --tool taskledger --output /tmp/taskledger-migration.json
++  ledgermigrate apply --plan /tmp/taskledger-migration.json
++Then rerun:
++  taskledger doctor
++```
++
++Remove the mutating `taskledger migrate ...` implementation only after the
++removal gate passes.
++
++## Releaseledger
++
++Releaseledger currently rejects unsupported config versions while retaining a
++large internal migration module. After extraction, old config/storage detection
++should return `RELEASELEDGER_MIGRATION_REQUIRED` with the equivalent
++`ledgermigrate` commands. Current-format repair operations that are not
++historical migrations may remain in Releaseledger.
++
++## Archledger
++
++Archledger currently owns project-layout, storage, identity, metadata and source
++schema migrations. After extraction, `archledger doctor` and project-context
++loading should distinguish "migration required" from "corrupt current format"
++and direct migration-required cases to `ledgermigrate`.
++
++## Skills
++
++Update each product skill with the same rule: when migration-required is
++reported, do not search for an internal migrate command; invoke the
++`ledgermigrate` workflow and rerun the product doctor.
+diff --git a/docs/REMOVAL_GATE.md b/docs/REMOVAL_GATE.md
+new file mode 100644
+index 0000000..6678f90
+--- /dev/null
++++ b/docs/REMOVAL_GATE.md
+@@ -0,0 +1,22 @@
++# Migration code removal gate
++
++Do not remove historical migration code from Taskledger, Releaseledger or
++Archledger merely because an equivalent function exists here.
++
++For each product, removal requires:
++
++- supported-format inventory with no unexplained historical gap;
++- benchmark recipe coverage for every release family that produced each format;
++- representative-tag CI green;
++- all-supported-tag scheduled benchmark green;
++- all special-case migration regression tests moved/recreated here;
++- current doctor green after every benchmark migration;
++- tested stale-plan, backup, receipt, retry/recovery and ambiguity behavior;
++- product doctor has a non-mutating `*_MIGRATION_REQUIRED` handoff;
++- product skill/documentation points to `ledgermigrate`;
++- no runtime import from product package exists in `ledgermigrate`;
++- current-format product use does not require `ledgermigrate` to be installed.
++
++When the gate passes, delete migration commands/modules and their product-local
++historical tests in one focused release. Keep tests for migration-required
++detection and the handoff message in the product repository.
+diff --git a/docs/conf.py b/docs/conf.py
+new file mode 100644
+index 0000000..8e950f0
+--- /dev/null
++++ b/docs/conf.py
+@@ -0,0 +1,72 @@
++import os
++import sys
++from importlib import metadata
++
++sys.path.insert(0, os.path.abspath(".."))
++
++project = "ledgermigrate"
++copyright = "2026, Taskledger Contributors"
++author = "LedgerMigrate Contributors"
++
++try:
++    release = metadata.version("ledgermigrate")
++except metadata.PackageNotFoundError:
++    try:
++        from ledgermigrate._version import __version__ as release
++    except ImportError:
++        release = "0.1.0"
++
++version = ".".join(release.split(".")[:2])
++
++extensions = [
++    "myst_parser",
++    "sphinx.ext.autodoc",
++    "sphinx.ext.viewcode",
++    "sphinx.ext.napoleon",
++    "sphinx.ext.intersphinx",
++    "sphinx.ext.todo",
++    "sphinx.ext.coverage",
++]
++
++source_suffix = {
++    ".md": "markdown",
++}
++
++root_doc = "index"
++
++myst_enable_extensions = [
++    "colon_fence",
++]
++
++myst_heading_anchors = 3
++
++templates_path = ["_templates"]
++exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
++
++html_theme = "sphinx_rtd_theme"
++
++autodoc_default_options = {
++    "members": True,
++    "member-order": "bysource",
++    "special-members": "__init__",
++    "undoc-members": True,
++    "exclude-members": "__weakref__",
++}
++
++napoleon_google_docstring = True
++napoleon_numpy_docstring = True
++napoleon_include_init_with_doc = False
++napoleon_include_private_with_doc = False
++napoleon_include_special_with_doc = True
++napoleon_use_admonition_for_examples = False
++napoleon_use_admonition_for_notes = False
++napoleon_use_admonition_for_references = False
++napoleon_use_ivar = False
++napoleon_use_param = True
++napoleon_use_rtype = True
++
++intersphinx_mapping = {
++    "python": ("https://docs.python.org/3/", None),
++}
++
++todo_include_todos = True
+diff --git a/docs/requirements.txt b/docs/requirements.txt
+new file mode 100644
+index 0000000..b9c5239
+--- /dev/null
++++ b/docs/requirements.txt
+@@ -0,0 +1,4 @@
++sphinx>=7.0.0
++sphinx-rtd-theme>=1.3.0
++sphinx-autodoc-typehints>=1.24.0
++myst-parser>=2.0.0
+diff --git a/ledgermigrate/__init__.py b/ledgermigrate/__init__.py
+new file mode 100644
+index 0000000..ef24cef
+--- /dev/null
++++ b/ledgermigrate/__init__.py
+@@ -0,0 +1,13 @@
++from __future__ import annotations
++
++try:
++    from ._version import __version__
++except ImportError:  # source archive before setuptools_scm generates the module
++    try:
++        from importlib.metadata import version
++
++        __version__ = version("ledgermigrate")
++    except Exception:  # pragma: no cover - bootstrap source tree
++        __version__ = "0.0.0"
++
++__all__ = ["__version__"]
+diff --git a/ledgermigrate/__main__.py b/ledgermigrate/__main__.py
+new file mode 100644
+index 0000000..f0b54b9
+--- /dev/null
++++ b/ledgermigrate/__main__.py
+@@ -0,0 +1,4 @@
++from .launcher import main
++
++if __name__ == "__main__":
++    main()
+diff --git a/ledgermigrate/backup.py b/ledgermigrate/backup.py
+new file mode 100644
+index 0000000..1c20a49
+--- /dev/null
++++ b/ledgermigrate/backup.py
+@@ -0,0 +1,29 @@
++from __future__ import annotations
++
++import shutil
++from pathlib import Path
++
++from .errors import ApplyError
++
++
++def create_backup(project_root: Path, plan_id: str, paths: tuple[Path, ...]) -> Path:
++    destination = project_root / ".ledgermigrate" / "backups" / plan_id
++    if destination.exists():
++        return destination
++    destination.mkdir(parents=True, exist_ok=False)
++    for source in paths:
++        if not source.exists() and not source.is_symlink():
++            continue
++        try:
++            relative = source.resolve().relative_to(project_root.resolve())
++        except ValueError as exc:
++            raise ApplyError(f"Cannot back up path outside project: {source}") from exc
++        target = destination / relative
++        target.parent.mkdir(parents=True, exist_ok=True)
++        if source.is_symlink():
++            target.symlink_to(source.readlink())
++        elif source.is_dir():
++            shutil.copytree(source, target, symlinks=True)
++        else:
++            shutil.copy2(source, target, follow_symlinks=False)
++    return destination
+diff --git a/ledgermigrate/benchmark/__init__.py b/ledgermigrate/benchmark/__init__.py
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/benchmark/git.py b/ledgermigrate/benchmark/git.py
+new file mode 100644
+index 0000000..9dc1c99
+--- /dev/null
++++ b/ledgermigrate/benchmark/git.py
+@@ -0,0 +1,36 @@
++from __future__ import annotations
++
++import subprocess
++from pathlib import Path
++
++
++def run_git(repo: Path, *args: str) -> str:
++    result = subprocess.run(
++        ["git", "-C", str(repo), *args],
++        check=True,
++        text=True,
++        capture_output=True,
++    )
++    return result.stdout.strip()
++
++
++def release_tags(repo: Path) -> tuple[str, ...]:
++    lines = run_git(repo, "tag", "--list", "v*", "--sort=version:refname").splitlines()
++    return tuple(line.strip() for line in lines if line.strip())
++
++
++def add_worktree(repo: Path, tag: str, destination: Path) -> None:
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    subprocess.run(
++        ["git", "-C", str(repo), "worktree", "add", "--detach", str(destination), tag],
++        check=True,
++    )
++
++
++def remove_worktree(repo: Path, destination: Path) -> None:
++    subprocess.run(
++        ["git", "-C", str(repo), "worktree", "remove", "--force", str(destination)],
++        check=False,
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
+diff --git a/ledgermigrate/benchmark/models.py b/ledgermigrate/benchmark/models.py
+new file mode 100644
+index 0000000..696e6b3
+--- /dev/null
++++ b/ledgermigrate/benchmark/models.py
+@@ -0,0 +1,21 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++
++@dataclass(frozen=True, slots=True)
++class Recipe:
++    name: str
++    specifier: str
++    commands: tuple[tuple[str, ...], ...]
++    assertions: tuple[str, ...] = ()
++
++
++@dataclass(frozen=True, slots=True)
++class BenchmarkResult:
++    tool: str
++    tag: str
++    status: str
++    workspace: str
++    message: str
++    log_path: str
+diff --git a/ledgermigrate/benchmark/recipes.py b/ledgermigrate/benchmark/recipes.py
+new file mode 100644
+index 0000000..c282cec
+--- /dev/null
++++ b/ledgermigrate/benchmark/recipes.py
+@@ -0,0 +1,51 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++import tomllib
++from packaging.specifiers import SpecifierSet
++from packaging.version import InvalidVersion, Version
++
++from .models import Recipe
++
++
++def normalized_version(tag: str) -> Version:
++    value = tag.removeprefix("v")
++    try:
++        return Version(value)
++    except InvalidVersion as exc:
++        raise ValueError(
++            f"Tag {tag!r} is not a PEP 440-compatible release tag."
++        ) from exc
++
++
++def load_recipes(path: Path) -> tuple[Recipe, ...]:
++    data = tomllib.loads(path.read_text(encoding="utf-8"))
++    rows = data.get("recipe", [])
++    recipes: list[Recipe] = []
++    for row in rows:
++        commands = tuple(
++            tuple(str(part) for part in command) for command in row["commands"]
++        )
++        recipes.append(
++            Recipe(
++                name=str(row["name"]),
++                specifier=str(row["versions"]),
++                commands=commands,
++                assertions=tuple(str(item) for item in row.get("assertions", [])),
++            )
++        )
++    return tuple(recipes)
++
++
++def choose_recipe(recipes: tuple[Recipe, ...], tag: str) -> Recipe:
++    version = normalized_version(tag)
++    matches = [
++        recipe for recipe in recipes if version in SpecifierSet(recipe.specifier)
++    ]
++    if len(matches) != 1:
++        raise ValueError(
++            f"Expected exactly one benchmark recipe for {tag}; matched "
++            f"{[item.name for item in matches]}."
++        )
++    return matches[0]
+diff --git a/ledgermigrate/benchmark/runner.py b/ledgermigrate/benchmark/runner.py
+new file mode 100644
+index 0000000..d742002
+--- /dev/null
++++ b/ledgermigrate/benchmark/runner.py
+@@ -0,0 +1,183 @@
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import subprocess
++import venv
++from collections.abc import Iterable
++from pathlib import Path
++
++from ..engine import apply_plan, build_plan
++from ..registry import get_provider
++from .git import add_worktree, remove_worktree
++from .models import BenchmarkResult, Recipe
++
++
++def _run(
++    command: Iterable[str],
++    *,
++    cwd: Path,
++    env: dict[str, str],
++    log,
++    check: bool = True,
++) -> subprocess.CompletedProcess[str]:
++    rendered = [str(part) for part in command]
++    log.write(f"$ {' '.join(rendered)}\n")
++    log.flush()
++    result = subprocess.run(
++        rendered,
++        cwd=cwd,
++        env=env,
++        text=True,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.STDOUT,
++    )
++    log.write(result.stdout)
++    log.write(f"[exit {result.returncode}]\n")
++    log.flush()
++    if check and result.returncode != 0:
++        raise RuntimeError(
++            f"Command failed ({result.returncode}): {' '.join(rendered)}"
++        )
++    return result
++
++
++def _venv_python(venv_root: Path) -> Path:
++    if os.name == "nt":
++        return venv_root / "Scripts" / "python.exe"
++    return venv_root / "bin" / "python"
++
++
++def _venv_bin(venv_root: Path) -> Path:
++    return _venv_python(venv_root).parent
++
++
++def _make_venv(path: Path) -> Path:
++    venv.EnvBuilder(with_pip=True, clear=True).create(path)
++    return _venv_python(path)
++
++
++def _assert_paths(workspace: Path, assertions: tuple[str, ...]) -> None:
++    for expression in assertions:
++        if expression.startswith("exists:"):
++            path = workspace / expression.removeprefix("exists:")
++            if not path.exists():
++                raise RuntimeError(
++                    f"Benchmark assertion failed: expected {path} to exist"
++                )
++        elif expression.startswith("contains:"):
++            _, rel, needle = expression.split(":", 2)
++            path = workspace / rel
++            if needle not in path.read_text(encoding="utf-8"):
++                raise RuntimeError(
++                    f"Benchmark assertion failed: {path} does not contain {needle!r}"
++                )
++        else:
++            raise RuntimeError(f"Unknown benchmark assertion: {expression}")
++
++
++def run_case(
++    *,
++    tool: str,
++    tag: str,
++    repo: Path,
++    validator_repo: Path,
++    recipe: Recipe,
++    work_root: Path,
++    keep: bool,
++    python_executable: str | None = None,
++) -> BenchmarkResult:
++    provider = get_provider(tool)
++    case_root = work_root / tool / tag.replace("/", "_")
++    source = case_root / "source"
++    workspace = case_root / "workspace"
++    old_venv = case_root / "old-venv"
++    current_venv = case_root / "validator-venv"
++    log_path = case_root / "benchmark.log"
++    if case_root.exists():
++        shutil.rmtree(case_root)
++    case_root.mkdir(parents=True)
++
++    try:
++        add_worktree(repo, tag, source)
++        workspace.mkdir()
++        with log_path.open("w", encoding="utf-8") as log:
++            old_python = _make_venv(old_venv)
++            _run(
++                [
++                    str(old_python),
++                    "-m",
++                    "pip",
++                    "install",
++                    "--disable-pip-version-check",
++                    str(source),
++                ],
++                cwd=case_root,
++                env=os.environ.copy(),
++                log=log,
++            )
++            old_env = os.environ.copy()
++            old_env["PATH"] = (
++                str(_venv_bin(old_venv)) + os.pathsep + old_env.get("PATH", "")
++            )
++            for command in recipe.commands:
++                _run(command, cwd=workspace, env=old_env, log=log)
++
++            detection_before = provider.detect(workspace)
++            log.write(
++                "detection_before="
++                + json.dumps(detection_before.to_dict(), sort_keys=True)
++                + "\n"
++            )
++            plan = build_plan(provider, workspace)
++            log.write("plan=" + json.dumps(plan.to_dict(), sort_keys=True) + "\n")
++            result = apply_plan(provider, plan)
++            log.write("apply=" + json.dumps(result.to_dict(), sort_keys=True) + "\n")
++
++            validator_python = _make_venv(current_venv)
++            _run(
++                [
++                    str(validator_python),
++                    "-m",
++                    "pip",
++                    "install",
++                    "--disable-pip-version-check",
++                    str(validator_repo.resolve()),
++                ],
++                cwd=case_root,
++                env=os.environ.copy(),
++                log=log,
++            )
++            validator_env = os.environ.copy()
++            validator_env["PATH"] = (
++                str(_venv_bin(current_venv))
++                + os.pathsep
++                + validator_env.get("PATH", "")
++            )
++            _run(provider.doctor_command, cwd=workspace, env=validator_env, log=log)
++            _assert_paths(workspace, recipe.assertions)
++        status = "passed"
++        message = "historical fixture migrated and current doctor passed"
++    except Exception as exc:
++        status = "failed"
++        message = str(exc)
++    finally:
++        remove_worktree(repo, source)
++        if not keep and status == "passed":
++            # Preserve the log outside the disposable case before cleanup.
++            final_log = work_root / tool / f"{tag.replace('/', '_')}.log"
++            final_log.parent.mkdir(parents=True, exist_ok=True)
++            if log_path.exists():
++                shutil.copy2(log_path, final_log)
++            shutil.rmtree(case_root, ignore_errors=True)
++            log_path = final_log
++
++    return BenchmarkResult(
++        tool=tool,
++        tag=tag,
++        status=status,
++        workspace=str(workspace),
++        message=message,
++        log_path=str(log_path),
++    )
+diff --git a/ledgermigrate/cli.py b/ledgermigrate/cli.py
+new file mode 100644
+index 0000000..cb713fd
+--- /dev/null
++++ b/ledgermigrate/cli.py
+@@ -0,0 +1,252 @@
++from __future__ import annotations
++
++import json
++from pathlib import Path
++
++import typer
++
++from . import __version__
++from .benchmark.git import release_tags
++from .benchmark.recipes import choose_recipe, load_recipes
++from .benchmark.runner import run_case
++from .engine import apply_plan, build_plan, inspect
++from .errors import LedgerMigrateError
++from .io import read_plan, write_json
++from .registry import get_provider, provider_names
++
++app = typer.Typer(
++    no_args_is_help=True, help="Migrate Ledgerwerk storage to current formats."
++)
++benchmark_app = typer.Typer(
++    no_args_is_help=True, help="Historical release migration benchmark lab."
++)
++app.add_typer(benchmark_app, name="benchmark")
++
++
++def _emit(value: object, as_json: bool) -> None:
++    if as_json:
++        typer.echo(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False))
++    else:
++        if isinstance(value, dict):
++            for key, item in value.items():
++                typer.echo(f"{key}: {item}")
++        else:
++            typer.echo(str(value))
++
++
++@app.callback()
++def root_callback(
++    version: bool = typer.Option(False, "--version", help="Print version and exit."),
++) -> None:
++    if version:
++        typer.echo(__version__)
++        raise typer.Exit(0)
++
++
++@app.command("providers")
++def providers_command(as_json: bool = typer.Option(False, "--json")) -> None:
++    rows = []
++    for name in provider_names():
++        provider = get_provider(name)
++        rows.append(
++            {
++                "tool": name,
++                "current_format": provider.current_format,
++                "doctor_command": list(provider.doctor_command),
++                "steps": [step.to_dict() for step in provider.steps()],
++            }
++        )
++    _emit({"providers": rows}, as_json)
++
++
++@app.command("inspect")
++def inspect_command(
++    tool: str = typer.Option(..., "--tool"),
++    project: Path = typer.Option(Path.cwd(), "--project"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        result = inspect(get_provider(tool), project)
++        _emit(result.to_dict(), as_json)
++    except (LedgerMigrateError, KeyError) as exc:
++        typer.echo(str(exc), err=True)
++        raise typer.Exit(2) from exc
++
++
++@app.command("plan")
++def plan_command(
++    tool: str = typer.Option(..., "--tool"),
++    project: Path = typer.Option(Path.cwd(), "--project"),
++    output: Path | None = typer.Option(None, "--output"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        plan = build_plan(get_provider(tool), project)
++        payload = plan.to_dict()
++        if output is not None:
++            write_json(output, payload)
++        _emit(payload, as_json)
++        if plan.blockers:
++            raise typer.Exit(3)
++    except LedgerMigrateError as exc:
++        typer.echo(f"{exc.code}: {exc}", err=True)
++        raise typer.Exit(2) from exc
++    except KeyError as exc:
++        typer.echo(str(exc), err=True)
++        raise typer.Exit(2) from exc
++
++
++@app.command("apply")
++def apply_command(
++    plan_path: Path = typer.Option(..., "--plan"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        plan = read_plan(plan_path)
++        provider = get_provider(plan.tool)
++        result = apply_plan(provider, plan)
++        _emit(result.to_dict(), as_json)
++    except LedgerMigrateError as exc:
++        typer.echo(f"{exc.code}: {exc}", err=True)
++        raise typer.Exit(2) from exc
++
++
++@app.command("verify")
++def verify_command(
++    tool: str = typer.Option(..., "--tool"),
++    project: Path = typer.Option(Path.cwd(), "--project"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        provider = get_provider(tool)
++        detection = provider.verify_local(project.resolve())
++        payload = detection.to_dict()
++        payload["doctor_command"] = list(provider.doctor_command)
++        _emit(payload, as_json)
++        if detection.status != "current":
++            raise typer.Exit(3)
++    except (LedgerMigrateError, KeyError) as exc:
++        typer.echo(str(exc), err=True)
++        raise typer.Exit(2) from exc
++
++
++@benchmark_app.command("tags")
++def benchmark_tags_command(
++    tool: str = typer.Option(..., "--tool"),
++    repo: Path = typer.Option(..., "--repo"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    get_provider(tool)
++    tags = release_tags(repo.resolve())
++    _emit({"tool": tool, "tags": list(tags)}, as_json)
++
++
++@benchmark_app.command("run")
++def benchmark_run_command(
++    tool: str = typer.Option(..., "--tool"),
++    repo: Path = typer.Option(..., "--repo"),
++    validator_repo: Path = typer.Option(..., "--validator-repo"),
++    tag: str = typer.Option(..., "--tag"),
++    recipes: Path | None = typer.Option(None, "--recipes"),
++    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),
++    keep: bool = typer.Option(False, "--keep"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        get_provider(tool)
++        recipe_file = recipes or Path("benchmarks") / f"{tool}.toml"
++        loaded = load_recipes(recipe_file)
++        recipe = choose_recipe(loaded, tag)
++        result = run_case(
++            tool=tool,
++            tag=tag,
++            repo=repo.resolve(),
++            validator_repo=validator_repo.resolve(),
++            recipe=recipe,
++            work_root=work_root.resolve(),
++            keep=keep,
++        )
++        _emit(
++            {
++                "tool": result.tool,
++                "tag": result.tag,
++                "status": result.status,
++                "workspace": result.workspace,
++                "message": result.message,
++                "log_path": result.log_path,
++            },
++            as_json,
++        )
++        if result.status != "passed":
++            raise typer.Exit(1)
++    except (LedgerMigrateError, KeyError, ValueError, OSError) as exc:
++        typer.echo(str(exc), err=True)
++        raise typer.Exit(2) from exc
++
++
++@benchmark_app.command("all")
++def benchmark_all_command(
++    tool: str = typer.Option(..., "--tool"),
++    repo: Path = typer.Option(..., "--repo"),
++    validator_repo: Path = typer.Option(..., "--validator-repo"),
++    recipes: Path | None = typer.Option(None, "--recipes"),
++    work_root: Path = typer.Option(Path(".ledgermigrate-bench"), "--work-root"),
++    keep: bool = typer.Option(False, "--keep"),
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    """Run every local v* release tag and report recipe/migration/doctor failures."""
++    try:
++        get_provider(tool)
++        recipe_file = recipes or Path("benchmarks") / f"{tool}.toml"
++        loaded = load_recipes(recipe_file)
++        tags = release_tags(repo.resolve())
++        rows: list[dict[str, object]] = []
++        failed = 0
++        for tag in tags:
++            try:
++                recipe = choose_recipe(loaded, tag)
++            except ValueError as exc:
++                failed += 1
++                rows.append(
++                    {
++                        "tool": tool,
++                        "tag": tag,
++                        "status": "missing_recipe",
++                        "message": str(exc),
++                        "log_path": None,
++                    }
++                )
++                continue
++            result = run_case(
++                tool=tool,
++                tag=tag,
++                repo=repo.resolve(),
++                validator_repo=validator_repo.resolve(),
++                recipe=recipe,
++                work_root=work_root.resolve(),
++                keep=keep,
++            )
++            if result.status != "passed":
++                failed += 1
++            rows.append(
++                {
++                    "tool": result.tool,
++                    "tag": result.tag,
++                    "status": result.status,
++                    "message": result.message,
++                    "log_path": result.log_path,
++                }
++            )
++        payload = {
++            "tool": tool,
++            "total": len(rows),
++            "passed": sum(1 for row in rows if row["status"] == "passed"),
++            "failed": failed,
++            "results": rows,
++        }
++        _emit(payload, as_json)
++        if failed:
++            raise typer.Exit(1)
++    except (LedgerMigrateError, KeyError, ValueError, OSError) as exc:
++        typer.echo(str(exc), err=True)
++        raise typer.Exit(2) from exc
+diff --git a/ledgermigrate/engine.py b/ledgermigrate/engine.py
+new file mode 100644
+index 0000000..7f295c4
+--- /dev/null
++++ b/ledgermigrate/engine.py
+@@ -0,0 +1,171 @@
++from __future__ import annotations
++
++import hashlib
++import json
++from pathlib import Path
++
++from .backup import create_backup
++from .errors import ApplyError, PlanError
++from .fingerprints import fingerprint_paths
++from .models import ApplyResult, Detection, MigrationContext, MigrationPlan, StepSpec
++from .provider import ToolProvider
++from .receipts import write_receipt
++
++
++def inspect(provider: ToolProvider, project_root: Path) -> Detection:
++    return provider.detect(project_root.resolve())
++
++
++def _route(provider: ToolProvider, source_format: str) -> tuple[StepSpec, ...]:
++    if source_format == provider.current_format:
++        return ()
++    by_source: dict[str, list[StepSpec]] = {}
++    for step in provider.steps():
++        by_source.setdefault(step.source_format, []).append(step)
++
++    # Deterministic breadth-first search. Multiple routes are allowed only if the
++    # shortest route is unique by exact step IDs.
++    queue: list[tuple[str, tuple[StepSpec, ...]]] = [(source_format, ())]
++    visited_depth: dict[str, int] = {source_format: 0}
++    winners: list[tuple[StepSpec, ...]] = []
++    shortest: int | None = None
++    while queue:
++        current, path = queue.pop(0)
++        if shortest is not None and len(path) >= shortest:
++            continue
++        for step in sorted(by_source.get(current, []), key=lambda item: item.step_id):
++            next_path = (*path, step)
++            if step.target_format == provider.current_format:
++                shortest = len(next_path) if shortest is None else shortest
++                if len(next_path) == shortest:
++                    winners.append(next_path)
++                continue
++            depth = len(next_path)
++            if visited_depth.get(step.target_format, depth + 1) < depth:
++                continue
++            visited_depth[step.target_format] = depth
++            queue.append((step.target_format, next_path))
++    if not winners:
++        raise PlanError(
++            f"No migration route for {provider.name}: {source_format} -> "
++            f"{provider.current_format}."
++        )
++    unique = {tuple(item.step_id for item in winner): winner for winner in winners}
++    if len(unique) != 1:
++        raise PlanError(
++            f"Ambiguous migration graph for {provider.name} from {source_format}: "
++            + ", ".join(" -> ".join(ids) for ids in sorted(unique))
++        )
++    return next(iter(unique.values()))
++
++
++def build_plan(provider: ToolProvider, project_root: Path) -> MigrationPlan:
++    detection = inspect(provider, project_root)
++    if detection.status == "not_found":
++        raise PlanError(f"No {provider.name} project found at {project_root}.")
++    if detection.status == "unsupported" or detection.format_id is None:
++        raise PlanError(
++            f"{provider.name} storage was detected but its format is not recognized: "
++            f"{detection.details}"
++        )
++    route = _route(provider, detection.format_id)
++    sources = provider.owned_source_paths(detection)
++    fingerprint = fingerprint_paths(project_root.resolve(), sources)
++    blockers = tuple(
++        {
++            "code": "LEDGERMIGRATE_STEP_UNIMPLEMENTED",
++            "step_id": step.step_id,
++            "message": f"Migration step {step.step_id} has not been ported yet.",
++        }
++        for step in route
++        if step.status != "implemented"
++    )
++    unsigned = {
++        "schema_version": 1,
++        "tool": provider.name,
++        "project_root": str(project_root.resolve()),
++        "source_format": detection.format_id,
++        "target_format": provider.current_format,
++        "source_fingerprint": fingerprint,
++        "steps": [step.to_dict() for step in route],
++        "blockers": list(blockers),
++    }
++    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"))
++    plan_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
++    return MigrationPlan(
++        schema_version=1,
++        tool=provider.name,
++        project_root=str(project_root.resolve()),
++        source_format=detection.format_id,
++        target_format=provider.current_format,
++        source_fingerprint=fingerprint,
++        steps=route,
++        plan_id=plan_id,
++        blockers=blockers,
++    )
++
++
++def apply_plan(provider: ToolProvider, plan: MigrationPlan) -> ApplyResult:
++    root = Path(plan.project_root).resolve()
++    if plan.tool != provider.name:
++        raise ApplyError(
++            f"Plan is for {plan.tool!r}, but provider {provider.name!r} was selected."
++        )
++    current = build_plan(provider, root)
++    if current.plan_id != plan.plan_id:
++        raise ApplyError(
++            "Migration plan is stale. Source state or migration graph changed; "
++            "regenerate the plan.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    if not plan.steps:
++        return ApplyResult(
++            tool=provider.name,
++            project_root=str(root),
++            plan_id=plan.plan_id,
++            status="up_to_date",
++            receipt_path=None,
++            backup_path=None,
++            steps=(),
++        )
++    unimplemented = [
++        step.step_id for step in plan.steps if step.status != "implemented"
++    ]
++    if unimplemented:
++        raise ApplyError(
++            "Migration cannot be applied because these steps are not implemented: "
++            + ", ".join(unimplemented),
++            code="LEDGERMIGRATE_STEP_UNIMPLEMENTED",
++        )
++
++    detection = provider.detect(root)
++    source_paths = provider.owned_source_paths(detection)
++    backup = create_backup(root, plan.plan_id, source_paths)
++    applied: list[str] = []
++    context = MigrationContext(root, plan, backup)
++    for step in plan.steps:
++        provider.apply_step(context, step)
++        applied.append(step.step_id)
++
++    verified = provider.verify_local(root)
++    if verified.status != "current":
++        raise ApplyError(
++            f"Post-migration verification did not reach {provider.current_format}: "
++            f"{verified.to_dict()}",
++            code="LEDGERMIGRATE_POST_VERIFY_FAILED",
++        )
++    receipt = write_receipt(
++        root,
++        plan,
++        backup_path=backup,
++        applied_steps=tuple(applied),
++    )
++    return ApplyResult(
++        tool=provider.name,
++        project_root=str(root),
++        plan_id=plan.plan_id,
++        status="applied",
++        receipt_path=str(receipt),
++        backup_path=str(backup),
++        steps=tuple(applied),
++    )
+diff --git a/ledgermigrate/errors.py b/ledgermigrate/errors.py
+new file mode 100644
+index 0000000..62ab55d
+--- /dev/null
++++ b/ledgermigrate/errors.py
+@@ -0,0 +1,19 @@
++from __future__ import annotations
++
++
++class LedgerMigrateError(RuntimeError):
++    def __init__(self, message: str, *, code: str = "LEDGERMIGRATE_ERROR") -> None:
++        super().__init__(message)
++        self.code = code
++
++
++class DetectionError(LedgerMigrateError):
++    pass
++
++
++class PlanError(LedgerMigrateError):
++    pass
++
++
++class ApplyError(LedgerMigrateError):
++    pass
+diff --git a/ledgermigrate/fingerprints.py b/ledgermigrate/fingerprints.py
+new file mode 100644
+index 0000000..6fe396a
+--- /dev/null
++++ b/ledgermigrate/fingerprints.py
+@@ -0,0 +1,61 @@
++from __future__ import annotations
++
++import hashlib
++import os
++import stat
++from collections.abc import Iterable
++from pathlib import Path
++
++from .errors import PlanError
++
++
++def _hash_one(digest: hashlib._Hash, root: Path, path: Path) -> None:
++    try:
++        info = path.lstat()
++    except OSError as exc:
++        raise PlanError(f"Unable to inspect migration source {path}: {exc}") from exc
++    rel = path.relative_to(root).as_posix() if path != root else "."
++    digest.update(rel.encode("utf-8"))
++    digest.update(b"\0")
++    digest.update(str(info.st_mode).encode("ascii"))
++    digest.update(b"\0")
++    if stat.S_ISLNK(info.st_mode):
++        digest.update(os.readlink(path).encode("utf-8"))
++    elif stat.S_ISREG(info.st_mode):
++        with path.open("rb") as handle:
++            while chunk := handle.read(1024 * 1024):
++                digest.update(chunk)
++    elif stat.S_ISDIR(info.st_mode):
++        return
++    else:
++        raise PlanError(f"Unsupported filesystem entry in migration source: {path}")
++
++
++def fingerprint_paths(project_root: Path, paths: Iterable[Path]) -> str:
++    root = project_root.resolve()
++    digest = hashlib.sha256()
++    normalized: set[Path] = set()
++    for raw in paths:
++        path = raw.resolve() if raw.exists() else raw.absolute()
++        try:
++            path.relative_to(root)
++        except ValueError as exc:
++            raise PlanError(
++                f"Migration source is outside project root: {path}"
++            ) from exc
++        normalized.add(path)
++
++    for path in sorted(normalized, key=lambda item: item.as_posix()):
++        digest.update(b"ROOT\0")
++        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
++        digest.update(b"\0")
++        if not path.exists() and not path.is_symlink():
++            digest.update(b"MISSING\0")
++            continue
++        if path.is_dir() and not path.is_symlink():
++            _hash_one(digest, root, path)
++            for child in sorted(path.rglob("*"), key=lambda item: item.as_posix()):
++                _hash_one(digest, root, child)
++        else:
++            _hash_one(digest, root, path)
++    return f"sha256:{digest.hexdigest()}"
+diff --git a/ledgermigrate/io.py b/ledgermigrate/io.py
+new file mode 100644
+index 0000000..4cd174e
+--- /dev/null
++++ b/ledgermigrate/io.py
+@@ -0,0 +1,29 @@
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++from .errors import PlanError
++from .models import MigrationPlan
++
++
++def write_json(path: Path, value: Any) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
++    temp = path.with_suffix(path.suffix + ".tmp")
++    temp.write_text(text, encoding="utf-8")
++    temp.replace(path)
++
++
++def read_plan(path: Path) -> MigrationPlan:
++    try:
++        value = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError) as exc:
++        raise PlanError(f"Unable to read migration plan {path}: {exc}") from exc
++    if not isinstance(value, dict):
++        raise PlanError("Migration plan root must be a JSON object.")
++    plan = MigrationPlan.from_dict(value)
++    if plan.schema_version != 1:
++        raise PlanError(f"Unsupported migration plan schema {plan.schema_version}.")
++    return plan
+diff --git a/ledgermigrate/launcher.py b/ledgermigrate/launcher.py
+new file mode 100644
+index 0000000..ca129fa
+--- /dev/null
++++ b/ledgermigrate/launcher.py
+@@ -0,0 +1,7 @@
++from __future__ import annotations
++
++from .cli import app
++
++
++def main() -> None:
++    app()
+diff --git a/ledgermigrate/models.py b/ledgermigrate/models.py
+new file mode 100644
+index 0000000..065b7e7
+--- /dev/null
++++ b/ledgermigrate/models.py
+@@ -0,0 +1,99 @@
++from __future__ import annotations
++
++from dataclasses import asdict, dataclass, field
++from pathlib import Path
++from typing import Any, Literal
++
++StepStatus = Literal["implemented", "unimplemented"]
++DetectionStatus = Literal["current", "migration_required", "not_found", "unsupported"]
++
++
++@dataclass(frozen=True, slots=True)
++class Detection:
++    tool: str
++    project_root: str
++    status: DetectionStatus
++    format_id: str | None
++    target_format_id: str
++    details: dict[str, Any] = field(default_factory=dict)
++    source_paths: tuple[str, ...] = ()
++
++    def to_dict(self) -> dict[str, Any]:
++        value = asdict(self)
++        value["source_paths"] = list(self.source_paths)
++        return value
++
++
++@dataclass(frozen=True, slots=True)
++class StepSpec:
++    step_id: str
++    source_format: str
++    target_format: str
++    description: str
++    status: StepStatus
++
++    def to_dict(self) -> dict[str, Any]:
++        return asdict(self)
++
++
++@dataclass(frozen=True, slots=True)
++class MigrationPlan:
++    schema_version: int
++    tool: str
++    project_root: str
++    source_format: str
++    target_format: str
++    source_fingerprint: str
++    steps: tuple[StepSpec, ...]
++    plan_id: str
++    blockers: tuple[dict[str, Any], ...] = ()
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "schema_version": self.schema_version,
++            "tool": self.tool,
++            "project_root": self.project_root,
++            "source_format": self.source_format,
++            "target_format": self.target_format,
++            "source_fingerprint": self.source_fingerprint,
++            "steps": [item.to_dict() for item in self.steps],
++            "plan_id": self.plan_id,
++            "blockers": list(self.blockers),
++        }
++
++    @classmethod
++    def from_dict(cls, value: dict[str, Any]) -> MigrationPlan:
++        return cls(
++            schema_version=int(value["schema_version"]),
++            tool=str(value["tool"]),
++            project_root=str(value["project_root"]),
++            source_format=str(value["source_format"]),
++            target_format=str(value["target_format"]),
++            source_fingerprint=str(value["source_fingerprint"]),
++            steps=tuple(StepSpec(**item) for item in value.get("steps", [])),
++            plan_id=str(value["plan_id"]),
++            blockers=tuple(value.get("blockers", [])),
++        )
++
++
++@dataclass(frozen=True, slots=True)
++class ApplyResult:
++    tool: str
++    project_root: str
++    plan_id: str
++    status: Literal["applied", "up_to_date"]
++    receipt_path: str | None
++    backup_path: str | None
++    steps: tuple[str, ...]
++
++    def to_dict(self) -> dict[str, Any]:
++        value = asdict(self)
++        value["steps"] = list(self.steps)
++        return value
++
++
++@dataclass(frozen=True, slots=True)
++class MigrationContext:
++    project_root: Path
++    plan: MigrationPlan
++    backup_root: Path
+diff --git a/ledgermigrate/provider.py b/ledgermigrate/provider.py
+new file mode 100644
+index 0000000..c9508ce
+--- /dev/null
++++ b/ledgermigrate/provider.py
+@@ -0,0 +1,35 @@
++from __future__ import annotations
++
++from abc import ABC, abstractmethod
++from collections.abc import Iterable
++from pathlib import Path
++
++from .models import Detection, MigrationContext, StepSpec
++
++
++class ToolProvider(ABC):
++    name: str
++    current_format: str
++    doctor_command: tuple[str, ...]
++
++    @abstractmethod
++    def detect(self, project_root: Path) -> Detection:
++        raise NotImplementedError
++
++    @abstractmethod
++    def steps(self) -> tuple[StepSpec, ...]:
++        raise NotImplementedError
++
++    def owned_source_paths(self, detection: Detection) -> tuple[Path, ...]:
++        return tuple(Path(item) for item in detection.source_paths)
++
++    def apply_step(self, context: MigrationContext, step: StepSpec) -> None:
++        raise NotImplementedError(
++            f"Migration step {step.step_id} is registered but has no implementation."
++        )
++
++    def verify_local(self, project_root: Path) -> Detection:
++        return self.detect(project_root)
++
++    def semantic_assertions(self, project_root: Path) -> Iterable[str]:
++        return ()
+diff --git a/ledgermigrate/py.typed b/ledgermigrate/py.typed
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/receipts.py b/ledgermigrate/receipts.py
+new file mode 100644
+index 0000000..78ccb87
+--- /dev/null
++++ b/ledgermigrate/receipts.py
+@@ -0,0 +1,42 @@
++from __future__ import annotations
++
++from datetime import datetime, timezone
++from pathlib import Path
++from uuid import uuid4
++
++import tomlkit
++
++from .models import MigrationPlan
++
++
++def utc_now() -> str:
++    return datetime.now(timezone.utc).isoformat()
++
++
++def receipt_dir(project_root: Path) -> Path:
++    return project_root / ".ledgermigrate" / "receipts"
++
++
++def write_receipt(
++    project_root: Path,
++    plan: MigrationPlan,
++    *,
++    backup_path: Path | None,
++    applied_steps: tuple[str, ...],
++) -> Path:
++    path = receipt_dir(project_root) / f"{uuid4()}.toml"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    document = tomlkit.document()
++    document.add("schema_version", 1)
++    document.add("tool", plan.tool)
++    document.add("plan_id", plan.plan_id)
++    document.add("source_format", plan.source_format)
++    document.add("target_format", plan.target_format)
++    document.add("source_fingerprint", plan.source_fingerprint)
++    document.add("applied_at", utc_now())
++    document.add("backup_path", "" if backup_path is None else str(backup_path))
++    document.add("steps", list(applied_steps))
++    temp = path.with_suffix(".tmp")
++    temp.write_text(tomlkit.dumps(document), encoding="utf-8")
++    temp.replace(path)
++    return path
+diff --git a/ledgermigrate/registry.py b/ledgermigrate/registry.py
+new file mode 100644
+index 0000000..7032a13
+--- /dev/null
++++ b/ledgermigrate/registry.py
+@@ -0,0 +1,25 @@
++from __future__ import annotations
++
++from .provider import ToolProvider
++from .tools.archledger.provider import ArchledgerProvider
++from .tools.releaseledger.provider import ReleaseledgerProvider
++from .tools.taskledger.provider import TaskledgerProvider
++
++_PROVIDERS: dict[str, ToolProvider] = {
++    "taskledger": TaskledgerProvider(),
++    "releaseledger": ReleaseledgerProvider(),
++    "archledger": ArchledgerProvider(),
++}
++
++
++def provider_names() -> tuple[str, ...]:
++    return tuple(sorted(_PROVIDERS))
++
++
++def get_provider(name: str) -> ToolProvider:
++    try:
++        return _PROVIDERS[name]
++    except KeyError as exc:
++        raise KeyError(
++            f"Unknown migration provider {name!r}; choose from {', '.join(provider_names())}."
++        ) from exc
+diff --git a/ledgermigrate/tools/__init__.py b/ledgermigrate/tools/__init__.py
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/tools/archledger/__init__.py b/ledgermigrate/tools/archledger/__init__.py
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/tools/archledger/migrations/__init__.py b/ledgermigrate/tools/archledger/migrations/__init__.py
+new file mode 100644
+index 0000000..491d257
+--- /dev/null
++++ b/ledgermigrate/tools/archledger/migrations/__init__.py
+@@ -0,0 +1,4 @@
++"""Archledger migration implementations.
++
++Port historical mutations here. Runtime imports from archledger are forbidden.
++"""
+diff --git a/ledgermigrate/tools/archledger/provider.py b/ledgermigrate/tools/archledger/provider.py
+new file mode 100644
+index 0000000..ef51fd0
+--- /dev/null
++++ b/ledgermigrate/tools/archledger/provider.py
+@@ -0,0 +1,100 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++from ...models import Detection, StepSpec
++from ...provider import ToolProvider
++from ..common import first_existing, read_toml
++
++
++class ArchledgerProvider(ToolProvider):
++    name = "archledger"
++    current_format = "archledger:config-12-layout-3-source-4"
++    doctor_command = ("archledger", "--json", "doctor")
++
++    def detect(self, project_root: Path) -> Detection:
++        root = project_root.resolve()
++        canonical = root / ".ledger" / "archledger" / "config.toml"
++        legacy = first_existing(root / ".archledger.toml", root / "archledger.toml")
++        config = canonical if canonical.exists() else legacy
++        if config is None:
++            return Detection(
++                self.name, str(root), "not_found", None, self.current_format
++            )
++        payload = read_toml(config)
++        if payload is None:
++            return Detection(
++                self.name,
++                str(root),
++                "unsupported",
++                None,
++                self.current_format,
++                {"reason": "invalid Archledger config", "path": str(config)},
++                (str(config),),
++            )
++        config_version = payload.get("config_version")
++        source = (
++            payload.get("source") if isinstance(payload.get("source"), dict) else {}
++        )
++        source_schema = (
++            source.get("schema_version") if isinstance(source, dict) else None
++        )
++        data_root = root / ".ledger" / "archledger" / "data"
++        marker = (
++            read_toml(data_root / ".ledger-project.toml")
++            if data_root.exists()
++            else None
++        )
++        layout_version = marker.get("layout_version") if marker else None
++        sources = [str(config)]
++        if data_root.exists():
++            sources.append(str(data_root))
++
++        if (
++            canonical.exists()
++            and config_version == 12
++            and source_schema == 4
++            and layout_version == 3
++        ):
++            return Detection(
++                self.name,
++                str(root),
++                "current",
++                self.current_format,
++                self.current_format,
++                {"config_version": 12, "source_schema_version": 4, "layout_version": 3},
++                tuple(sources),
++            )
++        if legacy is not None and not canonical.exists():
++            format_id = "archledger:legacy-project"
++        elif isinstance(config_version, int):
++            format_id = f"archledger:config-{config_version}"
++        else:
++            format_id = "archledger:legacy-project"
++        return Detection(
++            self.name,
++            str(root),
++            "migration_required",
++            format_id,
++            self.current_format,
++            {
++                "config_version": config_version,
++                "source_schema_version": source_schema,
++                "layout_version": layout_version,
++            },
++            tuple(sources),
++        )
++
++    def steps(self) -> tuple[StepSpec, ...]:
++        # Archledger has several orthogonal historical migrations (metadata,
++        # identity, project layout, storage layout). Start with an umbrella edge
++        # for pre-canonical projects; replace it with exact benchmark-proven edges.
++        return (
++            StepSpec(
++                "archledger-legacy-project-to-current",
++                "archledger:legacy-project",
++                self.current_format,
++                "Port project-layout, storage, identity and metadata migrations into ledgermigrate.",
++                "unimplemented",
++            ),
++        )
+diff --git a/ledgermigrate/tools/common.py b/ledgermigrate/tools/common.py
+new file mode 100644
+index 0000000..1985327
+--- /dev/null
++++ b/ledgermigrate/tools/common.py
+@@ -0,0 +1,27 @@
++from __future__ import annotations
++
++from pathlib import Path
++from typing import Any
++
++import tomllib
++import yaml
++
++
++def read_toml(path: Path) -> dict[str, Any] | None:
++    try:
++        value = tomllib.loads(path.read_text(encoding="utf-8"))
++    except (OSError, tomllib.TOMLDecodeError):
++        return None
++    return value if isinstance(value, dict) else None
++
++
++def read_yaml(path: Path) -> dict[str, Any] | None:
++    try:
++        value = yaml.safe_load(path.read_text(encoding="utf-8"))
++    except (OSError, yaml.YAMLError):
++        return None
++    return value if isinstance(value, dict) else None
++
++
++def first_existing(*paths: Path) -> Path | None:
++    return next((path for path in paths if path.exists()), None)
+diff --git a/ledgermigrate/tools/releaseledger/__init__.py b/ledgermigrate/tools/releaseledger/__init__.py
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/tools/releaseledger/migrations/__init__.py b/ledgermigrate/tools/releaseledger/migrations/__init__.py
+new file mode 100644
+index 0000000..d735d95
+--- /dev/null
++++ b/ledgermigrate/tools/releaseledger/migrations/__init__.py
+@@ -0,0 +1,4 @@
++"""Releaseledger migration implementations.
++
++Port historical mutations here. Runtime imports from releaseledger are forbidden.
++"""
+diff --git a/ledgermigrate/tools/releaseledger/provider.py b/ledgermigrate/tools/releaseledger/provider.py
+new file mode 100644
+index 0000000..bc735f4
+--- /dev/null
++++ b/ledgermigrate/tools/releaseledger/provider.py
+@@ -0,0 +1,104 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++from ...models import Detection, StepSpec
++from ...provider import ToolProvider
++from ..common import first_existing, read_toml
++
++
++class ReleaseledgerProvider(ToolProvider):
++    name = "releaseledger"
++    current_format = "releaseledger:config-2-layout-3-schema-2"
++    doctor_command = ("releaseledger", "--json", "doctor")
++
++    def detect(self, project_root: Path) -> Detection:
++        root = project_root.resolve()
++        canonical_config = root / ".ledger" / "releaseledger" / "config.toml"
++        legacy_config = first_existing(
++            root / ".releaseledger.toml",
++            root / "releaseledger.toml",
++        )
++        config = canonical_config if canonical_config.exists() else legacy_config
++        legacy_dir = root / ".releaseledger"
++        if config is None and not legacy_dir.exists():
++            return Detection(
++                self.name, str(root), "not_found", None, self.current_format
++            )
++
++        sources: list[str] = []
++        if config is not None:
++            sources.append(str(config))
++        if legacy_dir.exists():
++            sources.append(str(legacy_dir))
++        data_root = root / ".ledger" / "releaseledger" / "data"
++        if data_root.exists():
++            sources.append(str(data_root))
++
++        if canonical_config.exists():
++            payload = read_toml(canonical_config)
++            marker = (
++                read_toml(data_root / ".ledger-project.toml")
++                if data_root.exists()
++                else None
++            )
++            if payload is None:
++                return Detection(
++                    self.name,
++                    str(root),
++                    "unsupported",
++                    None,
++                    self.current_format,
++                    {"reason": "invalid canonical config"},
++                    tuple(sources),
++                )
++            config_version = payload.get("config_version")
++            layout_version = marker.get("layout_version") if marker else None
++            # Record schema is validated by current Releaseledger doctor; detection
++            # keeps the format boundary based on canonical config/mount layout.
++            if config_version == 2 and layout_version == 3:
++                return Detection(
++                    self.name,
++                    str(root),
++                    "current",
++                    self.current_format,
++                    self.current_format,
++                    {
++                        "config_version": 2,
++                        "layout_version": 3,
++                        "record_schema_version": 2,
++                    },
++                    tuple(sources),
++                )
++            return Detection(
++                self.name,
++                str(root),
++                "migration_required",
++                f"releaseledger:config-{config_version or 'unknown'}-layout-{layout_version or 'unknown'}",
++                self.current_format,
++                {"config_version": config_version, "layout_version": layout_version},
++                tuple(sources),
++            )
++
++        return Detection(
++            self.name,
++            str(root),
++            "migration_required",
++            "releaseledger:legacy-project",
++            self.current_format,
++            {"legacy_config": None if legacy_config is None else str(legacy_config)},
++            tuple(sources),
++        )
++
++    def steps(self) -> tuple[StepSpec, ...]:
++        return (
++            StepSpec(
++                "releaseledger-legacy-to-current",
++                "releaseledger:legacy-project",
++                self.current_format,
++                "Port Releaseledger legacy/canonical storage migration and reliability recovery.",
++                "unimplemented",
++            ),
++            # Keep wildcard-ish historical canonical variants explicit in provider
++            # code once benchmarks identify exact producer versions. Do not guess here.
++        )
+diff --git a/ledgermigrate/tools/taskledger/__init__.py b/ledgermigrate/tools/taskledger/__init__.py
+new file mode 100644
+index 0000000..473a0f4
+diff --git a/ledgermigrate/tools/taskledger/migrations/__init__.py b/ledgermigrate/tools/taskledger/migrations/__init__.py
+new file mode 100644
+index 0000000..31c4109
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/migrations/__init__.py
+@@ -0,0 +1,4 @@
++"""Taskledger migration implementations.
++
++Port historical mutations here. Runtime imports from taskledger are forbidden.
++"""
+diff --git a/ledgermigrate/tools/taskledger/provider.py b/ledgermigrate/tools/taskledger/provider.py
+new file mode 100644
+index 0000000..edfc1eb
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/provider.py
+@@ -0,0 +1,151 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++from ...models import Detection, StepSpec
++from ...provider import ToolProvider
++from ..common import first_existing, read_yaml
++
++
++class TaskledgerProvider(ToolProvider):
++    name = "taskledger"
++    current_format = "taskledger:layout-7"
++    doctor_command = ("taskledger", "--json", "doctor")
++
++    def detect(self, project_root: Path) -> Detection:
++        root = project_root.resolve()
++        candidates = (
++            root / ".ledger" / "taskledger" / "data" / "storage.yaml",
++            root / ".ledger" / "taskledger" / "storage.yaml",
++            root / ".taskledger" / "storage.yaml",
++        )
++        storage = first_existing(*candidates)
++        legacy_config = first_existing(
++            root / "taskledger.toml",
++            root / ".taskledger.toml",
++            root / ".taskledger" / "project.toml",
++        )
++        source_paths: list[str] = []
++        if storage is not None:
++            source_paths.append(str(storage.parent))
++            payload = read_yaml(storage)
++            if payload is None:
++                return Detection(
++                    self.name,
++                    str(root),
++                    "unsupported",
++                    None,
++                    self.current_format,
++                    {"reason": "invalid storage.yaml", "path": str(storage)},
++                    tuple(source_paths),
++                )
++            value = payload.get("storage_layout_version")
++            if isinstance(value, int) and not isinstance(value, bool):
++                format_id = f"taskledger:layout-{value}"
++                status = "current" if value == 7 else "migration_required"
++                return Detection(
++                    self.name,
++                    str(root),
++                    status,
++                    format_id,
++                    self.current_format,
++                    {
++                        "storage_layout_version": value,
++                        "record_schema_version": payload.get("record_schema_version"),
++                        "storage_meta": str(storage),
++                    },
++                    tuple(source_paths),
++                )
++            return Detection(
++                self.name,
++                str(root),
++                "unsupported",
++                None,
++                self.current_format,
++                {"reason": "storage layout version missing", "path": str(storage)},
++                tuple(source_paths),
++            )
++
++        if legacy_config is not None or (root / ".taskledger").is_dir():
++            source = (
++                root / ".taskledger"
++                if (root / ".taskledger").exists()
++                else legacy_config
++            )
++            assert source is not None
++            source_paths.append(str(source))
++            if legacy_config is not None:
++                source_paths.append(str(legacy_config))
++            return Detection(
++                self.name,
++                str(root),
++                "migration_required",
++                "taskledger:pre-storage-meta",
++                self.current_format,
++                {
++                    "legacy_config": None
++                    if legacy_config is None
++                    else str(legacy_config)
++                },
++                tuple(dict.fromkeys(source_paths)),
++            )
++
++        manifest = root / ".ledger" / "ledger.toml"
++        tool_config = root / ".ledger" / "taskledger" / "config.toml"
++        if manifest.exists() or tool_config.exists():
++            source_paths.extend(str(p) for p in (manifest, tool_config) if p.exists())
++            return Detection(
++                self.name,
++                str(root),
++                "unsupported",
++                None,
++                self.current_format,
++                {
++                    "reason": "Taskledger registration exists but storage metadata was not located"
++                },
++                tuple(source_paths),
++            )
++        return Detection(
++            self.name,
++            str(root),
++            "not_found",
++            None,
++            self.current_format,
++            {},
++            (),
++        )
++
++    def steps(self) -> tuple[StepSpec, ...]:
++        # These explicit boundaries are the first porting targets from the current
++        # Taskledger migration subsystem. Split/refine as historical benchmarks prove
++        # earlier layouts need additional exact transitions.
++        return (
++            StepSpec(
++                "taskledger-pre-meta-to-layout-4",
++                "taskledger:pre-storage-meta",
++                "taskledger:layout-4",
++                "Port legacy project/config/storage migration into canonical storage metadata.",
++                "unimplemented",
++            ),
++            StepSpec(
++                "taskledger-layout-4-to-5",
++                "taskledger:layout-4",
++                "taskledger:layout-5",
++                "Port canonical internal layout migration to layout 5.",
++                "unimplemented",
++            ),
++            StepSpec(
++                "taskledger-layout-5-to-6",
++                "taskledger:layout-5",
++                "taskledger:layout-6",
++                "Port UUID task-directory migration, receipts, recovery and attribution history.",
++                "unimplemented",
++            ),
++            StepSpec(
++                "taskledger-layout-6-to-7",
++                "taskledger:layout-6",
++                "taskledger:layout-7",
++                "Port final branch-scoped layout 6 to project layout 7 migration.",
++                "unimplemented",
++            ),
++        )
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..641bd99
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,82 @@
++[build-system]
++requires = ["setuptools>=69", "wheel", "setuptools_scm[toml]>=8.0"]
++build-backend = "setuptools.build_meta"
++
++[project]
++name = "ledgermigrate"
++dynamic = ["version"]
++description = "Standalone migration engine and historical benchmark lab for Ledgerwerk tools"
++readme = "README.md"
++requires-python = ">=3.11"
++license = "Apache-2.0"
++authors = [{name = "Ledgerwerk Contributors"}]
++keywords = ["migration", "ledger", "taskledger", "releaseledger", "archledger", "developer-tools"]
++dependencies = [
++  "typer>=0.12",
++  "click>=8.1",
++  "PyYAML>=6",
++  "packaging>=23",
++  "tomlkit>=0.13,<1",
++  "filelock>=3.16,<4",
++  "ledgercore>=0.6.1,<0.7.0",
++]
++classifiers = [
++  "Development Status :: 3 - Alpha",
++  "Environment :: Console",
++  "Intended Audience :: Developers",
++  "Programming Language :: Python :: 3",
++  "Programming Language :: Python :: 3.11",
++  "Programming Language :: Python :: 3.12",
++  "Programming Language :: Python :: 3.13",
++  "Topic :: Software Development",
++  "Topic :: Utilities",
++]
++
++[project.scripts]
++ledgermigrate = "ledgermigrate.launcher:main"
++
++[project.optional-dependencies]
++dev = [
++  "build",
++  "mypy",
++  "pytest",
++  "pytest-xdist",
++  "ruff",
++  "twine",
++  "types-PyYAML",
++]
++
++[project.urls]
++Homepage = "https://github.com/ledgerwerk/ledgermigrate"
++Repository = "https://github.com/ledgerwerk/ledgermigrate"
++Issues = "https://github.com/ledgerwerk/ledgermigrate/issues"
++
++[tool.setuptools.packages.find]
++where = ["."]
++include = ["ledgermigrate*"]
++
++[tool.setuptools.package-data]
++ledgermigrate = ["py.typed"]
++
++[tool.setuptools_scm]
++write_to = "ledgermigrate/_version.py"
++fallback_version = "0.0.0"
++
++[tool.pytest.ini_options]
++addopts = "--strict-markers --strict-config"
++testpaths = ["tests"]
++markers = [
++  "integration: multi-layer migration tests",
++  "benchmark: historical-version benchmark tests",
++  "subprocess: tests that spawn external commands",
++  "git: tests that use git worktrees/tags",
++  "slow: intentionally slow tests",
++]
++
++[tool.ruff]
++target-version = "py311"
++line-length = 88
++
++[tool.mypy]
++python_version = "3.11"
++strict = true
+diff --git a/skills/ledgermigrate/SKILL.md b/skills/ledgermigrate/SKILL.md
+new file mode 100644
+index 0000000..8f47a5e
+--- /dev/null
++++ b/skills/ledgermigrate/SKILL.md
+@@ -0,0 +1,95 @@
++# ledgermigrate skill
++
++Use this skill when a Ledgerwerk tool reports that its on-disk format is old,
++requires migration, or cannot be opened by the current Taskledger,
++Releaseledger, or Archledger.
++
++## Core rule
++
++Do not manually edit historical ledger files to make the current tool accept
++them. Do not ask the current product tool to migrate them. Migration ownership
++belongs to `ledgermigrate`.
++
++## Normal migration workflow
++
++1. Identify the owning tool from the diagnostic: `taskledger`, `releaseledger`,
++   or `archledger`.
++2. Inspect without mutation:
++
++   ```bash
++   ledgermigrate --json inspect --tool TOOL --project PROJECT
++   ```
++
++3. Generate a plan and save it:
++
++   ```bash
++   ledgermigrate --json plan --tool TOOL --project PROJECT \
++     --output /tmp/TOOL-migration-plan.json
++   ```
++
++4. Read every blocker. If the plan says a migration step is unimplemented, do
++   not improvise; report the exact step ID. If attribution is ambiguous, inspect
++   the candidate provenance and prepare the explicit reviewed mapping requested
++   by the migration.
++5. Apply only the exact reviewed plan:
++
++   ```bash
++   ledgermigrate --json apply --plan /tmp/TOOL-migration-plan.json
++   ```
++
++6. If apply reports a stale plan, regenerate the plan. Never bypass source
++   fingerprint checks.
++7. Verify the migration tool's view:
++
++   ```bash
++   ledgermigrate --json verify --tool TOOL --project PROJECT
++   ```
++
++8. Run the current owning tool's doctor. This is mandatory:
++
++   ```bash
++   taskledger --json doctor
++   releaseledger --json doctor
++   archledger --json doctor
++   ```
++
++   Run only the doctor matching the migrated ledger.
++
++## Safety rules
++
++- `inspect` and `plan` must be read-only with respect to ledger state.
++- Never delete migration backups or receipts while investigating a failure.
++- Never choose among ambiguous task/event/snapshot owners by ordering, timestamp
++  proximity, or intuition alone.
++- Preserve global/sentinel records according to the historical format. In
++  Taskledger, `task_id = "*"` can represent a global event and must not be forced
++  into a task UUID mapping.
++- If a migration is interrupted, inspect the receipt/journal/recovery state
++  before rerunning apply.
++- Keep source repositories and benchmark fixtures unmodified except through the
++  migration command being tested.
++
++## When working on ledgermigrate itself
++
++Read `AGENTS.md` first. Migration development is benchmark-first:
++
++1. checkout the real historical tag using the benchmark runner;
++2. let that binary create the data;
++3. observe the unsupported/failing migration;
++4. port the exact migration step into `ledgermigrate`;
++5. migrate;
++6. validate with the current product doctor;
++7. add semantic assertions;
++8. repeat for every relevant release family.
++
++Useful commands:
++
++```bash
++ledgermigrate providers
++ledgermigrate benchmark tags --tool taskledger --repo ../taskledger
++ledgermigrate benchmark run --tool taskledger --repo ../taskledger \
++  --validator-repo ../taskledger --tag TAG --keep
++```
++
++Do not add separately installed migration plugins. Taskledger, Releaseledger and
++Archledger migrations all ship in the `ledgermigrate` distribution.
+diff --git a/tests/test_detection.py b/tests/test_detection.py
+new file mode 100644
+index 0000000..6589f16
+--- /dev/null
++++ b/tests/test_detection.py
+@@ -0,0 +1,29 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++from ledgermigrate.tools.archledger.provider import ArchledgerProvider
++from ledgermigrate.tools.releaseledger.provider import ReleaseledgerProvider
++from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
++
++
++def test_taskledger_legacy_detection(tmp_path: Path) -> None:
++    (tmp_path / ".taskledger").mkdir()
++    result = TaskledgerProvider().detect(tmp_path)
++    assert result.status == "migration_required"
++    assert result.format_id == "taskledger:pre-storage-meta"
++
++
++def test_releaseledger_legacy_detection(tmp_path: Path) -> None:
++    (tmp_path / ".releaseledger.toml").write_text(
++        "config_version = 1\n", encoding="utf-8"
++    )
++    result = ReleaseledgerProvider().detect(tmp_path)
++    assert result.status == "migration_required"
++    assert result.format_id == "releaseledger:legacy-project"
++
++
++def test_archledger_legacy_detection(tmp_path: Path) -> None:
++    (tmp_path / ".archledger.toml").write_text("config_version = 7\n", encoding="utf-8")
++    result = ArchledgerProvider().detect(tmp_path)
++    assert result.status == "migration_required"
+diff --git a/tests/test_engine.py b/tests/test_engine.py
+new file mode 100644
+index 0000000..608b7d0
+--- /dev/null
++++ b/tests/test_engine.py
+@@ -0,0 +1,61 @@
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++import yaml
++
++from ledgermigrate.engine import apply_plan, build_plan
++from ledgermigrate.errors import ApplyError
++from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
++
++
++def _write_layout(root: Path, version: int) -> Path:
++    data = root / ".ledger" / "taskledger" / "data"
++    data.mkdir(parents=True)
++    path = data / "storage.yaml"
++    path.write_text(
++        yaml.safe_dump(
++            {
++                "storage_layout_version": version,
++                "record_schema_version": 1,
++                "created_with_taskledger": "fixture",
++                "created_at": "2026-01-01T00:00:00+00:00",
++            },
++            sort_keys=True,
++        ),
++        encoding="utf-8",
++    )
++    return path
++
++
++def test_current_layout_plan_is_noop(tmp_path: Path) -> None:
++    _write_layout(tmp_path, 7)
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, tmp_path)
++    assert plan.steps == ()
++    result = apply_plan(provider, plan)
++    assert result.status == "up_to_date"
++
++
++def test_layout6_plan_is_deterministic_and_blocked(tmp_path: Path) -> None:
++    _write_layout(tmp_path, 6)
++    provider = TaskledgerProvider()
++    first = build_plan(provider, tmp_path)
++    second = build_plan(provider, tmp_path)
++    assert first.plan_id == second.plan_id
++    assert [step.step_id for step in first.steps] == ["taskledger-layout-6-to-7"]
++    assert first.blockers
++    with pytest.raises(ApplyError) as captured:
++        apply_plan(provider, first)
++    assert captured.value.code == "LEDGERMIGRATE_STEP_UNIMPLEMENTED"
++
++
++def test_stale_plan_is_rejected(tmp_path: Path) -> None:
++    path = _write_layout(tmp_path, 6)
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, tmp_path)
++    path.write_text(path.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
++    with pytest.raises(ApplyError) as captured:
++        apply_plan(provider, plan)
++    assert captured.value.code == "LEDGERMIGRATE_STALE_PLAN"
+diff --git a/tests/test_no_product_runtime_imports.py b/tests/test_no_product_runtime_imports.py
+new file mode 100644
+index 0000000..bf1ab53
+--- /dev/null
++++ b/tests/test_no_product_runtime_imports.py
+@@ -0,0 +1,21 @@
++from __future__ import annotations
++
++import ast
++from pathlib import Path
++
++
++def test_runtime_does_not_import_product_packages() -> None:
++    root = Path(__file__).parents[1] / "ledgermigrate"
++    forbidden = {"taskledger", "releaseledger", "archledger"}
++    failures: list[str] = []
++    for path in root.rglob("*.py"):
++        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
++        for node in ast.walk(tree):
++            if isinstance(node, ast.Import):
++                for item in node.names:
++                    if item.name.split(".", 1)[0] in forbidden:
++                        failures.append(f"{path}: import {item.name}")
++            elif isinstance(node, ast.ImportFrom) and node.module:
++                if node.module.split(".", 1)[0] in forbidden:
++                    failures.append(f"{path}: from {node.module} import ...")
++    assert not failures, "\n".join(failures)

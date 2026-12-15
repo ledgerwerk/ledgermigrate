@@ -1,0 +1,375 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.1.0
+git_base_ref: d9139d89a58abb59d7e349578423a9462489134a9f19ff85d552e4b12ee38042
+git_base_sha: d9139d89a58abb59d7e349578423a9462489134a9f19ff85d552e4b12ee38042
+git_head_ref: 709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+git_head_sha: 709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+git_object_format: sha256
+include_merges: nontrivial
+entries:
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:9b10ab4efe1aa289cfe02125dceb70799d7a73a63524e77387b10b173984c1f3
+  paths:
+  - .github/workflows/codecov.yml
+  - .github/workflows/pre-commit.yml
+  - .github/workflows/python-publish.yml
+  - .github/workflows/tests.yml
+  - .gitignore
+  - .ledger/ledger.toml
+  - .ledger/taskledger/.ledger-project.toml
+  - .ledger/taskledger/config.toml
+  - .pre-commit-config.yaml
+  - .ruff.toml
+  - AGENTS.md
+  - BOOTSTRAP_NOTES.md
+  - README.md
+  - benchmarks/archledger.toml
+  - benchmarks/releaseledger.toml
+  - benchmarks/taskledger.toml
+  - docs/ARCHITECTURE.md
+  - docs/Makefile
+  - docs/PORTING.md
+  - docs/PRODUCT_INTEGRATION.md
+  - docs/REMOVAL_GATE.md
+  - docs/conf.py
+  - docs/requirements.txt
+  - ledgermigrate/__init__.py
+  - ledgermigrate/__main__.py
+  - ledgermigrate/backup.py
+  - ledgermigrate/benchmark/__init__.py
+  - ledgermigrate/benchmark/git.py
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/engine.py
+  - ledgermigrate/errors.py
+  - ledgermigrate/fingerprints.py
+  - ledgermigrate/io.py
+  - ledgermigrate/launcher.py
+  - ledgermigrate/models.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/py.typed
+  - ledgermigrate/receipts.py
+  - ledgermigrate/registry.py
+  - ledgermigrate/tools/__init__.py
+  - ledgermigrate/tools/archledger/__init__.py
+  - ledgermigrate/tools/archledger/migrations/__init__.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/common.py
+  - ledgermigrate/tools/releaseledger/__init__.py
+  - ledgermigrate/tools/releaseledger/migrations/__init__.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - ledgermigrate/tools/taskledger/__init__.py
+  - ledgermigrate/tools/taskledger/migrations/__init__.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - pyproject.toml
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_detection.py
+  - tests/test_engine.py
+  - tests/test_no_product_runtime_imports.py
+  sources:
+  - git:9b10ab4efe1aa289cfe02125dceb70799d7a73a63524e77387b10b173984c1f3
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:54412ad3a7a92184d60d2af4e20b4e5c212adfe5e529892748c00e9d3f611254
+  paths:
+  - .codecrate.toml
+  - benchmarks/taskledger.toml
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/engine.py
+  - ledgermigrate/errors.py
+  - ledgermigrate/models.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/receipts.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_branch_layout.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_identity_resolution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mount_topology.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_root_overlay.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - tests/test_benchmark.py
+  - tests/test_cli.py
+  - tests/test_engine.py
+  - tests/test_provider_hooks.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_branch_layout.py
+  - tests/test_taskledger_layout6_identity_resolution.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  - tests/test_taskledger_layout6_root_overlay.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  - tests/test_taskledger_migration_import_boundary.py
+  sources:
+  - git:54412ad3a7a92184d60d2af4e20b4e5c212adfe5e529892748c00e9d3f611254
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: internal
+  summary: ''
+  status: draft
+  source_refs:
+  - git:1231a8a77c29f9190e7bdcdc0a00ad7845d18af31994496fadb2618243719e00
+  paths:
+  - ledgermigrate/__init__.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/registry.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - tests/test_no_product_runtime_imports.py
+  sources:
+  - git:1231a8a77c29f9190e7bdcdc0a00ad7845d18af31994496fadb2618243719e00
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:89f38ccbe69c9b6ee1fdecbe082712eef2c7a42047ae66aacf3cf82b11f2c6ac
+  paths:
+  - AGENTS.md
+  - README.md
+  - benchmarks/taskledger.toml
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/benchmark/data/releaseledger.toml
+  - ledgermigrate/benchmark/data/taskledger.toml
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout4_topology_migration.py
+  - ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/premeta_migration.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - pyproject.toml
+  - tests/test_benchmark.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout4_migration.py
+  - tests/test_taskledger_layout5_migration.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_premeta_migration.py
+  sources:
+  - git:89f38ccbe69c9b6ee1fdecbe082712eef2c7a42047ae66aacf3cf82b11f2c6ac
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:251a233c0b8ade33c58037e8aa54a16044dae7c4e9ee00aa0fd8ba73ccd72050
+  paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  sources:
+  - git:251a233c0b8ade33c58037e8aa54a16044dae7c4e9ee00aa0fd8ba73ccd72050
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:6795689f8c9dec117e1a951803212247253be115cfe99a3d9be3cffd5a09180b
+  paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_identity_resolution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  sources:
+  - git:6795689f8c9dec117e1a951803212247253be115cfe99a3d9be3cffd5a09180b
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:f17c5696cd6266ec3b9770cb2fad2fb976ad020dc7770eef2b3b0a94161e17e9
+  paths:
+  - AGENTS.md
+  - README.md
+  - benchmarks/taskledger_recovery.toml
+  - docs/PORTING.md
+  - docs/PRODUCT_INTEGRATION.md
+  - docs/REMOVAL_GATE.md
+  - docs/bug-reports/taskledger-layout6-divergent-bundles.md
+  - ledgermigrate/benchmark/data/taskledger_recovery.toml
+  - ledgermigrate/benchmark/models.py
+  - ledgermigrate/benchmark/recipes.py
+  - ledgermigrate/benchmark/recovery.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mount_topology.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_benchmark.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  sources:
+  - git:f17c5696cd6266ec3b9770cb2fad2fb976ad020dc7770eef2b3b0a94161e17e9
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: internal
+  summary: ''
+  status: draft
+  source_refs:
+  - git:a02c80ce9e4809f9c299562be52a5ca5c4ce393271ceab6f6903edc8ba4ba458
+  paths:
+  - skills/ledgermigrate/SKILL.md
+  sources:
+  - git:a02c80ce9e4809f9c299562be52a5ca5c4ce393271ceab6f6903edc8ba4ba458
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:fa13eb2e709388a0b944cd55472ed4ea8ebede60af96fad609c38aa3a206294f
+  paths:
+  - README.md
+  - benchmarks/taskledger_recovery.toml
+  - docs/PORTING.md
+  - ledgermigrate/benchmark/data/taskledger_recovery.toml
+  - ledgermigrate/benchmark/recovery.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/taskledger/context.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_benchmark.py
+  - tests/test_taskledger_context.py
+  - tests/test_taskledger_layout6_plan.py
+  sources:
+  - git:fa13eb2e709388a0b944cd55472ed4ea8ebede60af96fad609c38aa3a206294f
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: internal
+  summary: ''
+  status: draft
+  source_refs:
+  - git:8b00a46ce2b33e2abd9af1c6ee9bf154f0f40aeacbce4b9913c7542d4e5ff628
+  paths:
+  - .github/workflows/tests.yml
+  sources:
+  - git:8b00a46ce2b33e2abd9af1c6ee9bf154f0f40aeacbce4b9913c7542d4e5ff628
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: fixed
+  summary: ''
+  status: draft
+  source_refs:
+  - git:e64b68ec7d4dd98433af04b1cb870683448989d7da5589012da4eaa7e94c9348
+  paths:
+  - .github/workflows/tests.yml
+  - tests/test_benchmark.py
+  sources:
+  - git:e64b68ec7d4dd98433af04b1cb870683448989d7da5589012da4eaa7e94c9348
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: internal
+  summary: ''
+  status: draft
+  source_refs:
+  - git:b07560c5b98605c25bd31b34c25b809715aceeaba5974ecabb4014bdeb01af90
+  paths:
+  - .github/workflows/codecov.yml
+  - .github/workflows/pre-commit.yml
+  sources:
+  - git:b07560c5b98605c25bd31b34c25b809715aceeaba5974ecabb4014bdeb01af90
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: docs
+  summary: ''
+  status: draft
+  source_refs:
+  - git:ce98e3f256aba01228cfd7c8da5a3ea2dcd65ce0423bc2c659436f3b5810a7e5
+  paths:
+  - .ledger/ledger.toml
+  - .ledger/releaseledger/.ledger-project.toml
+  - .ledger/releaseledger/config.toml
+  - .ledger/releaseledger/data/.ledger-project.toml
+  - README.md
+  - docs/REMOVAL_GATE.md
+  sources:
+  - git:ce98e3f256aba01228cfd7c8da5a3ea2dcd65ce0423bc2c659436f3b5810a7e5
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: fixed
+  summary: ''
+  status: draft
+  source_refs:
+  - git:709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+  paths:
+  - tests/test_taskledger_layout5_migration.py
+  - tests/test_taskledger_layout6_mount_topology.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_premeta_migration.py
+  sources:
+  - git:709f530e5d839e4b0e5fb6e318abd2b29a8e9eeec1e848f44915f80b762ee304
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
