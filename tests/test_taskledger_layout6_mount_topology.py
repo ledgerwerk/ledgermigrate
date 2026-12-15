@@ -151,7 +151,7 @@ def test_source_fingerprint_and_backup_bind_file_modes(tmp_path: Path) -> None:
     backup_paths, _backups = backup_physical_mount_groups(groups, fingerprint)
     original_digest = fingerprint_physical_mount_groups(groups, [])
 
-    payload.chmod(0o600)
+    payload.chmod(0o444)
 
     assert fingerprint_physical_mount_groups(groups, []) != original_digest
     with pytest.raises(PlanError) as changed_mode:

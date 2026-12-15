@@ -29,6 +29,7 @@ def _legacy_project(
     project.mkdir()
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
     config = project / ".taskledger.toml"
     config.write_text(
         f'project_uuid = "{_PROJECT_UUID}"\n'
@@ -229,7 +230,8 @@ def test_premeta_blocks_ambiguous_source_and_identity(
             (duplicate / path.name).write_bytes(path.read_bytes())
     config = project / "taskledger.toml"
     config.write_text(
-        f'project_uuid = "{_PROJECT_UUID}"\ntaskledger_dir = "{duplicate}"\n',
+        f'project_uuid = "{_PROJECT_UUID}"\n'
+        f'taskledger_dir = "{duplicate.as_posix()}"\n',
         encoding="utf-8",
     )
 

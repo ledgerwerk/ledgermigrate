@@ -87,6 +87,7 @@ def _write_task(
     task_path.write_text(
         "---\n" + yaml.safe_dump(metadata, sort_keys=False) + "---\nTask body.\n",
         encoding="utf-8",
+        newline="\n",
     )
     return task_path
 
@@ -115,6 +116,7 @@ def _write_requirement(context: TaskledgerContext) -> Path:
         + yaml.safe_dump(metadata, sort_keys=False)
         + "---\nRequirement body.\n",
         encoding="utf-8",
+        newline="\n",
     )
     return requirement_path
 

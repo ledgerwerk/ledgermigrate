@@ -713,7 +713,7 @@ def test_embedded_attribution_content_changes_plan_identity(
         "workspace_snapshots: []\n"
     )
     reviewed_file = tmp_path / "review.yaml"
-    reviewed_file.write_text(content, encoding="utf-8")
+    reviewed_file.write_text(content, encoding="utf-8", newline="\n")
     first = build_plan(
         provider,
         context.project_root,
