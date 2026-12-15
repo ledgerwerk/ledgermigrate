@@ -764,6 +764,7 @@ class TaskledgerProvider(ToolProvider):
             matching_layout7_receipt,
             pending_layout7_journal,
             pending_layout7_receipt,
+            repair_completed_layout7_bindings,
             resume_layout7_finalization,
             resume_layout7_transaction,
             verify_taskledger_layout7,
@@ -817,6 +818,9 @@ class TaskledgerProvider(ToolProvider):
         provider_receipt = matching_layout7_receipt(context, plan)
         if provider_receipt is None:
             return None
+        repair_details = repair_completed_layout7_bindings(
+            context, plan, provider_receipt
+        )
         cleanup_completed_stage(context, plan)
         errors = verify_taskledger_layout7(context)
         if errors:
@@ -836,13 +840,42 @@ class TaskledgerProvider(ToolProvider):
             tool=self.name,
             project_root=plan.project_root,
             plan_id=plan.plan_id,
-            status="already_applied",
             receipt_path=None,
             backup_path=backup_paths[0] if backup_paths else None,
             steps=tuple(step.step_id for step in plan.steps),
             backup_paths=backup_paths,
+            status=(
+                "applied" if repair_details["repair_performed"] else "already_applied"
+            ),
             provider_receipt_path=str(provider_receipt),
-            details={"already_applied": True},
+            details={
+                "already_applied": not repair_details["repair_performed"],
+                "recovered": repair_details["repair_performed"],
+                "binding_repair": repair_details,
+            },
+        )
+
+    def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
+        from .recovery import build_layout7_recovery_plan
+
+        context = _context_for_plan(Path(migration_plan.project_root))
+        return build_layout7_recovery_plan(context, migration_plan)
+
+    def apply_recovery_plan(
+        self,
+        recovery_plan: Mapping[str, Any],
+        migration_plan: MigrationPlan,
+        *,
+        accept_backup_drift: bool = False,
+    ) -> Mapping[str, Any]:
+        from .recovery import apply_layout7_recovery_plan
+
+        context = _context_for_plan(Path(migration_plan.project_root))
+        return apply_layout7_recovery_plan(
+            context,
+            dict(recovery_plan),
+            migration_plan,
+            accept_backup_drift=accept_backup_drift,
         )
 
     def verify_local(self, project_root: Path) -> Detection:

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ledgercore import LedgerCoreError, load_ledger_project, resolve_ledger_layout
+from ledgercore.layout import ResolvedLedgerLayout
 
 from ...errors import PlanError
 from ..common import read_yaml
@@ -28,6 +29,7 @@ class TaskledgerContext:
     storage_path: Path
     storage_metadata: dict[str, Any] | None
     layout_version: int | None
+    ledger_layout: ResolvedLedgerLayout | None = None
 
 
 def load_taskledger_context(project_root: Path) -> TaskledgerContext | None:
@@ -100,6 +102,7 @@ def load_taskledger_context(project_root: Path) -> TaskledgerContext | None:
         storage_path=storage_path,
         storage_metadata=storage_metadata,
         layout_version=layout_version,
+        ledger_layout=layout,
     )
 
 

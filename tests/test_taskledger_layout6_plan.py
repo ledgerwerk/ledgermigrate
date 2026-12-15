@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import stat
 from dataclasses import replace
 from pathlib import Path
@@ -10,14 +11,27 @@ from typing import Any
 
 import pytest
 import yaml
-from ledgercore import uuid7
+from ledgercore import (
+    StorageBinding,
+    initialize_config_binding,
+    initialize_external_store,
+    initialize_storage_binding,
+    parse_ledger_manifest_v3,
+    read_storage_binding,
+    uuid7,
+    validate_ledger_layout_storage,
+    write_ledger_manifest,
+    write_storage_binding,
+)
 
 from ledgermigrate.engine import apply_plan, build_plan
 from ledgermigrate.errors import ApplyError, PlanError
 from ledgermigrate.tools.taskledger import provider as provider_module
+from ledgermigrate.tools.taskledger import recovery as recovery_module
 from ledgermigrate.tools.taskledger.context import (
     TaskledgerContext,
     fingerprint_mounts,
+    load_taskledger_context,
 )
 from ledgermigrate.tools.taskledger.migrations import layout6_apply as apply_module
 from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
@@ -77,6 +91,62 @@ def _context(
     return context
 
 
+def _ledgercore_context(
+    tmp_path: Path,
+    monkeypatch: Any,
+    *,
+    mount_names: tuple[str, ...] = ("data", "logs", "runtime", "indexes"),
+) -> TaskledgerContext:
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {"uuid": _PROJECT_UUID, "name": "migration-fixture"},
+            "ledgers": {
+                "taskledger": {
+                    "mounts": {
+                        name: {
+                            "storage": "external",
+                            "root": f"../external-{name}",
+                        }
+                        for name in mount_names
+                    }
+                }
+            },
+        }
+    )
+    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
+    context = load_taskledger_context(project)
+    assert context is not None
+    assert context.ledger_layout is not None
+    for mount in context.ledger_layout.mounts.values():
+        assert mount.root is not None
+        initialize_external_store(mount.root)
+    initialize_config_binding(context.ledger_layout)
+    initialize_storage_binding(context.ledger_layout.mounts["data"])
+    initialize_storage_binding(context.ledger_layout.mounts["indexes"])
+    context.storage_path.write_text(
+        "storage_layout_version: 6\n"
+        "record_schema_version: 1\n"
+        "created_with_taskledger: test\n"
+        "created_at: '2026-01-01T00:00:00+00:00'\n",
+        encoding="utf-8",
+    )
+    for role in ("logs", "runtime"):
+        mount = context.mounts[role]
+        mount.mkdir(parents=True, exist_ok=True)
+        (mount / f"legacy-{role}.txt").write_text("history\n", encoding="utf-8")
+
+    def load_context(_root: Path) -> TaskledgerContext | None:
+        return load_taskledger_context(project)
+
+    monkeypatch.setattr(provider_module, "load_taskledger_context", load_context)
+    updated = load_taskledger_context(project)
+    assert updated is not None
+    return updated
+
+
 def _write_task(
     context: TaskledgerContext,
     task_id: str = "task-0001",
@@ -106,6 +176,35 @@ def _write_task(
         encoding="utf-8",
     )
     return task_uuid
+
+
+def _complete_layout7_migration(
+    tmp_path: Path, monkeypatch: Any
+) -> tuple[TaskledgerContext, TaskledgerProvider, Any, Any]:
+    context = _ledgercore_context(tmp_path, monkeypatch)
+    _write_task(context)
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    result = apply_plan(provider, plan)
+    assert result.status == "applied"
+    return context, provider, plan, result
+
+
+def _nonbinding_mount_fingerprint(context: TaskledgerContext) -> str:
+    digest = hashlib.sha256()
+    roots = sorted({Path(path).resolve() for path in context.mounts.values()})
+    for root in roots:
+        digest.update(root.as_posix().encode("utf-8"))
+        for path in (root, *sorted(root.rglob("*"))):
+            if path.name == ".ledger-project.toml":
+                continue
+            info = path.lstat()
+            relative = "." if path == root else path.relative_to(root).as_posix()
+            digest.update(relative.encode("utf-8"))
+            digest.update(str(stat.S_IMODE(info.st_mode)).encode("ascii"))
+            if path.is_file():
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def _write_task_event(
@@ -167,6 +266,322 @@ def test_layout6_plan_is_deterministic_and_read_only(
     assert first.provider_data["migration_plan"]["source"]["layout_version"] == 6
     assert before == fingerprint_mounts(context.mounts)
     assert not list(tmp_path.glob("*.layout6-backup-*"))
+
+
+def test_apply_binds_nonempty_secondary_mounts_and_preserves_valid_markers(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _ledgercore_context(tmp_path, monkeypatch)
+    layout = context.ledger_layout
+    assert layout is not None
+    _write_task(context)
+    original_markers = {
+        name: (context.mounts[name] / ".ledger-project.toml").read_bytes()
+        for name in ("data", "indexes")
+    }
+
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    repeated_plan = build_plan(provider, context.project_root)
+    binding_evidence = plan.provider_data["migration_plan"]["target"][
+        "storage_bindings"
+    ]
+    assert plan.plan_id == repeated_plan.plan_id
+    assert {row["mount"]: row["action"] for row in binding_evidence} == {
+        "data": "preserve",
+        "indexes": "preserve",
+        "logs": "initialize",
+        "runtime": "initialize",
+    }
+    staged_bindings: list[list[dict[str, Any]]] = []
+    assert_stage_marker = apply_module._assert_stage_marker
+
+    def capture_stage_marker(
+        stage: Path,
+        plan_id: str,
+        storage_bindings: list[dict[str, Any]] | None = None,
+    ) -> None:
+        stage_marker = json.loads(
+            (stage / "stage-complete.json").read_text(encoding="utf-8")
+        )
+        staged_bindings.append(stage_marker["storage_bindings"])
+        assert_stage_marker(stage, plan_id, storage_bindings)
+
+    monkeypatch.setattr(apply_module, "_assert_stage_marker", capture_stage_marker)
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    assert staged_bindings
+    assert all(item == binding_evidence for item in staged_bindings)
+    for name, mount in layout.mounts.items():
+        assert read_storage_binding(mount.path).mount == name
+    for name, content in original_markers.items():
+        assert (context.mounts[name] / ".ledger-project.toml").read_bytes() == content
+    assert (context.mounts["logs"] / "legacy-logs.txt").read_text() == "history\n"
+    assert (context.mounts["runtime"] / "legacy-runtime.txt").read_text() == "history\n"
+    assert validate_ledger_layout_storage(layout).valid
+    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
+    receipt = json.loads(Path(result.provider_receipt_path).read_text(encoding="utf-8"))
+    journal = json.loads(
+        apply_module._layout7_journal_path(context, plan).read_text(encoding="utf-8")
+    )
+    assert receipt["storage_bindings"] == binding_evidence
+    assert journal["storage_bindings"] == binding_evidence
+
+
+def test_apply_binds_only_declared_mounts_with_two_mount_aliases(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _ledgercore_context(
+        tmp_path, monkeypatch, mount_names=("data", "indexes")
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    assert set(layout.mounts) == {"data", "indexes"}
+    assert context.mounts["data"] == context.mounts["logs"] == context.mounts["runtime"]
+    _write_task(context)
+
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    binding_evidence = plan.provider_data["migration_plan"]["target"][
+        "storage_bindings"
+    ]
+    assert {row["mount"] for row in binding_evidence} == {"data", "indexes"}
+
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    assert read_storage_binding(context.mounts["data"]).mount == "data"
+    assert read_storage_binding(context.mounts["indexes"]).mount == "indexes"
+    assert validate_ledger_layout_storage(layout).valid
+    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
+
+
+def test_completed_receipt_repairs_missing_bindings_once(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, _initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    assert _initial.receipt_path is not None
+    top_level_receipt_path = Path(_initial.receipt_path)
+    top_level_receipt_bytes = top_level_receipt_path.read_bytes()
+    assert _initial.provider_receipt_path is not None
+    provider_receipt_path = Path(_initial.provider_receipt_path)
+    provider_receipt_bytes = provider_receipt_path.read_bytes()
+    migration_journal_path = apply_module._layout7_journal_path(context, plan)
+    migration_journal_bytes = migration_journal_path.read_bytes()
+    before_valid = fingerprint_mounts(context.mounts)
+    already_applied = apply_plan(provider, plan)
+    assert already_applied.status == "already_applied"
+    assert already_applied.details["binding_repair"]["repair_performed"] is False
+    assert already_applied.details["binding_repair"]["repair_journal_path"] is None
+    assert fingerprint_mounts(context.mounts) == before_valid
+
+    for name in ("logs", "runtime"):
+        (layout.mounts[name].path / ".ledger-project.toml").unlink()
+    content_before = _nonbinding_mount_fingerprint(context)
+    repaired = apply_plan(provider, plan)
+
+    assert repaired.status == "applied"
+    assert repaired.details["recovered"] is True
+    repair_details = repaired.details["binding_repair"]
+    assert set(repair_details["repaired_mounts"]) == {"logs", "runtime"}
+    assert _nonbinding_mount_fingerprint(context) == content_before
+    assert provider_receipt_path.read_bytes() == provider_receipt_bytes
+    assert migration_journal_path.read_bytes() == migration_journal_bytes
+    assert top_level_receipt_path.read_bytes() == top_level_receipt_bytes
+    assert validate_ledger_layout_storage(layout).valid
+    repair_path = Path(repair_details["repair_journal_path"])
+    repair_journal = json.loads(repair_path.read_text(encoding="utf-8"))
+    assert repair_journal["status"] == "complete"
+    assert repair_journal["plan_id"] == plan.plan_id
+    assert repair_journal["source_fingerprint"] == plan.source_fingerprint
+
+    after_repair = fingerprint_mounts(context.mounts)
+    repair_journal_mtime = repair_path.stat().st_mtime_ns
+    original_atomic_write = apply_module.atomic_write_text
+
+    def reject_repair_journal_write(path: Path, content: str) -> None:
+        if path == repair_path:
+            raise AssertionError("completed repair journal was rewritten")
+        original_atomic_write(path, content)
+
+    monkeypatch.setattr(apply_module, "atomic_write_text", reject_repair_journal_write)
+    repeated = apply_plan(provider, plan)
+    assert repeated.status == "already_applied"
+    assert repeated.details["binding_repair"]["repair_performed"] is False
+    assert repair_path.stat().st_mtime_ns == repair_journal_mtime
+    assert fingerprint_mounts(context.mounts) == after_repair
+
+
+def test_completed_receipt_repair_resumes_after_partial_marker_write(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, _initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    for name in ("logs", "runtime"):
+        (layout.mounts[name].path / ".ledger-project.toml").unlink()
+    content_before = _nonbinding_mount_fingerprint(context)
+    original_initialize = apply_module.initialize_storage_binding
+    interrupted = False
+
+    def initialize_then_interrupt(mount: Any, *, require_empty: bool) -> Any:
+        nonlocal interrupted
+        result = original_initialize(mount, require_empty=require_empty)
+        if mount.name == "logs" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("injected binding repair interruption")
+        return result
+
+    monkeypatch.setattr(
+        apply_module, "initialize_storage_binding", initialize_then_interrupt
+    )
+    with pytest.raises(KeyboardInterrupt, match="injected binding repair"):
+        apply_plan(provider, plan)
+
+    repair_path = (
+        context.config_path.parent
+        / "_recovery"
+        / "taskledger-layout7-binding-repairs"
+        / f"{plan.plan_id}.json"
+    )
+    pending = json.loads(repair_path.read_text(encoding="utf-8"))
+    assert pending["status"] == "prepared"
+    assert read_storage_binding(layout.mounts["logs"].path).mount == "logs"
+    assert not (layout.mounts["runtime"].path / ".ledger-project.toml").exists()
+
+    monkeypatch.setattr(apply_module, "initialize_storage_binding", original_initialize)
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    assert set(recovered.details["binding_repair"]["repaired_mounts"]) == {
+        "logs",
+        "runtime",
+    }
+    assert _nonbinding_mount_fingerprint(context) == content_before
+    assert validate_ledger_layout_storage(layout).valid
+
+
+def test_completed_receipt_repair_refuses_mismatched_marker(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, _initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    logs_marker = layout.mounts["logs"].path / ".ledger-project.toml"
+    logs_marker.unlink()
+    runtime = layout.mounts["runtime"]
+    runtime_marker = runtime.path / ".ledger-project.toml"
+    write_storage_binding(
+        runtime.path,
+        StorageBinding(
+            schema_version=1,
+            layout_version=3,
+            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
+            project_name="other-project",
+            tool="taskledger",
+            mount="runtime",
+            storage="external",
+        ),
+    )
+    mismatched_bytes = runtime_marker.read_bytes()
+    content_before = _nonbinding_mount_fingerprint(context)
+
+    with pytest.raises(ApplyError) as conflict:
+        apply_plan(provider, plan)
+
+    assert conflict.value.code == "TASKLEDGER_LAYOUT7_BINDING_CONFLICT"
+    assert not logs_marker.exists()
+    assert runtime_marker.read_bytes() == mismatched_bytes
+    assert _nonbinding_mount_fingerprint(context) == content_before
+    repair_path = (
+        context.config_path.parent
+        / "_recovery"
+        / "taskledger-layout7-binding-repairs"
+        / f"{plan.plan_id}.json"
+    )
+    assert not repair_path.exists()
+
+
+def test_completed_receipt_repair_refuses_unpublished_mount(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    logs_root = str(layout.mounts["logs"].path)
+    logs_marker = layout.mounts["logs"].path / ".ledger-project.toml"
+    logs_marker.unlink()
+
+    receipt_path = Path(initial.provider_receipt_path)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["published_physical_roots"].remove(logs_root)
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    journal["published_physical_roots"].remove(logs_root)
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
+    content_before = _nonbinding_mount_fingerprint(context)
+
+    with pytest.raises(ApplyError) as unowned:
+        apply_plan(provider, plan)
+
+    assert unowned.value.code == "TASKLEDGER_LAYOUT7_JOURNAL_INVALID"
+    assert not logs_marker.exists()
+    assert _nonbinding_mount_fingerprint(context) == content_before
+    repair_path = (
+        context.config_path.parent
+        / "_recovery"
+        / "taskledger-layout7-binding-repairs"
+        / f"{plan.plan_id}.json"
+    )
+    assert not repair_path.exists()
+
+
+def test_apply_refuses_to_replace_a_mismatched_mount_binding(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _ledgercore_context(tmp_path, monkeypatch)
+    layout = context.ledger_layout
+    assert layout is not None
+    _write_task(context)
+    runtime = layout.mounts["runtime"]
+    runtime.path.mkdir(parents=True, exist_ok=True)
+    write_storage_binding(
+        runtime.path,
+        StorageBinding(
+            schema_version=1,
+            layout_version=3,
+            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
+            project_name="other-project",
+            tool="taskledger",
+            mount="runtime",
+            storage="external",
+        ),
+    )
+    marker = runtime.path / ".ledger-project.toml"
+    original_marker = marker.read_bytes()
+    plan = build_plan(TaskledgerProvider(), context.project_root)
+
+    assert any(
+        blocker.get("code") == "invalid_storage_binding" for blocker in plan.blockers
+    )
+    with pytest.raises(ApplyError) as conflict:
+        apply_plan(TaskledgerProvider(), plan)
+
+    assert conflict.value.code == "LEDGERMIGRATE_MIGRATION_BLOCKED"
+    assert marker.read_bytes() == original_marker
+    assert not list(tmp_path.rglob("*.layout6-backup-*"))
 
 
 def test_active_task_input_is_normalized_and_bound_to_plan_id(
@@ -1085,6 +1500,64 @@ def test_apply_resumes_after_partial_root_publication(
     assert not list(tmp_path.glob(".taskledger-layout7-stage-*"))
 
 
+def test_apply_resumes_after_publishing_a_mount_binding(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _ledgercore_context(tmp_path, monkeypatch)
+    layout = context.ledger_layout
+    assert layout is not None
+    _write_task(context)
+    existing_markers = {
+        name: (mount.path / ".ledger-project.toml").read_bytes()
+        for name, mount in layout.mounts.items()
+        if (mount.path / ".ledger-project.toml").is_file()
+    }
+    missing_name, missing_mount = next(
+        (name, mount)
+        for name, mount in layout.mounts.items()
+        if not (mount.path / ".ledger-project.toml").exists()
+    )
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+    binding_evidence = plan.provider_data["migration_plan"]["target"][
+        "storage_bindings"
+    ]
+    original_publish = apply_module._publish_stage
+    interrupted = False
+
+    def publish_then_interrupt(
+        stage: Path, root: Path, managed: dict[Path, str]
+    ) -> None:
+        nonlocal interrupted
+        original_publish(stage, root, managed)
+        if root.resolve() == missing_mount.path.resolve() and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("injected binding publication interruption")
+
+    monkeypatch.setattr(apply_module, "_publish_stage", publish_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="injected binding publication"):
+        apply_plan(provider, plan)
+
+    assert interrupted
+    assert read_storage_binding(missing_mount.path).mount == missing_name
+    journal_path = apply_module._layout7_journal_path(context, plan)
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert journal["status"] == "publishing"
+    assert journal["storage_bindings"] == binding_evidence
+
+    monkeypatch.setattr(apply_module, "_publish_stage", original_publish)
+    recovered = apply_plan(provider, plan)
+
+    assert recovered.status == "applied"
+    for name, mount in layout.mounts.items():
+        assert read_storage_binding(mount.path).mount == name
+    for name, content in existing_markers.items():
+        marker = layout.mounts[name].path / ".ledger-project.toml"
+        assert marker.read_bytes() == content
+    assert validate_ledger_layout_storage(layout).valid
+    assert TaskledgerProvider().verify_local(context.project_root).status == "current"
+
+
 def test_resume_rejects_unmanaged_source_change_after_partial_publication(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -1866,3 +2339,251 @@ def test_completed_receipt_reallocation_is_planned_and_applied(
     assert metadata["id"] == "task-0002"
     assert metadata["title"] == "Later task"
     assert "Later task body." in migrated.read_text(encoding="utf-8")
+
+
+def _make_layout7_index_stale(context: TaskledgerContext) -> tuple[Path, bytes, bytes]:
+    index_path = context.mounts["indexes"] / "tasks.json"
+    index_bytes = index_path.read_bytes()
+    index = json.loads(index_bytes)
+    assert index["entries"]
+    entry = index["entries"][0]
+    task_path = context.mounts["data"] / entry["path"]
+    task_bytes = task_path.read_bytes()
+    info = task_path.stat()
+    os.utime(task_path, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+    return index_path, index_bytes, task_bytes
+
+
+def _without_mtime_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_mtime_fields(item)
+            for key, item in value.items()
+            if key != "mtime_ns"
+        }
+    if isinstance(value, list):
+        return [_without_mtime_fields(item) for item in value]
+    return value
+
+
+def test_layout7_recovery_records_backup_drift_and_empty_missing_backups(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    context = provider_module.load_taskledger_context(context.project_root)
+    assert context is not None
+    layout = context.ledger_layout
+    assert layout is not None
+    (layout.mounts["logs"].path / ".ledger-project.toml").unlink()
+    state = apply_module._completed_layout7_repair_state(
+        context,
+        plan,
+        Path(initial.provider_receipt_path),
+        validate_backups=False,
+    )
+    data_backup = next(
+        Path(item["backup"])
+        for item in state["physical_backups"]
+        if item["root"] == str(layout.mounts["data"].path)
+    )
+    (data_backup / "drifted-evidence.txt").write_text("preserve\n", encoding="utf-8")
+
+    recovery_plan = provider.build_recovery_plan(plan)
+    assert recovery_plan["blockers"] == []
+    assert any(item["status"] == "drifted" for item in recovery_plan["backup_evidence"])
+    assert recovery_plan == provider.build_recovery_plan(plan)
+    recovery_journal = (
+        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
+    )
+    snapshot_root = Path(recovery_plan["snapshot_parent"]) / recovery_plan["plan_id"]
+    with pytest.raises(ApplyError) as review_required:
+        provider.apply_recovery_plan(recovery_plan, plan)
+    assert (
+        review_required.value.code == "TASKLEDGER_LAYOUT7_BACKUP_DRIFT_REVIEW_REQUIRED"
+    )
+    assert not recovery_journal.exists()
+    assert not snapshot_root.exists()
+
+    result = provider.apply_recovery_plan(recovery_plan, plan, accept_backup_drift=True)
+    assert result["status"] == "recovered"
+    assert result["accepted_backup_drift"] is True
+    assert (data_backup / "drifted-evidence.txt").read_text(
+        encoding="utf-8"
+    ) == "preserve\n"
+    assert all(
+        path_digest(Path(item["snapshot"])) == item["digest"]
+        for item in result["snapshots"]
+    )
+
+    missing_empty = tmp_path / "missing-empty-backup"
+    evidence = recovery_module._backup_evidence(
+        {
+            "journal": {
+                "backup_digests": {
+                    str(missing_empty): recovery_module._EMPTY_TREE_DIGEST
+                }
+            },
+            "physical_backups": [
+                {"root": str(missing_empty), "backup": str(missing_empty)}
+            ],
+        }
+    )
+    assert evidence[0]["status"] == "missing_empty"
+
+
+def test_layout7_recovery_repairs_index_metadata_and_is_idempotent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    context = provider_module.load_taskledger_context(context.project_root)
+    assert context is not None
+    layout = context.ledger_layout
+    assert layout is not None
+    index_path, old_index_bytes, task_bytes = _make_layout7_index_stale(context)
+    old_index = json.loads(old_index_bytes)
+    for name in ("logs", "runtime"):
+        (layout.mounts[name].path / ".ledger-project.toml").unlink()
+    provider_receipt = Path(initial.provider_receipt_path)
+    top_level_receipt = Path(initial.receipt_path)
+    migration_journal = apply_module._layout7_journal_path(context, plan)
+    evidence_before = {
+        path: path.read_bytes()
+        for path in (provider_receipt, top_level_receipt, migration_journal)
+    }
+    state = apply_module._completed_layout7_repair_state(
+        context, plan, provider_receipt, validate_backups=False
+    )
+    backup_digests = {
+        Path(item["backup"]): path_digest(Path(item["backup"]))
+        for item in state["physical_backups"]
+    }
+
+    recovery_plan = provider.build_recovery_plan(plan)
+    assert recovery_plan["blockers"] == []
+    assert recovery_plan["task_index_patch"] is not None
+    assert len(recovery_plan["task_index_patch"]["updated_entries"]) == 1
+    assert recovery_plan == provider.build_recovery_plan(plan)
+    result = provider.apply_recovery_plan(recovery_plan, plan)
+
+    assert result["status"] == "recovered"
+    assert result["index_repair_applied"] is True
+    assert set(result["repaired_mounts"]) == {"logs", "runtime"}
+    assert apply_module.verify_taskledger_layout7(context) == []
+    new_index = json.loads(index_path.read_bytes())
+    assert _without_mtime_fields(old_index) == _without_mtime_fields(new_index)
+    assert old_index["entries"][0]["size"] == new_index["entries"][0]["size"]
+    task_path = context.mounts["data"] / old_index["entries"][0]["path"]
+    assert task_path.read_bytes() == task_bytes
+    assert {path: path_digest(path) for path in backup_digests} == backup_digests
+    assert {path: path.read_bytes() for path in evidence_before} == evidence_before
+    assert all(
+        path_digest(Path(item["snapshot"])) == item["digest"]
+        for item in result["snapshots"]
+    )
+
+    recovery_journal = Path(result["recovery_journal"])
+    journal_mtime = recovery_journal.stat().st_mtime_ns
+    repeated = provider.apply_recovery_plan(recovery_plan, plan)
+    assert repeated["status"] == "already_recovered"
+    assert recovery_journal.stat().st_mtime_ns == journal_mtime
+    current_plan = provider.build_recovery_plan(plan)
+    assert current_plan["status"] == "current"
+    assert current_plan["blockers"] == []
+    assert current_plan["task_index_patch"] is None
+    assert current_plan["completed_recovery_plan_id"] == recovery_plan["plan_id"]
+    current_result = provider.apply_recovery_plan(current_plan, plan)
+    assert current_result["status"] == "already_recovered"
+    assert current_result["completed_recovery_plan_id"] == recovery_plan["plan_id"]
+    assert recovery_journal.stat().st_mtime_ns == journal_mtime
+
+
+def test_layout7_recovery_rejects_stale_mounts_and_resumes_interruption(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context, provider, plan, initial = _complete_layout7_migration(
+        tmp_path, monkeypatch
+    )
+    layout = context.ledger_layout
+    assert layout is not None
+    _make_layout7_index_stale(context)
+    for name in ("logs", "runtime"):
+        (layout.mounts[name].path / ".ledger-project.toml").unlink()
+    recovery_plan = provider.build_recovery_plan(plan)
+    top_level_receipt = Path(initial.receipt_path)
+    original_receipt_bytes = top_level_receipt.read_bytes()
+    top_level_receipt.write_bytes(original_receipt_bytes + b"\n")
+    with pytest.raises(ApplyError) as changed_receipt:
+        provider.apply_recovery_plan(recovery_plan, plan)
+    assert changed_receipt.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    top_level_receipt.write_bytes(original_receipt_bytes)
+    late_change = layout.mounts["data"].path / "late-change.txt"
+    late_change.write_text("changed\n", encoding="utf-8")
+    with pytest.raises(ApplyError) as stale:
+        provider.apply_recovery_plan(recovery_plan, plan)
+    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert not (
+        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
+    ).exists()
+
+    (layout.mounts["data"].path / "late-change.txt").unlink()
+    recovery_plan = provider.build_recovery_plan(plan)
+    original_copytree = recovery_module.shutil.copytree
+    snapshot_interrupted = False
+
+    def copy_then_interrupt(
+        source: Any, destination: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal snapshot_interrupted
+        result = original_copytree(source, destination, *args, **kwargs)
+        if not snapshot_interrupted:
+            snapshot_interrupted = True
+            raise KeyboardInterrupt("injected snapshot interruption")
+        return result
+
+    monkeypatch.setattr(recovery_module.shutil, "copytree", copy_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="injected snapshot interruption"):
+        provider.apply_recovery_plan(recovery_plan, plan)
+    snapshot_journal = (
+        Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
+    )
+    assert not snapshot_journal.exists()
+    monkeypatch.setattr(recovery_module.shutil, "copytree", original_copytree)
+    original_initialize = recovery_module.initialize_storage_binding
+    interrupted = False
+
+    def initialize_then_interrupt(mount: Any, *, require_empty: bool) -> Any:
+        nonlocal interrupted
+        result = original_initialize(mount, require_empty=require_empty)
+        if mount.name == "logs" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("injected recovery interruption")
+        return result
+
+    monkeypatch.setattr(
+        recovery_module, "initialize_storage_binding", initialize_then_interrupt
+    )
+    with pytest.raises(KeyboardInterrupt, match="injected recovery interruption"):
+        provider.apply_recovery_plan(recovery_plan, plan)
+    pending = json.loads(
+        (
+            Path(recovery_plan["journal_parent"]) / f"{recovery_plan['plan_id']}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert pending["status"] == "prepared"
+    assert pending["index_repair_applied"] is True
+    assert (layout.mounts["logs"].path / ".ledger-project.toml").is_file()
+    assert not (layout.mounts["runtime"].path / ".ledger-project.toml").exists()
+
+    monkeypatch.setattr(
+        recovery_module, "initialize_storage_binding", original_initialize
+    )
+    resumed = provider.apply_recovery_plan(recovery_plan, plan)
+    assert resumed["status"] == "recovered"
+    assert set(resumed["repaired_mounts"]) == {"logs", "runtime"}
+    verified_context = provider_module.load_taskledger_context(context.project_root)
+    assert verified_context is not None
+    assert apply_module.verify_taskledger_layout7(verified_context) == []

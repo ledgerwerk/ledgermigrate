@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -14,8 +15,10 @@ from ledgercore import (
     load_ledger_project,
     resolve_ledger_layout,
     uuid7,
+    validate_ledger_layout_storage,
     write_ledger_manifest,
 )
+from ledgercore.layout import ResolvedLedgerLayout
 from ledgercore.manifest import parse_ledger_manifest_v3
 from ledgercore.storage_binding import (
     initialize_config_binding,
@@ -25,6 +28,7 @@ from ledgercore.storage_binding import (
 
 from ..engine import apply_plan, build_plan
 from ..errors import LedgerMigrateError
+from ..io import write_json
 from ..models import MigrationPlan
 from ..registry import get_provider
 from ..tools.taskledger.context import (
@@ -315,6 +319,7 @@ def _prepare_fixture(root: Path, fixture: RecoveryFixture) -> _FixtureState:
         "protected_path",
         "resume_interruption",
         "rollback_then_apply",
+        "completed_binding_repair",
     }:
         state = _write_reallocation_fixture(
             root,
@@ -327,6 +332,7 @@ def _prepare_fixture(root: Path, fixture: RecoveryFixture) -> _FixtureState:
                 "protected_path",
                 "resume_interruption",
                 "rollback_then_apply",
+                "completed_binding_repair",
             },
         )
         if fixture.scenario in {"receipt_clear", "running_run", "protected_path"}:
@@ -411,6 +417,7 @@ def _plan_for_fixture(
         "receipt_rebind",
         "resume_interruption",
         "rollback_then_apply",
+        "completed_binding_repair",
     }:
         discovery_plan = build_plan(provider, state.context.project_root)
         source = discovery_plan.provider_data["migration_plan"]["source"]
@@ -671,6 +678,17 @@ def _run_successful_fixture(
     blockers = plan.provider_data["migration_plan"]["blockers"]
     if blockers:
         raise RuntimeError(f"Successful recovery fixture has blockers: {blockers!r}.")
+    if fixture.scenario == "completed_binding_repair":
+        _run_completed_binding_repair(
+            state,
+            provider,
+            plan,
+            source_files,
+            validator_python=validator_python,
+            case_env=case_env,
+            log=log,
+        )
+        return
 
     if fixture.scenario == "resume_interruption":
         result = _resume_interrupted(provider, plan, state.context)
@@ -686,6 +704,196 @@ def _run_successful_fixture(
     _assert_applied_semantics(fixture, state, plan, result, source_files)
     env = case_env.copy()
     env["PATH"] = f"{validator_python.parent}{os.pathsep}{env.get('PATH', '')}"
+    _run_doctor(provider, cwd=state.context.project_root, env=env, log=log)
+
+
+def _run_ledgermigrate_cli(
+    action: str,
+    arguments: tuple[str, ...],
+    *,
+    project_root: Path,
+    env: dict[str, str],
+    log: TextIO,
+) -> dict[str, Any]:
+    completed = _run(
+        (sys.executable, "-m", "ledgermigrate", action, *arguments),
+        cwd=project_root,
+        env=env,
+        log=log,
+    )
+    result = json.loads(completed.stdout)
+    if not isinstance(result, dict):
+        raise TypeError(f"ledgermigrate {action} returned a non-object result.")
+    return result
+
+
+def _binding_repair_from_apply_result(
+    result: dict[str, Any], plan_id: str
+) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    if result.get("status") != "applied":
+        raise RuntimeError(
+            "Same-plan CLI apply did not recover the completed migration."
+        )
+    if result.get("plan_id") != plan_id:
+        raise RuntimeError("Completed-receipt repair applied a different plan ID.")
+    details = result.get("details")
+    if not isinstance(details, dict):
+        raise TypeError("Same-plan CLI apply omitted migration details.")
+    repair = details.get("binding_repair")
+    if not isinstance(repair, dict):
+        raise TypeError("Same-plan CLI apply omitted binding-repair evidence.")
+    repaired_mounts = repair.get("repaired_mounts")
+    if not isinstance(repaired_mounts, list) or set(repaired_mounts) != {
+        "logs",
+        "runtime",
+    }:
+        raise RuntimeError(
+            "Same-plan CLI apply did not repair the missing mounts only."
+        )
+    if details.get("recovered") is not True:
+        raise RuntimeError("Binding repair was not reported as completed recovery.")
+    repair_path = repair.get("repair_journal_path")
+    if not isinstance(repair_path, str):
+        raise TypeError("Binding repair did not record its recovery journal.")
+    return repair, details, Path(repair_path)
+
+
+def _assert_idempotent_repair(
+    result: dict[str, Any],
+    context: TaskledgerContext,
+    repair_path: Path,
+    repair_journal_bytes: bytes,
+    mount_files: dict[Path, bytes],
+) -> None:
+    if result.get("status") != "already_applied":
+        raise RuntimeError("Repeated same-plan apply was not an already-applied no-op.")
+    details = result.get("details")
+    repair = details.get("binding_repair") if isinstance(details, dict) else None
+    if not isinstance(repair, dict) or repair.get("repair_performed") is not False:
+        raise RuntimeError("Repeated same-plan apply attempted another binding repair.")
+    if _source_files(context) != mount_files:
+        raise RuntimeError("Repeated same-plan apply changed mount files.")
+    if repair_path.read_bytes() != repair_journal_bytes:
+        raise RuntimeError("Repeated same-plan apply rewrote the repair journal.")
+
+
+def _verify_recovered_bindings(
+    context: TaskledgerContext,
+    layout: ResolvedLedgerLayout,
+    env: dict[str, str],
+    log: TextIO,
+) -> None:
+    root = context.project_root
+    verification = _run_ledgermigrate_cli(
+        "verify",
+        ("--tool", "taskledger", "--project", str(root), "--json"),
+        project_root=root,
+        env=env,
+        log=log,
+    )
+    if verification.get("status") != "current":
+        raise RuntimeError("ledgermigrate verify did not report current layout 7.")
+    storage_validation = _run(
+        ("taskledger", "--json", "storage", "validate", "--strict"),
+        cwd=root,
+        env=env,
+        log=log,
+    )
+    result = json.loads(storage_validation.stdout)
+    report = result.get("result") if isinstance(result, dict) else None
+    if not isinstance(report, dict) or report.get("valid") is not True:
+        raise RuntimeError("taskledger storage validate did not report valid storage.")
+    if not validate_ledger_layout_storage(layout).valid:
+        raise RuntimeError("Ledgercore reports an invalid mount binding after repair.")
+
+
+def _run_completed_binding_repair(
+    state: _FixtureState,
+    provider: TaskledgerProvider,
+    plan: MigrationPlan,
+    source_files: dict[Path, bytes],
+    *,
+    validator_python: Path,
+    case_env: dict[str, str],
+    log: TextIO,
+) -> None:
+    initial = apply_plan(provider, plan)
+    if initial.status != "applied":
+        raise RuntimeError(f"Expected initial migration, received {initial.status!r}.")
+    if initial.provider_receipt_path is None or initial.receipt_path is None:
+        raise RuntimeError("Initial migration did not produce both receipts.")
+    layout = state.context.ledger_layout
+    if layout is None or not validate_ledger_layout_storage(layout).valid:
+        raise RuntimeError("Initial migration did not publish valid mount bindings.")
+
+    provider_receipt = Path(initial.provider_receipt_path)
+    top_level_receipt = Path(initial.receipt_path)
+    journal_path = layout6_apply._layout7_journal_path(state.context, plan)
+    historical_evidence = {
+        provider_receipt: provider_receipt.read_bytes(),
+        top_level_receipt: top_level_receipt.read_bytes(),
+        journal_path: journal_path.read_bytes(),
+    }
+    before_repair = {
+        path: contents
+        for path, contents in _source_files(state.context).items()
+        if path.name != ".ledger-project.toml"
+    }
+    for name in ("logs", "runtime"):
+        (layout.mounts[name].path / ".ledger-project.toml").unlink()
+
+    plan_path = state.root / "reviewed-layout7-plan.json"
+    write_json(plan_path, plan.to_dict())
+    env = case_env.copy()
+    env["PATH"] = f"{validator_python.parent}{os.pathsep}{env.get('PATH', '')}"
+    apply_result = _run_ledgermigrate_cli(
+        "apply",
+        ("--plan", str(plan_path), "--json"),
+        project_root=state.context.project_root,
+        env=env,
+        log=log,
+    )
+    _, _, repair_path = _binding_repair_from_apply_result(apply_result, plan.plan_id)
+    repair_journal_bytes = repair_path.read_bytes()
+    mount_files_before_repeat = _source_files(state.context)
+    repeated_result = _run_ledgermigrate_cli(
+        "apply",
+        ("--plan", str(plan_path), "--json"),
+        project_root=state.context.project_root,
+        env=env,
+        log=log,
+    )
+    _assert_idempotent_repair(
+        repeated_result,
+        state.context,
+        repair_path,
+        repair_journal_bytes,
+        mount_files_before_repeat,
+    )
+
+    _verify_recovered_bindings(state.context, layout, env, log)
+    task_files = list((layout.mounts["data"].path / "tasks").rglob("task.md"))
+    task_texts = [path.read_text(encoding="utf-8") for path in task_files]
+    if (
+        len(task_texts) != 2
+        or not any("Historical owner body." in contents for contents in task_texts)
+        or not any("Later task body." in contents for contents in task_texts)
+    ):
+        raise RuntimeError("Binding repair changed or lost migrated task content.")
+    after_repair = {
+        path: contents
+        for path, contents in _source_files(state.context).items()
+        if path.name != ".ledger-project.toml"
+    }
+    if after_repair != before_repair:
+        raise RuntimeError("Binding repair changed non-binding mount contents.")
+    if any(
+        path.read_bytes() != contents for path, contents in historical_evidence.items()
+    ):
+        raise RuntimeError(
+            "Binding repair rewrote historical receipt or journal evidence."
+        )
+    _assert_sources_in_backups(state.context, source_files, initial)
     _run_doctor(provider, cwd=state.context.project_root, env=env, log=log)
 
 

@@ -4,13 +4,23 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from ledgercore import parse_ledger_manifest_v3, write_ledger_manifest
+from ledgercore import (
+    StorageBinding,
+    initialize_config_binding,
+    initialize_storage_binding,
+    parse_ledger_manifest_v3,
+    write_ledger_manifest,
+    write_storage_binding,
+)
 
 from ledgermigrate.engine import build_plan
 from ledgermigrate.tools.taskledger import provider as provider_module
 from ledgermigrate.tools.taskledger.context import (
     TaskledgerContext,
     load_taskledger_context,
+)
+from ledgermigrate.tools.taskledger.migrations.layout6_apply import (
+    verify_taskledger_layout7,
 )
 from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
 
@@ -180,3 +190,105 @@ def test_canonical_project_without_taskledger_registration_is_not_taskledger(
 
     assert load_taskledger_context(project) is None
     assert TaskledgerProvider().detect(project).status == "not_found"
+
+
+def test_layout7_verification_reports_nonempty_unbound_mount(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {
+                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
+                "name": "migration-fixture",
+            },
+            "ledgers": {
+                "taskledger": {
+                    "mounts": {
+                        name: {"storage": "project"}
+                        for name in ("data", "logs", "runtime", "indexes")
+                    }
+                }
+            },
+        }
+    )
+    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
+
+    context = load_taskledger_context(project)
+    assert context is not None
+    context.mounts["data"].mkdir(parents=True)
+    context.storage_path.write_text(
+        yaml.safe_dump({"storage_layout_version": 7, "record_schema_version": 1}),
+        encoding="utf-8",
+    )
+    context = load_taskledger_context(project)
+    assert context is not None
+    runtime = context.mounts["runtime"]
+    runtime.mkdir(parents=True)
+    (runtime / "legacy-runtime.log").write_text("history\n", encoding="utf-8")
+
+    errors = verify_taskledger_layout7(context)
+
+    assert any(
+        "unbound non-empty storage directory" in error and str(runtime) in error
+        for error in errors
+    )
+    assert not (runtime / ".ledger-project.toml").exists()
+
+
+def test_layout7_binding_validation_allows_missing_valid_and_rejects_mismatch(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = parse_ledger_manifest_v3(
+        {
+            "schema_version": 3,
+            "project": {
+                "uuid": "081c7c05-2d10-42b7-9b37-3d814c2f400a",
+                "name": "migration-fixture",
+            },
+            "ledgers": {
+                "taskledger": {
+                    "mounts": {
+                        name: {"storage": "project"}
+                        for name in ("data", "logs", "runtime", "indexes")
+                    }
+                }
+            },
+        }
+    )
+    write_ledger_manifest(project / ".ledger" / "ledger.toml", manifest)
+    context = load_taskledger_context(project)
+    assert context is not None
+    assert context.ledger_layout is not None
+
+    errors = verify_taskledger_layout7(context)
+    assert not any("Ledgercore storage binding invalid" in error for error in errors)
+    assert not any(
+        (mount / ".ledger-project.toml").exists() for mount in context.mounts.values()
+    )
+
+    runtime = context.ledger_layout.mounts["runtime"]
+    initialize_storage_binding(runtime)
+    initialize_config_binding(context.ledger_layout)
+    (runtime.path / "runtime.log").write_text("history\n", encoding="utf-8")
+    errors = verify_taskledger_layout7(context)
+    assert not any("Ledgercore storage binding invalid" in error for error in errors), (
+        errors
+    )
+
+    write_storage_binding(
+        runtime.path,
+        StorageBinding(
+            schema_version=1,
+            layout_version=3,
+            project_uuid="7cc6cf89-8f5b-4d15-b098-45da12b08a42",
+            project_name="other-project",
+            tool="taskledger",
+            mount="runtime",
+            storage="project",
+        ),
+    )
+    errors = verify_taskledger_layout7(context)
+    assert any("binding mismatch" in error and "runtime" in error for error in errors)

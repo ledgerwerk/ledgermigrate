@@ -204,6 +204,91 @@ def apply_command(
         raise typer.Exit(2) from exc
 
 
+@app.command("recovery-plan")
+def recovery_plan_command(
+    migration_plan_path: Path = typer.Option(..., "--migration-plan"),  # noqa: B008
+    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        migration_plan = read_plan(migration_plan_path)
+        provider = get_provider(migration_plan.tool)
+        payload = provider.build_recovery_plan(migration_plan)
+        if output is not None:
+            write_json(output, payload)
+        _emit(payload, as_json)
+        if payload.get("blockers"):
+            raise typer.Exit(3)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except KeyError as exc:
+        error = LedgerMigrateError(
+            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
+@app.command("apply-recovery")
+def apply_recovery_command(
+    recovery_plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
+    migration_plan_path: Path = typer.Option(..., "--migration-plan"),  # noqa: B008
+    accept_backup_drift: bool = typer.Option(
+        False,
+        "--accept-backup-drift",
+        help="Explicitly accept recorded drift in original backup evidence.",
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        recovery_plan = json.loads(recovery_plan_path.read_text(encoding="utf-8"))
+        if not isinstance(recovery_plan, dict):
+            raise LedgerMigrateError(
+                "Recovery plan must be a JSON object.",
+                code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
+            )
+        migration_plan = read_plan(migration_plan_path)
+        provider = get_provider(migration_plan.tool)
+        drift = [
+            item
+            for item in recovery_plan.get("backup_evidence", [])
+            if isinstance(item, dict)
+            and item.get("status") not in {"verified", "missing_empty"}
+        ]
+        if (
+            drift
+            and not accept_backup_drift
+            and recovery_plan.get("status") != "current"
+        ):
+            raise LedgerMigrateError(
+                "Original backups have recorded drift. Review the plan and rerun with "
+                "--accept-backup-drift to authorize binding/index recovery.",
+                code="TASKLEDGER_LAYOUT7_BACKUP_DRIFT_REVIEW_REQUIRED",
+                details={"backup_evidence": drift},
+            )
+        result = provider.apply_recovery_plan(
+            recovery_plan, migration_plan, accept_backup_drift=accept_backup_drift
+        )
+        _emit(result, as_json)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        error = LedgerMigrateError(
+            f"Unable to read recovery plan: {exc}",
+            code="TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID",
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+    except KeyError as exc:
+        error = LedgerMigrateError(
+            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
 @app.command("verify")
 def verify_command(
     tool: str = typer.Option(..., "--tool"),

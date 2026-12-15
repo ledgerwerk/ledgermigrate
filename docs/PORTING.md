@@ -26,12 +26,40 @@ families (v0.6.0-v0.6.11), layout 6 (v0.7.0-v0.8.6), and current layout 7
 validation for migrated projects. The report and per-tag logs are retained in
 `/tmp/taskledger-41tag-benchmark-0003/`.
 
-Ten supplemental recovery fixtures are intentionally synthetic because released
-versions do not naturally produce interrupted publication, corrupted backups,
-ambiguous mixed task ownership, or reviewed event-map v2 inputs. The fixture TOML
-records the synthetic reason for every case. The suite covers five apply/resume/
-rollback paths and five blocking paths, all with current-doctor or source-integrity
-assertions.
+Eleven supplemental recovery fixtures are intentionally synthetic because released
+Taskledger versions do not naturally produce interrupted publication, corrupted
+backups, ambiguous mixed task ownership, reviewed event-map v2 inputs, or completed
+migrations missing secondary mount bindings. The fixture TOML records the reason for
+each case. Six fixtures exercise apply, resume, rollback, or completed-receipt repair;
+five exercise blocking paths. These scenarios supplement safety coverage and do not
+count as historical release-tag coverage. The historical benchmark remains the
+separate evidence for formats produced by released versions.
+
+### Ledgercore mount ownership invariant
+
+A healthy Taskledger layout 7 project must validate every actual Ledgercore-declared
+mount binding. Binding markers record the project UUID, tool, layout, mount identity,
+and storage class. Taskledger logical aliases do not create additional ownership
+claims. In particular, aliases that share a physical root must not receive conflicting
+markers. Verification is read-only. Migration preserves valid markers, initializes
+missing markers only on roots published by the reviewed transaction, and blocks on
+mismatched ownership.
+
+For an already-completed migration, recovery requires the same reviewed plan and
+matching complete provider receipt, journal, source fingerprint, published-root
+ownership, and verified physical-backup evidence. It initializes only missing
+markers, writes separate recovery evidence, and never recopies task data. A repeated
+apply is a no-op.
+
+When original backup checks fail, use the separate `recovery-plan` workflow rather than
+weakening same-plan repair. The plan reports physical backup drift, accepts a missing
+backup path as empty only when the migration journal records the empty-tree digest,
+binds current mount fingerprints, and includes separate snapshots before repair. It may
+repair only missing owned bindings and task-index `mtime_ns` fields whose task paths and
+sizes still validate. Review and approve the generated recovery plan before applying it;
+`--accept-backup-drift` explicitly acknowledges the recorded discrepancy but does not
+bless old hashes or recover missing bytes. The recovery journal is separate, and original
+receipts, migration journal, backups, task content, and source remain unchanged.
 
 Recovery safety contracts:
 

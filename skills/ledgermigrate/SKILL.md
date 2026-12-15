@@ -2,6 +2,7 @@
 name: ledgermigrate
 description: Inspect, plan, apply, and verify historical Ledgerwerk migrations safely, and develop migration support using historical benchmarks and current tool doctors.
 ---
+
 # ledgermigrate skill
 
 Use this skill when a Ledgerwerk tool reports that its on-disk format is old,
@@ -82,12 +83,29 @@ post-removal tag benchmark passed 41/41; its report and logs are retained under
 `/tmp/taskledger-41tag-benchmark-0003/`. Re-run the full benchmark for each
 candidate. Classification alone is not a passing benchmark result.
 
-The recovery suite supplements release-created fixtures with ten synthetic
-cases. Each case documents why the state is synthetic. Review its source-byte,
-receipt, identity, relationship, pointer, doctor, and blocker assertions before
-changing recovery behavior. Do not direct operators to the removed product
+The recovery suite supplements historical release-tag benchmarks with eleven
+synthetic cases. Each case documents why the state is synthetic. These cases do not
+expand historical release coverage. Review source-byte, receipt, identity,
+relationship, pointer, doctor, and blocker assertions before changing recovery
+behavior.
+
+Layout 7 also requires valid Ledgercore binding markers for every actual declared
+mount. Logical aliases are not separate ownership claims. Completed-receipt repair
+may initialize only missing markers after same-plan receipt, journal, backup, and
+published-root checks. It must not recopy task data. Do not direct operators to
 migration CLI. Taskledger now reports `TASKLEDGER_MIGRATION_REQUIRED` and
 hands the project to Ledgermigrate.
+
+If original backup evidence has drifted or an empty backup path is missing, never rewrite
+its hash or bypass strict same-plan repair. Use `ledgermigrate recovery-plan` to create a
+separate content-bound plan. Review the drift, journal evidence for missing empty roots,
+fresh snapshots, marker actions, and any derived-index mtime repair. The live recovery
+plan requires explicit approval before `apply-recovery`; `--accept-backup-drift` is an
+additional acknowledgement, not evidence that old backup bytes were recovered. Recovery
+must preserve original receipts, migration journal, backups, task records, and source.
+After success, rerunning `recovery-plan` must report `status: current`; applying
+that no-op plan must return `already_recovered` without creating another
+snapshot or journal.
 
 Releaseledger and Archledger detection exists, but their mutating migration
 steps remain unimplemented. Never describe those providers as migration-ready.

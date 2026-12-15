@@ -5,15 +5,24 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import stat
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import yaml
-from ledgercore import parse_uuid7
+from ledgercore import (
+    StorageBinding,
+    parse_uuid7,
+)
 from ledgercore.frontmatter import read_front_matter_document
+from ledgercore.storage_binding import (
+    BindingStorage,
+    storage_binding_to_mapping,
+    validate_storage_binding,
+)
 
 from ....errors import PlanError
 from ....models import ProviderPlanResult
@@ -1250,6 +1259,72 @@ def _layout6_source_summary(
     return summary, warnings
 
 
+def _storage_binding_evidence(
+    context: TaskledgerContext, blockers: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    layout = context.ledger_layout
+    if layout is None:
+        return []
+
+    evidence: list[dict[str, object]] = []
+    for name, mount in sorted(layout.mounts.items()):
+        marker = mount.path / ".ledger-project.toml"
+        marker_existed = marker.exists() or marker.is_symlink()
+        action = "initialize"
+        marker_sha256: str | None = None
+        marker_mode: int | None = None
+        reason: str | None = None
+        if marker_existed:
+            if marker.is_symlink() or not marker.is_file():
+                reason = f"binding marker is not a regular file: {marker}"
+            else:
+                validation = validate_storage_binding(mount)
+                if validation.valid:
+                    action = "preserve"
+                    try:
+                        marker_sha256 = hashlib.sha256(marker.read_bytes()).hexdigest()
+                        marker_mode = stat.S_IMODE(marker.stat().st_mode)
+                    except OSError as exc:
+                        action = "conflict"
+                        reason = f"unable to read binding marker {marker}: {exc}"
+                else:
+                    reason = validation.reason or "invalid storage binding"
+            if reason is not None:
+                action = "conflict"
+                blockers.append(
+                    {
+                        "code": "invalid_storage_binding",
+                        "mount": name,
+                        "root": str(mount.path),
+                        "path": str(marker),
+                        "reason": reason,
+                    }
+                )
+        expected = StorageBinding(
+            schema_version=1,
+            layout_version=3,
+            project_uuid=layout.project_uuid,
+            project_name=None,
+            tool=layout.ledger_name,
+            mount=name,
+            storage=cast(BindingStorage, mount.storage),
+        )
+        evidence.append(
+            {
+                "root": str(mount.path),
+                "marker_path": str(marker),
+                "mount": name,
+                "storage": mount.storage,
+                "expected_binding": storage_binding_to_mapping(expected),
+                "marker_existed": marker_existed,
+                "marker_sha256": marker_sha256,
+                "marker_mode": marker_mode,
+                "action": action,
+            }
+        )
+    return evidence
+
+
 def build_layout6_provider_plan(
     context: TaskledgerContext,
     *,
@@ -1539,6 +1614,7 @@ def build_layout6_provider_plan(
     )
     target_paths = _target_paths(context)
     replacements = managed_replacement_candidates(physical_groups)
+    storage_bindings = _storage_binding_evidence(context, blockers)
     backup_paths: dict[str, str] = {}
     physical_backups: list[dict[str, object]] = []
     for group in physical_groups:
@@ -1567,6 +1643,7 @@ def build_layout6_provider_plan(
             "paths": target_paths,
             "managed_replacements": replacements,
             "managed_deletions": managed_deletions,
+            "storage_bindings": storage_bindings,
         },
         "backup_paths": backup_paths,
         "physical_backups": physical_backups,

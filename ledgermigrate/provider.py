@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from .errors import PlanError
 from .fingerprints import fingerprint_paths
@@ -91,6 +92,24 @@ class ToolProvider(ABC):
 
     def apply_already_applied(self, plan: MigrationPlan) -> ApplyResult | None:
         return None
+
+    def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
+        raise PlanError(
+            f"Provider {self.name} does not support recovery plans.",
+            code="LEDGERMIGRATE_RECOVERY_UNSUPPORTED",
+        )
+
+    def apply_recovery_plan(
+        self,
+        recovery_plan: Mapping[str, Any],
+        migration_plan: MigrationPlan,
+        *,
+        accept_backup_drift: bool = False,
+    ) -> Mapping[str, Any]:
+        raise PlanError(
+            f"Provider {self.name} does not support recovery plans.",
+            code="LEDGERMIGRATE_RECOVERY_UNSUPPORTED",
+        )
 
     def semantic_assertions(self, project_root: Path) -> Iterable[str]:
         return ()

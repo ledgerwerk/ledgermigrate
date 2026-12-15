@@ -552,7 +552,7 @@ def test_taskledger_recovery_catalog_covers_release_readiness_states() -> None:
     fixtures = load_recovery_fixtures("taskledger")
     by_name = {fixture.name: fixture for fixture in fixtures}
 
-    assert len(fixtures) == 10
+    assert len(fixtures) == 11
     assert by_name["receipt-relationship-active-rebind"].expected == "apply"
     assert by_name["grouped-event-attribution-v2"].assertions == (
         "event_group_coverage",
@@ -567,6 +567,12 @@ def test_taskledger_recovery_catalog_covers_release_readiness_states() -> None:
     assert by_name["corrupted-backup-blocks-recovery"].blocker == (
         "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
     )
+    binding_repair = by_name["completed-receipt-binding-repair"]
+    assert binding_repair.scenario == "completed_binding_repair"
+    assert binding_repair.expected == "apply"
+    assert "ledgermigrate_verify" in binding_repair.assertions
+    assert "storage_validate" in binding_repair.assertions
+    assert "idempotent_apply" in binding_repair.assertions
     assert all(fixture.synthetic_reason for fixture in fixtures)
 
 

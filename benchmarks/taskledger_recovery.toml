@@ -72,3 +72,18 @@ expected = "block"
 blocker = "TASKLEDGER_LAYOUT7_ROLLBACK_FAILED"
 assertions = ["backup_corruption_detected", "live_state_unchanged"]
 synthetic_reason = "Corrupts a verified backup after interrupted publication and confirms recovery blocks safely."
+
+[[fixture]]
+name = "completed-receipt-binding-repair"
+scenario = "completed_binding_repair"
+expected = "apply"
+assertions = [
+  "same_plan",
+  "idempotent_apply",
+  "bindings",
+  "ledgermigrate_verify",
+  "storage_validate",
+  "current_doctor",
+  "source_bytes",
+]
+synthetic_reason = "Simulates a completed layout-6 to layout-7 migration with missing declared logs/runtime bindings, then repairs them through the same reviewed plan without rewriting task data or historical receipts."

@@ -131,13 +131,56 @@ Recipes may include `plan_inputs` for explicit, reviewed migration decisions and
 `extra_packages` for historical runtime dependencies missing from release
 metadata. Extra packages are installed only from the prepared wheelhouse.
 
+### Taskledger mount bindings
+
+Layout 7 is healthy only when every actual Ledgercore-declared mount has a valid
+binding marker for the project, tool, layout, mount identity, and storage class.
+Taskledger logical aliases are not separate ownership declarations. Aliases sharing
+a physical root must not get conflicting markers. Verification is read-only.
+Migration preserves valid markers, stages missing markers only for roots published
+by the reviewed transaction, and blocks on mismatched ownership.
+
+A completed migration may repair only missing markers through the same reviewed
+plan after matching receipt, journal, source fingerprint, published-root, and
+physical-backup evidence are validated. Repair is separately journaled, does not
+recopy task data, and is idempotent.
+
+If original backup evidence has drifted or an empty backup path is missing, do not
+rewrite its recorded hash or bypass strict same-plan repair. Generate and review a
+separate recovery plan before applying it:
+
+```bash
+ledgermigrate recovery-plan \
+  --migration-plan /tmp/taskledger-migration.json \
+  --output /tmp/taskledger-recovery.json
+
+# After explicit approval of that plan:
+ledgermigrate apply-recovery \
+  --plan /tmp/taskledger-recovery.json \
+  --migration-plan /tmp/taskledger-migration.json \
+  --accept-backup-drift
+```
+
+The recovery plan records backup drift, accepts missing backups only when the original
+journal proves those roots were empty, and snapshots current published roots before
+repair. It repairs only missing owned bindings and verifiable task-index mtime metadata.
+`--accept-backup-drift` acknowledges the discrepancy. It does not bless old hashes or
+recover missing bytes. Original receipts, migration journal, backups, task records, and
+the legacy source remain unchanged.
+After success, rerunning `recovery-plan` reports `status: current`; applying
+that no-op plan returns `already_recovered` without creating another snapshot
+or journal.
+
 ### Taskledger recovery fixtures
 
-The recovery suite adds ten explicitly synthetic cases for interrupted and
+The recovery suite adds eleven explicitly synthetic cases for interrupted and
 pathological states that released Taskledger versions do not naturally create.
-Each fixture records why it is synthetic. Successful cases assert current
-Taskledger doctor health and semantic preservation; blocking cases assert that
-source mounts remain unchanged.
+These fixtures complement the historical tag benchmark but do not increase its
+release coverage. Each fixture records why it is synthetic. Successful cases
+assert current Taskledger doctor health and semantic preservation; the completed-
+receipt case also runs `ledgermigrate verify`, `taskledger storage validate`, and
+an idempotent same-plan reapply. Blocking cases assert that source mounts remain
+unchanged.
 
 ```bash
 ledgermigrate benchmark recovery --tool taskledger \
