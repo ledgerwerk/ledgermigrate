@@ -12,6 +12,10 @@ old on-disk format:
 
 They must not mutate old storage themselves.
 
+## 0.1.x release scope
+
+Ledgermigrate 0.1.x supports historical Taskledger migration through layout 7. Releaseledger and Archledger providers detect formats, but their historical mutation steps are not implemented. Do not treat 0.1.x as migration support for those products or as project-wide v1 completion.
+
 ## MVP scope
 
 This bootstrap repository provides:
@@ -46,10 +50,7 @@ but their mutating migration steps remain unimplemented.
 | v0.8.7                   | layout 7, current                  | No migration required |
 
 The built-in catalog classifies 41 Taskledger tags from v0.1.0 through v0.8.7.
-The post-removal benchmark against the current Taskledger checkout passed 41/41,
-including the current-format v0.8.7 no-op. Its JSON report and per-tag logs are
-retained in `/tmp/taskledger-41tag-benchmark-0003/`. Re-run the benchmark for each
-candidate; tag classification alone is not evidence of a passing run.
+A previous checkout reported 41/41, with its JSON report and logs under `/tmp/taskledger-41tag-benchmark-0003/`. That temporary evidence is not a release-candidate result. Re-run the benchmark for each candidate and retain the report and logs in durable release or CI storage; tag classification alone is not evidence of a passing run.
 
 ## Install
 
@@ -58,6 +59,7 @@ python -m pip install -e ".[dev]"
 ledgermigrate --help
 ```
 
+Ledgermigrate requires Python 3.11 or newer. If Taskledger runs on Python 3.10, install and run Ledgermigrate from a separate Python 3.11+ migration environment. Ledgermigrate does not need to be installed in Taskledger's runtime environment.
 Dynamic versions are derived from git tags. The source archive has a
 `0.0.0` fallback only so a bootstrap zip can still be installed before it is
 committed to a git repository.
@@ -69,7 +71,10 @@ ledgermigrate inspect --tool taskledger --project /path/to/project
 ledgermigrate plan --tool taskledger --project /path/to/project --output /tmp/plan.json
 ledgermigrate apply --plan /tmp/plan.json
 ledgermigrate verify --tool taskledger --project /path/to/project
+taskledger doctor
 ```
+
+`ledgermigrate verify` checks migration-format state locally. It does not run the current product's health checks. `taskledger doctor` is the authoritative current-product health gate and must pass after migration.
 
 `apply` refuses an unimplemented step and refuses a stale plan whose source
 fingerprint no longer matches the project.

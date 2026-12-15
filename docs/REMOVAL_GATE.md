@@ -5,27 +5,13 @@ Archledger merely because an equivalent function exists here.
 
 ## Current extraction status
 
-- Taskledger's four-step route to layout 7 is implemented, and Taskledger's
-  historical mutation/recovery CLI and modules have been removed. Read-only
-  format detection and the migration-required handoff remain.
-- Ten supplemental Taskledger recovery fixtures are synthetic and document why
-  each state cannot be produced naturally. All ten passed, including when loaded
-  from the built wheel.
-- The built-in catalog covers all 41 Taskledger tags through v0.8.7. The full
-  post-removal benchmark passed 41/41; its JSON report and per-tag logs are
-  retained in `/tmp/taskledger-41tag-benchmark-0003/`.
-- Current Taskledger works without Ledgermigrate installed. Its full suite passed
-  1,619 tests. Ledgermigrate's 159 tests and Ruff check/format, mypy, and compileall checks
-  passed for this checkout.
-- Wheel and sdist build, twine check, offline clean-wheel install, packaged
-  resource lookup, and installed-wheel inspect/plan/apply/verify smoke checks
-  passed. Evidence is under `/tmp/ledgermigrate-package-0003/`.
-- These results satisfy Taskledger's removal gate for this checkout. The
-  project-wide v1 release gate remains open because Releaseledger and Archledger
-  migration steps are unimplemented. Their source tools are not cleared for
-  migration-code removal.
-- No version tag, publication, or release approval is authorized by this work.
-  For each product, removal requires:
+- Taskledger's four-step route to layout 7 is implemented, and Taskledger's historical mutation/recovery CLI and modules have been removed. Read-only format detection and the migration-required handoff remain.
+- Eleven supplemental Taskledger recovery fixtures are synthetic and document why each state cannot be produced naturally. Their results must be rerun for the exact release candidate.
+- The built-in catalog covers all 41 Taskledger tags through v0.8.7. The earlier 41/41 report under `/tmp/taskledger-41tag-benchmark-0003/` is ephemeral historical evidence, not proof for a new candidate. Rerun the full benchmark and retain its JSON report and per-tag logs in durable release or CI storage.
+- Current-format Taskledger must work without Ledgermigrate installed. Run and retain the full current Taskledger suite for the exact candidate. Do not hard-code test counts in this gate; attach the candidate's machine-readable test report instead.
+- Run the full Ledgermigrate test, lint, format, type, compile, build, install, resource, and CLI smoke gates for the exact candidate. Earlier local evidence under `/tmp/ledgermigrate-package-0003/` is ephemeral and is not candidate evidence. Retain reports and artifact hashes in durable release or CI storage.
+- The 0.1.x release scope is Taskledger historical migration support only. Releaseledger and Archledger providers remain detection-only; their mutating migration steps are unimplemented. Therefore the project-wide v1 gate remains open, and those source tools are not cleared for migration-code removal.
+- No version tag, publication, or release approval is authorized by this work. For each product, removal requires:
 
 - supported-format inventory with no unexplained historical gap;
 - benchmark recipe coverage for every release family that produced each format;
