@@ -21,11 +21,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Initialize SHA-256 repository
-      run: |
-        git init --object-format=sha256 "$GITHUB_WORKSPACE"
-        git -C "$GITHUB_WORKSPACE" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         ref: refs/tags/${{ github.event.release.tag_name }}
         fetch-depth: 0
