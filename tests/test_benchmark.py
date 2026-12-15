@@ -455,11 +455,11 @@ def test_installed_wheel_loads_recipes_outside_source_directory(
             str(wheelhouse),
         ],
         cwd=project_root,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
-    assert build.returncode == 0
+    assert build.returncode == 0, build.stdout + build.stderr
     wheel = next(wheelhouse.glob("*.whl"))
     target = tmp_path / "installed"
     subprocess.run(

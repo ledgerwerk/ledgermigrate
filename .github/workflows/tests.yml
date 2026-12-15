@@ -15,7 +15,7 @@ jobs:
         python-version: ${{ matrix.python-version }}
     - name: Install packages
       run: |
-        pip install pytest
+        pip install pytest build 'setuptools>=69' wheel 'setuptools_scm[toml]>=8.0'
         pip install -e .
     - name: Run tests
       if: runner.os != 'Windows'
