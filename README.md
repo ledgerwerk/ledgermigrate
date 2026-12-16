@@ -191,6 +191,22 @@ ledgermigrate benchmark recovery --tool taskledger \
   --work-root /tmp/taskledger-recovery --json
 ```
 
+## Archledger migration verification
+
+The config-v10/source-4 migration classifies failed Ledgercore journals from schema-2 item ownership and storage bindings. Proven Releaseledger or Taskledger history is recorded with per-file hashes and a deterministic journal-set digest in the plan and provider receipt. Those journals remain byte-for-byte unchanged. Malformed, mixed, Archledger-owned, or overlapping history remains blocked for review; this does not implement Releaseledger recovery.
+
+The migration creates the required canonical `data/records/` directory even when the source has no records. Local verification also requires the runtime directories configured by the current Archledger config, including the Arc42 sections directory when enabled. The zero-record case is covered by apply regressions in `tests/test_archledger_project_layout_apply.py` in both absent-destination and placeholder-destination states.
+
+After migrating an Archledger project, run the current product checks:
+
+```bash
+ledgermigrate verify --tool archledger --project PROJECT
+archledger --json doctor
+archledger --json check --strict
+archledger --json source snapshot --reason ledgermigrate-v10-migration
+archledger --json build --strict
+```
+
 ## Target ownership boundary
 
 Runtime imports from `taskledger`, `releaseledger`, or `archledger` are

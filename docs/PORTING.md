@@ -172,6 +172,10 @@ as historical benchmark tags establish producer formats.
 
 Current provider status: the exact `archledger:project-layout-v10-source-4` to `archledger:config-12-layout-3-source-4` edge is implemented and benchmarked against v0.3.1 and v0.3.2, with current doctor, strict check, and strict build passing. Earlier config formats and the generic umbrella route remain unsupported. This is not complete Archledger historical coverage and does not clear product migration code for removal.
 
+The v10 route validates Ledgercore schema-2 migration journals using item-level tool, mount, path, and binding evidence. Proven foreign failed history is preserved byte-for-byte, recorded with per-journal hashes and a journal-set digest in the plan and provider receipt, and revalidated before apply. Mixed, malformed, Archledger-owned, or overlapping history remains blocked. Releaseledger journal recovery is separate and is not performed by this provider.
+
+The migration explicitly ensures `data/records/` exists for zero-record sources. Stage validation, post-activation validation, and provider-local verification require the current runtime's data directories, including the configured Arc42 sections directory when enabled. Zero-record source and placeholder-destination regressions live in `tests/test_archledger_project_layout_apply.py`; the historical benchmark remains record-bearing for its semantic preservation assertions.
+
 ## Porting rule
 
 Do not `cp` a whole product package into `ledgermigrate`. Start from the

@@ -44,9 +44,11 @@ def _project(root: Path) -> None:
     )
 
 
-def _plan(root: Path) -> Any:
+def _plan(root: Path, extra_inputs: dict[str, object] | None = None) -> Any:
     return build_plan(
-        ArchledgerProvider(), root, inputs={"identity_policy": "adopt-project"}
+        ArchledgerProvider(),
+        root,
+        inputs={"identity_policy": "adopt-project", **(extra_inputs or {})},
     )
 
 
@@ -115,6 +117,106 @@ def test_apply_migrates_and_preserves_legacy_source_with_receipt(
     )
     assert provider.detect(tmp_path).status == "current"
     assert (tmp_path / ".ledger/ledger.toml").read_bytes() != original_manifest
+
+
+@pytest.mark.parametrize("placeholder_destination", [False, True])
+def test_zero_record_migration_creates_required_records_directory(
+    tmp_path: Path, placeholder_destination: bool
+) -> None:
+    _project(tmp_path)
+    source_sections = tmp_path / ".ledger/arch/archledger/profiles/arc42/sections"
+    section_names = (
+        "introduction_and_goals",
+        "constraints",
+        "context_and_scope",
+        "solution_strategy",
+        "building_block_view",
+        "runtime_view",
+        "deployment_view",
+        "cross_cutting_concepts",
+        "architecture_decisions",
+        "quality_requirements",
+        "risks_and_technical_debt",
+        "glossary",
+    )
+    for number, name in enumerate(section_names[1:], start=2):
+        (source_sections / f"content-{number:04}.md").write_text(
+            "---\nschema_version: 4\nversion: 1\nstatus: accepted\n"
+            f"section: {name}\n---\n\nAuthored {name}.\n",
+            encoding="utf-8",
+        )
+
+    if placeholder_destination:
+        placeholder = (
+            "---\nschema_version: 4\nversion: 1\nstatus: accepted\n"
+            "section: introduction_and_goals\n---\n\n"
+            "<!-- archledger: add section-level prose here -->\n"
+        )
+        destination = (
+            tmp_path / ".ledger/archledger/data/profiles/arc42/sections/content-0001.md"
+        )
+        destination.parent.mkdir(parents=True)
+        destination.write_text(placeholder, encoding="utf-8")
+
+    provider = ArchledgerProvider()
+    plan = _plan(
+        tmp_path,
+        {"destination_policy": "replace-placeholders"}
+        if placeholder_destination
+        else None,
+    )
+    assert plan.provider_data["inventory"]["records"] == 0
+    assert any(
+        action["kind"] == "ensure-directory"
+        and action["destination"] == ".ledger/archledger/data/records"
+        for action in plan.provider_data["actions"]
+    )
+
+    result = apply_plan(provider, plan)
+
+    records = tmp_path / ".ledger/archledger/data/records"
+    assert result.status == "applied"
+    assert records.is_dir() and not records.is_symlink()
+    assert list(records.iterdir()) == []
+    migrated_sections = tmp_path / ".ledger/archledger/data/profiles/arc42/sections"
+    assert len(list(migrated_sections.glob("*.md"))) == 12
+    assert provider.verify_local(tmp_path).status == "current"
+
+
+def test_provider_verification_rejects_missing_runtime_directories(
+    tmp_path: Path,
+) -> None:
+    _project(tmp_path)
+    provider = ArchledgerProvider()
+    apply_plan(provider, _plan(tmp_path))
+    data_root = tmp_path / ".ledger/archledger/data"
+    records = data_root / "records"
+    records.rmdir()
+
+    assert provider.verify_local(tmp_path).status == "unsupported"
+
+    records.mkdir()
+    sections = data_root / "profiles/arc42/sections"
+    for section in sections.glob("*.md"):
+        section.unlink()
+    sections.rmdir()
+    assert provider.verify_local(tmp_path).status == "unsupported"
+
+
+def test_provider_verification_rejects_unsafe_sections_path(tmp_path: Path) -> None:
+    _project(tmp_path)
+    provider = ArchledgerProvider()
+    apply_plan(provider, _plan(tmp_path))
+    config = tmp_path / ".ledger/archledger/config.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            'sections_dir = "profiles/arc42/sections"',
+            'sections_dir = "../outside"',
+        ),
+        encoding="utf-8",
+    )
+
+    assert provider.verify_local(tmp_path).status == "unsupported"
 
 
 def test_apply_rolls_back_target_and_manifest_after_activation_failure(

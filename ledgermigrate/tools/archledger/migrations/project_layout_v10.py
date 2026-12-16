@@ -6,10 +6,11 @@ import re
 import shutil
 import stat
 from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import tomlkit
+import tomllib
 import yaml
 from ledgercore import StorageBinding
 from ledgercore.atomic import atomic_write_text
@@ -18,6 +19,7 @@ from ledgercore.frontmatter import split_front_matter_text
 from ledgercore.manifest import parse_ledger_manifest_v3
 from ledgercore.storage_binding import (
     read_storage_binding,
+    storage_binding_from_mapping,
     storage_binding_to_mapping,
     storage_bindings_match,
     write_storage_binding,
@@ -27,7 +29,6 @@ from ledgercore.yamlio import write_yaml
 from ....errors import PlanError
 from ....fingerprints import fingerprint_paths
 from ....models import Detection, MigrationPlan, ProviderPlanResult, StepSpec
-from ...common import read_toml
 from ..context import ArchledgerContext, LegacyCandidate, discover_archledger_context
 
 STEP_ID = "archledger-project-layout-v10-to-current"
@@ -1052,88 +1053,426 @@ def _source_safety_blockers(
     return blockers
 
 
-def _string_values(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        return [item for child in value.values() for item in _string_values(child)]
-    if isinstance(value, list):
-        return [item for child in value for item in _string_values(child)]
-    return []
+def _journal_items(payload: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, Mapping) or not raw_items:
+        return None
+    indexed: list[tuple[int, Mapping[str, Any]]] = []
+    for key, value in raw_items.items():
+        if (
+            not isinstance(key, str)
+            or not key.isdecimal()
+            or str(int(key)) != key
+            or not isinstance(value, Mapping)
+        ):
+            return None
+        indexed.append((int(key), value))
+    indexed.sort(key=lambda item: item[0])
+    if [index for index, _item in indexed] != list(range(len(indexed))):
+        return None
+    return [item for _index, item in indexed]
+
+
+def _journal_path_parts(value: str) -> tuple[str, ...] | None:
+    if not value or "\x00" in value or "\\" in value:
+        return None
+    path = PurePosixPath(value)
+    if ".." in path.parts:
+        return None
+    try:
+        ledger_index = path.parts.index(".ledger")
+    except ValueError:
+        return None
+    if not path.is_absolute() and ledger_index != 0:
+        return None
+    suffix = path.parts[ledger_index:]
+    return tuple(suffix) if suffix else None
+
+
+def _path_prefix(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    return len(left) <= len(right) and right[: len(left)] == left
+
+
+def _journal_path_overlaps_archledger(value: str) -> bool:
+    parts = _journal_path_parts(value)
+    protected = (
+        (".ledger", "archledger"),
+        (".ledger", "arch", "archledger"),
+        (".ledger", "arch", "archledger.toml"),
+        (".ledger", "ledger.toml"),
+    )
+    if parts is not None and any(
+        _path_prefix(parts, path) or _path_prefix(path, parts) for path in protected
+    ):
+        return True
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    return any(
+        path.parts[index : index + 3] == (".cache", "ledgerwerk", "archledger")
+        for index, part in enumerate(path.parts)
+        if part == ".cache"
+    )
+
+
+def _journal_path_matches_binding(
+    value: str,
+    tool: str,
+    project_uuid: str,
+    binding: StorageBinding,
+    strategy: str,
+) -> bool:
+    parts = _journal_path_parts(value)
+    if (
+        parts is not None
+        and binding.storage == "project"
+        and len(parts) >= 3
+        and parts[1] == tool
+    ):
+        return True
+    if (
+        binding.storage != "cache"
+        or binding.mount != "indexes"
+        or strategy != "rebuild"
+        or not value
+        or "\\" in value
+    ):
+        return False
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    expected = (".cache", "ledgerwerk", tool, project_uuid)
+    for index, part in enumerate(path.parts):
+        if part == ".cache" and path.parts[index : index + 4] == expected:
+            return len(path.parts) >= index + 6 and path.parts[-1] == "indexes"
+    return False
+
+
+def _valid_journal_binding(
+    raw: object,
+    *,
+    project_uuid: str,
+    tool: str,
+    expected_mount: str,
+) -> StorageBinding | None:
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        binding = storage_binding_from_mapping(
+            raw, source="Ledgercore migration journal"
+        )
+    except StorageBindingError:
+        return None
+    if (
+        binding.project_uuid != project_uuid
+        or binding.tool != tool
+        or binding.mount != expected_mount
+    ):
+        return None
+    return binding
+
+
+def _journal_header(
+    payload: Mapping[str, Any], relative: str, sha256: str
+) -> tuple[dict[str, Any], str | None, str | None]:
+    finding: dict[str, Any] = {"path": relative, "sha256": sha256}
+    schema_version = payload.get("schema_version")
+    migration_id = payload.get("migration_id")
+    project_uuid = payload.get("project_uuid")
+    project_root = payload.get("project_root")
+    phase = payload.get("phase", payload.get("status"))
+    source_removed = payload.get("source_removed")
+    items_completed = payload.get("items_completed")
+    if isinstance(schema_version, int) and not isinstance(schema_version, bool):
+        finding["schema_version"] = schema_version
+    for key, value in (
+        ("migration_id", migration_id),
+        ("project_uuid", project_uuid),
+        ("project_root", project_root),
+        ("phase", phase),
+    ):
+        if isinstance(value, str):
+            finding[key] = value
+    if isinstance(source_removed, bool):
+        finding["source_removed"] = source_removed
+    if isinstance(items_completed, int) and not isinstance(items_completed, bool):
+        finding["items_completed"] = items_completed
+    if schema_version != 2:
+        return finding, None, "unsupported journal schema"
+    if (
+        not isinstance(migration_id, str)
+        or not migration_id
+        or not isinstance(project_uuid, str)
+        or not isinstance(project_root, str)
+        or not project_root
+        or not isinstance(phase, str)
+        or not isinstance(source_removed, bool)
+        or isinstance(items_completed, bool)
+        or not isinstance(items_completed, int)
+        or items_completed < 0
+        or payload.get("mode") not in ("copy", "move")
+        or payload.get("verify") not in ("sha256", "size")
+    ):
+        return finding, None, "malformed journal identity or state"
+    if phase not in {
+        "failed",
+        "incomplete",
+        "planned",
+        "copying",
+        "verified",
+        "config-switched",
+        "complete",
+    }:
+        return finding, None, "unknown journal phase"
+    return finding, phase, None
+
+
+def _journal_item_evidence(
+    items: Sequence[Mapping[str, Any]], project_uuid: str
+) -> tuple[set[str], set[str], str | None]:
+    tools: set[str] = set()
+    overlap_paths: set[str] = set()
+    malformed_reason: str | None = None
+    for item in items:
+        tool = item.get("tool")
+        mount = item.get("mount")
+        component = item.get("component")
+        source = item.get("source")
+        destination = item.get("destination")
+        strategy = item.get("strategy")
+        if isinstance(tool, str):
+            tools.add(tool)
+        if isinstance(source, str) and _journal_path_overlaps_archledger(source):
+            overlap_paths.add(source)
+        if isinstance(destination, str) and _journal_path_overlaps_archledger(
+            destination
+        ):
+            overlap_paths.add(destination)
+        if (
+            not isinstance(tool, str)
+            or tool not in {"taskledger", "releaseledger", "archledger"}
+            or not isinstance(mount, str)
+            or not mount
+            or component not in ("config", "mount")
+            or not isinstance(source, str)
+            or not isinstance(destination, str)
+            or not isinstance(strategy, str)
+            or strategy not in {"copy", "rebuild", "noop"}
+        ):
+            malformed_reason = malformed_reason or "malformed journal item"
+            continue
+        if (component == "config") != (mount == "config"):
+            malformed_reason = malformed_reason or "component and mount do not match"
+            continue
+        source_mount = (
+            "data"
+            if component == "mount" and mount == "indexes" and strategy == "rebuild"
+            else mount
+        )
+        source_binding = _valid_journal_binding(
+            item.get("source_binding"),
+            project_uuid=project_uuid,
+            tool=tool,
+            expected_mount=source_mount,
+        )
+        destination_binding = _valid_journal_binding(
+            item.get("destination_binding"),
+            project_uuid=project_uuid,
+            tool=tool,
+            expected_mount=mount,
+        )
+        if source_binding is None or destination_binding is None:
+            malformed_reason = malformed_reason or "journal item binding mismatch"
+            continue
+        for item_path, binding in (
+            (source, source_binding),
+            (destination, destination_binding),
+        ):
+            if not _journal_path_matches_binding(
+                item_path, tool, project_uuid, binding, strategy
+            ):
+                malformed_reason = (
+                    malformed_reason or "unknown journal path relationship"
+                )
+    return tools, overlap_paths, malformed_reason
+
+
+def _classify_journal(
+    context: ArchledgerContext,
+    path: Path,
+    payload: Mapping[str, Any],
+    sha256: str,
+) -> tuple[dict[str, Any], str]:
+    relative = path.relative_to(context.project_root).as_posix()
+    finding, phase, header_error = _journal_header(payload, relative, sha256)
+
+    def classified(
+        result: str, reason: str | None = None
+    ) -> tuple[dict[str, Any], str]:
+        finding["classification"] = result
+        if reason is not None:
+            finding["reason"] = reason
+        return finding, result
+
+    if header_error is not None:
+        return classified("ambiguous-history", header_error)
+    project_uuid = payload.get("project_uuid")
+    if not isinstance(project_uuid, str):
+        return classified("ambiguous-history", "missing project UUID")
+    manifest_uuid = _project_uuid(context.manifest)
+    if manifest_uuid is None or project_uuid != manifest_uuid:
+        return classified(
+            "ambiguous-history",
+            "journal project UUID differs from the Ledgercore manifest",
+        )
+    items = _journal_items(payload)
+    if items is None:
+        return classified(
+            "ambiguous-history", "malformed or non-contiguous journal items"
+        )
+    finding["item_count"] = len(items)
+    items_completed = payload.get("items_completed")
+    if not isinstance(items_completed, int) or items_completed > len(items):
+        return classified("ambiguous-history", "invalid completed-item count")
+    tools, overlap_paths, item_error = _journal_item_evidence(items, project_uuid)
+    finding["tools"] = sorted(tools)
+    if overlap_paths:
+        finding["overlap_paths"] = sorted(overlap_paths)
+        return classified("overlapping-archledger-history")
+    if item_error is not None:
+        return classified("ambiguous-history", item_error)
+    if phase == "complete":
+        return classified("completed-history")
+    if len(tools) != 1:
+        return classified(
+            "ambiguous-history", "journal items have mixed tool ownership"
+        )
+    tool = next(iter(tools))
+    if tool == "archledger":
+        return classified("same-tool-recovery-required")
+    if tool in {"releaseledger", "taskledger"}:
+        return classified("foreign-tool-history")
+    return classified("ambiguous-history", "unknown journal tool")
 
 
 def _journal_plan(
     context: ArchledgerContext,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], tuple[str, ...]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], tuple[str, ...], str]:
     journal_root = context.project_root / ".ledger" / "migrations"
     findings: list[dict[str, Any]] = []
     blockers: list[dict[str, Any]] = []
+    digest_rows: list[bytes] = []
     foreign_count = 0
-    if not journal_root.exists():
-        return findings, blockers, ()
-    for path in sorted(journal_root.glob("*.toml"), key=lambda item: item.name):
-        relative = path.relative_to(context.project_root).as_posix()
-        payload = None if path.is_symlink() else read_toml(path)
-        if payload is None:
-            classification = "ambiguous-history"
-            finding = {
-                "path": relative,
-                "classification": classification,
-                "phase": "unknown",
-            }
-            findings.append(finding)
-            blockers.append(
-                {
-                    "code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY",
-                    "path": relative,
-                }
-            )
-            continue
-        phase = payload.get("phase", payload.get("status"))
-        if phase not in {"failed", "incomplete"}:
-            continue
-        values = _string_values(payload)
-        text = " ".join(values).lower()
-        tool = payload.get("tool")
-        if "archledger" in text:
-            classification = "overlapping-archledger-history"
-            blockers.append(
-                {
-                    "code": "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP",
-                    "path": relative,
-                }
-            )
-        elif (
-            isinstance(tool, str)
-            and tool.lower()
-            in {
-                "releaseledger",
-                "taskledger",
-            }
-            and tool.lower() in text
-        ):
-            classification = "foreign-tool-history"
-            foreign_count += 1
-        else:
-            classification = "ambiguous-history"
-            blockers.append(
-                {
-                    "code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY",
-                    "path": relative,
-                }
-            )
+
+    if journal_root.is_symlink():
+        relative = journal_root.relative_to(context.project_root).as_posix()
         findings.append(
-            {"path": relative, "classification": classification, "phase": phase}
+            {
+                "path": relative,
+                "classification": "ambiguous-history",
+                "reason": "migration journal directory is a symlink",
+                "sha256": None,
+            }
         )
+        blockers.append(
+            {"code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY", "path": relative}
+        )
+        digest_rows.append(f"{relative}\0unreadable\n".encode())
+    elif journal_root.exists() and not journal_root.is_dir():
+        relative = journal_root.relative_to(context.project_root).as_posix()
+        findings.append(
+            {
+                "path": relative,
+                "classification": "ambiguous-history",
+                "reason": "migration journal path is not a directory",
+                "sha256": None,
+            }
+        )
+        blockers.append(
+            {"code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY", "path": relative}
+        )
+        digest_rows.append(f"{relative}\0unreadable\n".encode())
+    elif journal_root.is_dir():
+        for path in sorted(journal_root.glob("*.toml"), key=lambda item: item.name):
+            relative = path.relative_to(context.project_root).as_posix()
+            try:
+                mode = path.lstat().st_mode
+                if not stat.S_ISREG(mode):
+                    raise OSError("journal is not a regular file")
+                raw = path.read_bytes()
+                journal_sha256 = hashlib.sha256(raw).hexdigest()
+            except OSError:
+                finding = {
+                    "path": relative,
+                    "classification": "ambiguous-history",
+                    "reason": "journal is unreadable or is a symlink",
+                    "sha256": None,
+                    "phase": "unknown",
+                }
+                findings.append(finding)
+                blockers.append(
+                    {
+                        "code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY",
+                        "path": relative,
+                    }
+                )
+                digest_rows.append(f"{relative}\0unreadable\n".encode())
+                continue
+            digest_rows.append(f"{relative}\0{journal_sha256}\n".encode())
+            try:
+                payload = tomllib.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                payload = None
+            if not isinstance(payload, Mapping):
+                finding = {
+                    "path": relative,
+                    "classification": "ambiguous-history",
+                    "reason": "journal is malformed TOML",
+                    "sha256": journal_sha256,
+                    "phase": "unknown",
+                }
+                classification = "ambiguous-history"
+            else:
+                finding, classification = _classify_journal(
+                    context, path, payload, journal_sha256
+                )
+            findings.append(finding)
+            if classification == "foreign-tool-history":
+                if finding.get("phase") != "complete":
+                    foreign_count += 1
+            elif classification == "overlapping-archledger-history":
+                blockers.append(
+                    {
+                        "code": "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP",
+                        "path": relative,
+                    }
+                )
+            elif classification == "same-tool-recovery-required":
+                blockers.append(
+                    {
+                        "code": "ARCHLEDGER_SAME_TOOL_RECOVERY_REQUIRED",
+                        "path": relative,
+                    }
+                )
+            elif classification == "ambiguous-history":
+                blockers.append(
+                    {
+                        "code": "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY",
+                        "path": relative,
+                    }
+                )
+
+    journal_set_sha256 = "sha256:" + hashlib.sha256(b"".join(digest_rows)).hexdigest()
     warnings: tuple[str, ...] = ()
     if foreign_count:
         warning = (
-            f"{foreign_count} failed Ledgercore migration journals were found, but all "
-            "inspected failures refer to other Ledgerwerk tools and do not "
+            f"{foreign_count} failed or incomplete Ledgercore migration "
+            "journals were found, but all "
+            "inspected failures are content-bound to other Ledgerwerk tools and do not "
             "overlap this Archledger migration. They were not modified."
         )
         warnings = (warning,)
-    return findings, blockers, warnings
+    return findings, blockers, warnings, journal_set_sha256
 
 
 def _stage_destination(stage: Path, action: Mapping[str, Any]) -> Path | None:
@@ -1259,6 +1598,76 @@ def _stage_manifest_action(stage_parent: Path, action: Mapping[str, Any]) -> Non
     atomic_write_text(stage_parent / "ledger.toml", output)
 
 
+def archledger_required_directories(
+    config: Mapping[str, Any], data_root: Path
+) -> tuple[Path, ...]:
+    profiles = config.get("profiles", {})
+    if not isinstance(profiles, Mapping):
+        raise TypeError("profiles must be a table")
+    enabled = profiles.get("enabled", ["arc42"])
+    if not isinstance(enabled, Sequence) or isinstance(enabled, (str, bytes)):
+        raise TypeError("profiles.enabled must be a string array")
+    if not enabled or not all(isinstance(item, str) and item for item in enabled):
+        raise ValueError("profiles.enabled must be a non-empty string array")
+    directories = [data_root / "records"]
+    if "arc42" in enabled:
+        arc42 = profiles.get("arc42", {})
+        if not isinstance(arc42, Mapping):
+            raise TypeError("profiles.arc42 must be a table")
+        sections_dir = arc42.get("sections_dir", "profiles/arc42/sections")
+        if not isinstance(sections_dir, str):
+            raise TypeError("profiles.arc42.sections_dir must be a string")
+        if not sections_dir or "\\" in sections_dir:
+            raise ValueError("profiles.arc42.sections_dir must be a relative path")
+        relative = PurePosixPath(sections_dir)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("profiles.arc42.sections_dir escapes the data root")
+        directories.append(data_root.joinpath(*relative.parts))
+    return tuple(directories)
+
+
+def is_real_directory(path: Path, root: Path) -> bool:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    current = root
+    for part in ("", *relative.parts):
+        if part:
+            current = current / part
+        try:
+            mode = current.lstat().st_mode
+        except OSError:
+            return False
+        if not stat.S_ISDIR(mode):
+            return False
+    return True
+
+
+def _ensure_stage_directory(stage: Path, destination: Path) -> None:
+    try:
+        relative = destination.relative_to(stage)
+    except ValueError as exc:
+        raise PlanError(
+            "Archledger directory action escapes the staged target.",
+            code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+        ) from exc
+    current = stage
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            raise PlanError(
+                f"Archledger directory action has an unsafe parent: {current}",
+                code="ARCHLEDGER_STAGE_INVALID",
+            )
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise PlanError(
+            f"Archledger required directory is not a real directory: {destination}",
+            code="ARCHLEDGER_STAGE_INVALID",
+        )
+    destination.mkdir(parents=True, exist_ok=True)
+
+
 def _apply_stage_action(
     project_root: Path,
     stage: Path,
@@ -1290,6 +1699,8 @@ def _apply_stage_action(
         _stage_binding_action(destination, action)
     elif kind == "write-storage-metadata":
         _stage_storage_action(destination, action)
+    elif kind == "ensure-directory":
+        _ensure_stage_directory(stage, destination)
     elif kind in {"remove-stale-source-state", "remove-invalid-document-state"}:
         if destination.exists():
             _verify_stage_hash(destination, action.get("prior_destination_sha256"))
@@ -1415,6 +1826,20 @@ def _validate_staged_config(stage: Path) -> None:
             "Staged Archledger config retains legacy identity fields.",
             code="ARCHLEDGER_STAGE_INVALID",
         )
+    try:
+        required_directories = archledger_required_directories(document, stage / "data")
+    except (TypeError, ValueError) as exc:
+        raise PlanError(
+            f"Staged Archledger config has unsafe required paths: {exc}",
+            code="ARCHLEDGER_STAGE_INVALID",
+        ) from exc
+    for directory in required_directories:
+        if not is_real_directory(directory, stage / "data"):
+            raise PlanError(
+                f"Staged Archledger required directory is missing or unsafe: "
+                f"{directory}",
+                code="ARCHLEDGER_STAGE_INVALID",
+            )
 
 
 def _validate_manifest_action(
@@ -1668,7 +2093,13 @@ def _validate_stage_actions(stage: Path, plan: MigrationPlan) -> None:
                 "Archledger action is outside the canonical target.",
                 code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
             )
-        if kind in {"remove-stale-source-state", "remove-invalid-document-state"}:
+        if kind == "ensure-directory":
+            if not is_real_directory(destination, stage):
+                raise PlanError(
+                    f"Planned Archledger directory is missing or unsafe: {destination}",
+                    code="ARCHLEDGER_STAGE_INVALID",
+                )
+        elif kind in {"remove-stale-source-state", "remove-invalid-document-state"}:
             if destination.exists():
                 raise PlanError(
                     f"Staged Archledger state should have been removed: {destination}",
@@ -1817,10 +2248,37 @@ def build_project_layout_plan(
             ) = _state_actions(context, candidate, manifest_uuid or "")
             actions.extend(state_actions)
             action_blockers.extend(state_blockers)
+        records_path = context.canonical_data_root / "records"
+        if (
+            context.canonical_config_path.parent.is_symlink()
+            or context.canonical_data_root.is_symlink()
+            or records_path.is_symlink()
+            or (records_path.exists() and not records_path.is_dir())
+        ):
+            action_blockers.append(
+                {
+                    "code": "ARCHLEDGER_REQUIRED_DIRECTORY_CONFLICT",
+                    "path": records_path.relative_to(context.project_root).as_posix(),
+                }
+            )
+        elif not records_path.exists():
+            actions.append(
+                {
+                    "kind": "ensure-directory",
+                    "destination": records_path.relative_to(
+                        context.project_root
+                    ).as_posix(),
+                }
+            )
     actions.sort(key=lambda item: str(item["destination"]))
     blockers.extend(action_blockers)
 
-    journal_findings, journal_blockers, journal_warnings = _journal_plan(context)
+    (
+        journal_findings,
+        journal_blockers,
+        journal_warnings,
+        journal_set_sha256,
+    ) = _journal_plan(context)
     blockers.extend(journal_blockers)
     source_paths = [
         context.manifest_path,
@@ -1878,6 +2336,7 @@ def build_project_layout_plan(
         "actions": actions,
         "legacy_source_fingerprint": legacy_fingerprint,
         "journal_findings": journal_findings,
+        "journal_set_sha256": journal_set_sha256,
         "source_state": source_state_info,
         "document_state": document_state_info,
     }

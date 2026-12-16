@@ -16,8 +16,8 @@ from ledgercore import (
 )
 
 from ledgermigrate.backup import create_backup
-from ledgermigrate.engine import build_plan
-from ledgermigrate.errors import PlanError
+from ledgermigrate.engine import apply_plan, build_plan
+from ledgermigrate.errors import ApplyError, PlanError
 from ledgermigrate.tools.archledger.migrations.project_layout_v10 import (
     _transform_legacy_config,
     build_project_layout_stage,
@@ -29,6 +29,8 @@ from ledgermigrate.tools.archledger.provider import ArchledgerProvider
 
 MANIFEST_UUID = "1d41c550-f0e8-4d08-89ac-a2f7cc4f9c7c"
 LEGACY_UUID = "565c0312-b531-4d07-aa1f-32c796f58dae"
+AMBIGUOUS_HISTORY = "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY"
+OVERLAPPING_HISTORY = "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP"
 
 
 def _project(root: Path) -> None:
@@ -463,6 +465,65 @@ def _write_journal(root: Path, name: str, content: str) -> Path:
     return journal
 
 
+def _schema2_journal(
+    tools: tuple[str, str, str] = ("releaseledger",) * 3,
+    *,
+    project_uuid: str = MANIFEST_UUID,
+    phase: str = "failed",
+    items_completed: int = 0,
+) -> str:
+    document = tomlkit.document()
+    document["schema_version"] = 2
+    document["migration_id"] = "06019391-2e86-4378-80f6-a80828e0cf12"
+    document["project_uuid"] = project_uuid
+    document["phase"] = phase
+    document["mode"] = "copy"
+    document["verify"] = "sha256"
+    document["project_root"] = "/data/data/com.termux/files/home/src/ledgercore"
+    document["items_completed"] = items_completed
+    document["source_removed"] = False
+    items = tomlkit.table()
+    document["items"] = items
+    for index, (tool, mount, component, strategy) in enumerate(
+        (
+            (tools[0], "config", "config", "copy"),
+            (tools[1], "data", "mount", "copy"),
+            (tools[2], "indexes", "mount", "rebuild"),
+        )
+    ):
+        source_mount = "data" if mount == "indexes" and strategy == "rebuild" else mount
+        row = tomlkit.table()
+        row["component"] = component
+        row["tool"] = tool
+        row["mount"] = mount
+        source_path = "data" if mount == "indexes" else f"legacy-{mount}"
+        row["source"] = f".ledger/{tool}/{source_path}"
+        row["destination"] = (
+            f"/home/example/.cache/ledgerwerk/{tool}/{project_uuid}/project/indexes"
+            if mount == "indexes"
+            else f".ledger/{tool}/{mount}"
+        )
+        row["strategy"] = strategy
+        for key, binding_mount, storage in (
+            ("source_binding", source_mount, "project"),
+            (
+                "destination_binding",
+                mount,
+                "cache" if mount == "indexes" else "project",
+            ),
+        ):
+            row[key] = {
+                "schema_version": 1,
+                "layout_version": 3,
+                "project_uuid": project_uuid,
+                "tool": tool,
+                "mount": binding_mount,
+                "storage": storage,
+            }
+        items[str(index)] = row
+    return tomlkit.dumps(document)
+
+
 def test_disjoint_releaseledger_journals_are_warnings_and_unchanged(
     tmp_path: Path,
 ) -> None:
@@ -471,10 +532,7 @@ def test_disjoint_releaseledger_journals_are_warnings_and_unchanged(
         _write_journal(
             tmp_path,
             f"journal-{index:02}.toml",
-            'phase = "failed"\ntool = "releaseledger"\n'
-            'source = ".ledger/releaseledger/config.toml"\n'
-            'destination = ".ledger/releaseledger/data"\n'
-            'error = "releaseledger migration failed"\n',
+            _schema2_journal(items_completed=index % 3),
         )
         for index in range(20)
     ]
@@ -487,59 +545,175 @@ def test_disjoint_releaseledger_journals_are_warnings_and_unchanged(
     findings = plan.provider_data["journal_findings"]
     assert len(findings) == 20
     assert {item["classification"] for item in findings} == {"foreign-tool-history"}
+    assert all(item["tools"] == ["releaseledger"] for item in findings)
+    assert all(len(item["sha256"]) == 64 for item in findings)
+    assert plan.provider_data["journal_set_sha256"].startswith("sha256:")
     assert not any(
-        item["code"]
+        blocker["code"]
         in {
             "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP",
             "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY",
+            "ARCHLEDGER_SAME_TOOL_RECOVERY_REQUIRED",
         }
-        for item in plan.blockers
+        for blocker in plan.blockers
     )
-    assert "20 failed Ledgercore migration journals" in plan.warnings[0]
+    assert "20 failed or incomplete Ledgercore migration journals" in plan.warnings[0]
     assert [path.read_bytes() for path in journals] == original_bytes
 
 
-def test_archledger_journal_overlap_blocks_plan(tmp_path: Path) -> None:
+def _mutated_schema2_journal(change: str) -> str:
+    document = tomlkit.parse(_schema2_journal())
+    if change == "missing-tool":
+        del document["items"]["0"]["tool"]
+    elif change == "unknown-schema":
+        document["schema_version"] = 3
+    elif change == "uuid-mismatch":
+        document["project_uuid"] = "c9a646e6-f243-4acf-b2a2-32c8ec5a0841"
+    elif change == "binding-tool-mismatch":
+        document["items"]["0"]["source_binding"]["tool"] = "taskledger"
+    elif change == "binding-uuid-mismatch":
+        document["items"]["0"]["destination_binding"]["project_uuid"] = (
+            "c9a646e6-f243-4acf-b2a2-32c8ec5a0841"
+        )
+    elif change == "mount-mismatch":
+        document["items"]["1"]["destination_binding"]["mount"] = "indexes"
+    elif change == "mixed-tools":
+        document = tomlkit.parse(
+            _schema2_journal(("releaseledger", "taskledger", "releaseledger"))
+        )
+    elif change == "legacy-overlap":
+        document["items"]["0"]["source"] = ".ledger/arch/archledger.toml"
+    elif change == "manifest-overlap":
+        document["items"]["0"]["destination"] = ".ledger/ledger.toml"
+    elif change == "cache-overlap":
+        document["items"]["2"]["destination"] = (
+            f"/home/example/.cache/ledgerwerk/archledger/"
+            f"{MANIFEST_UUID}/project/indexes"
+        )
+    elif change == "unknown-destination":
+        document["items"]["2"]["destination"] = "/var/tmp/unrelated/indexes"
+    return tomlkit.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("change", "classification", "blocker_code"),
+    [
+        ("missing-tool", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("unknown-schema", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("uuid-mismatch", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("binding-tool-mismatch", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("binding-uuid-mismatch", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("mount-mismatch", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("mixed-tools", "ambiguous-history", AMBIGUOUS_HISTORY),
+        ("legacy-overlap", "overlapping-archledger-history", OVERLAPPING_HISTORY),
+        ("manifest-overlap", "overlapping-archledger-history", OVERLAPPING_HISTORY),
+        ("cache-overlap", "overlapping-archledger-history", OVERLAPPING_HISTORY),
+        ("unknown-destination", "ambiguous-history", AMBIGUOUS_HISTORY),
+    ],
+)
+def test_schema2_journal_evidence_is_validated(
+    tmp_path: Path, change: str, classification: str, blocker_code: str
+) -> None:
     _project(tmp_path)
-    _write_journal(
-        tmp_path,
-        "overlap.toml",
-        'phase = "failed"\ntool = "releaseledger"\n'
-        'error = "binding conflict at .ledger/archledger/data/.ledger-project.toml"\n',
-    )
+    _write_journal(tmp_path, "journal.toml", _mutated_schema2_journal(change))
 
     plan = build_plan(
         ArchledgerProvider(), tmp_path, inputs={"identity_policy": "adopt-project"}
     )
 
-    assert any(
-        blocker["code"] == "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP"
-        for blocker in plan.blockers
+    assert plan.provider_data["journal_findings"][0]["classification"] == classification
+    assert blocker_code in {blocker["code"] for blocker in plan.blockers}
+
+
+def test_archledger_owned_journal_path_overlap_blocks_plan(tmp_path: Path) -> None:
+    _project(tmp_path)
+    content = _schema2_journal(("archledger",) * 3).replace(
+        ".ledger/releaseledger", ".ledger/archledger"
     )
+    _write_journal(tmp_path, "archledger.toml", content)
+
+    plan = build_plan(
+        ArchledgerProvider(), tmp_path, inputs={"identity_policy": "adopt-project"}
+    )
+
     assert plan.provider_data["journal_findings"][0]["classification"] == (
         "overlapping-archledger-history"
     )
+    assert "ARCHLEDGER_MIGRATION_HISTORY_OVERLAP" in {
+        blocker["code"] for blocker in plan.blockers
+    }
 
 
-def test_ambiguous_failed_journal_blocks_plan(tmp_path: Path) -> None:
+def test_malformed_and_symlink_journals_block_plan(tmp_path: Path) -> None:
     _project(tmp_path)
-    _write_journal(
-        tmp_path,
-        "ambiguous.toml",
-        'phase = "incomplete"\nerror = "migration failed without path evidence"\n',
-    )
+    _write_journal(tmp_path, "malformed.toml", "phase = [\n")
+    symlink = tmp_path / ".ledger" / "migrations" / "symlink.toml"
+    symlink.symlink_to("malformed.toml")
 
     plan = build_plan(
         ArchledgerProvider(), tmp_path, inputs={"identity_policy": "adopt-project"}
     )
 
-    assert any(
-        blocker["code"] == "ARCHLEDGER_AMBIGUOUS_MIGRATION_HISTORY"
-        for blocker in plan.blockers
+    assert len(plan.blockers) >= 2
+    assert all(
+        item["classification"] == "ambiguous-history"
+        for item in plan.provider_data["journal_findings"]
     )
-    assert plan.provider_data["journal_findings"][0]["classification"] == (
-        "ambiguous-history"
-    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["change", "add", "delete", "rename", "items_completed"],
+)
+def test_journal_set_changes_reject_a_stale_plan(tmp_path: Path, change: str) -> None:
+    _project(tmp_path)
+    journal = _write_journal(tmp_path, "journal.toml", _schema2_journal())
+    provider = ArchledgerProvider()
+    plan = build_plan(provider, tmp_path, inputs={"identity_policy": "adopt-project"})
+    journal_root = journal.parent
+    if change == "change":
+        journal.write_bytes(journal.read_bytes() + b"\n# changed after planning\n")
+    elif change == "add":
+        _write_journal(tmp_path, "new.toml", _schema2_journal())
+    elif change == "delete":
+        journal.unlink()
+    elif change == "rename":
+        journal.rename(journal_root / "renamed.toml")
+    else:
+        changed = tomlkit.parse(journal.read_text(encoding="utf-8"))
+        changed["items_completed"] = 1
+        journal.write_text(tomlkit.dumps(changed), encoding="utf-8")
+
+    with pytest.raises(ApplyError) as captured:
+        apply_plan(provider, plan)
+
+    assert captured.value.code == "LEDGERMIGRATE_STALE_PLAN"
+
+
+def test_apply_preserves_foreign_journal_bytes_and_records_receipt_evidence(
+    tmp_path: Path,
+) -> None:
+    _project(tmp_path)
+    journals = [
+        _write_journal(
+            tmp_path,
+            f"journal-{index:02}.toml",
+            _schema2_journal(items_completed=index % 3),
+        )
+        for index in range(20)
+    ]
+    original_bytes = [path.read_bytes() for path in journals]
+    provider = ArchledgerProvider()
+    plan = build_plan(provider, tmp_path, inputs={"identity_policy": "adopt-project"})
+
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    assert [path.read_bytes() for path in journals] == original_bytes
+    assert result.provider_receipt_path is not None
+    receipt = json.loads(Path(result.provider_receipt_path).read_text(encoding="utf-8"))
+    assert receipt["journal_set_sha256"] == plan.provider_data["journal_set_sha256"]
+    assert receipt["journal_findings"] == plan.provider_data["journal_findings"]
 
 
 def test_source_tree_root_symlink_blocks_without_following_it(tmp_path: Path) -> None:

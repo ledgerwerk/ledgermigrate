@@ -46,6 +46,7 @@ assertions = [
   "contains:.ledger/arch/archledger.toml:config_version = 10",
   "contains:.ledger/arch/archledger.toml:schema_version = 4",
   "contains:.ledger/archledger/config.toml:config_version = 12",
+  "exists:.ledger/archledger/data/records",
   "contains-glob:.ledger/archledger/data/records/**/*.md:Migration benchmark record",
   "contains-glob:.ledger/archledger/data/records/**/*.md:A concept created by Archledger v0.3.1 and preserved by migration.",
   "contains-glob:.ledger/archledger/data/profiles/arc42/sections/*.md:Historical migration benchmark prose.",

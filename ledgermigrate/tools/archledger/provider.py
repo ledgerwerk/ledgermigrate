@@ -35,6 +35,10 @@ from .migrations import (
     validate_activated_project_layout,
     validate_project_layout_stage,
 )
+from .migrations.project_layout_v10 import (
+    archledger_required_directories,
+    is_real_directory,
+)
 
 EXACT_STEP_ID = "archledger-project-layout-v10-to-current"
 EXACT_SOURCE_FORMAT = "archledger:project-layout-v10-source-4"
@@ -260,12 +264,17 @@ class ArchledgerProvider(ToolProvider):
         inputs = provider_data.get("plan_inputs")
         inventory = provider_data.get("inventory")
         actions = provider_data.get("actions")
+        journal_findings = provider_data.get("journal_findings")
+        journal_set_sha256 = provider_data.get("journal_set_sha256")
         if (
             not isinstance(source, Mapping)
             or not isinstance(identity, Mapping)
             or not isinstance(inputs, Mapping)
             or not isinstance(inventory, Mapping)
             or not isinstance(actions, list)
+            or not isinstance(journal_findings, list)
+            or not isinstance(journal_set_sha256, str)
+            or not journal_set_sha256.startswith("sha256:")
         ):
             raise ApplyError(
                 "Archledger provider plan is malformed.",
@@ -318,6 +327,8 @@ class ArchledgerProvider(ToolProvider):
             "destination_policy": inputs.get("destination_policy"),
             "source_preserved": True,
             "actions": actions,
+            "journal_set_sha256": journal_set_sha256,
+            "journal_findings": journal_findings,
             "output_inventory": inventory,
             "output_fingerprint_at_apply": output_fingerprint,
         }
@@ -557,6 +568,25 @@ class ArchledgerProvider(ToolProvider):
             if isinstance(manifest_project, Mapping)
             else None
         )
+        if not is_real_directory(
+            context.canonical_data_root, context.canonical_data_root
+        ):
+            return self._invalid_current_detection(
+                detection, "canonical data root is missing or is not a real directory"
+            )
+        if (
+            context.canonical_config_path.parent.is_symlink()
+            or context.canonical_config_path.is_symlink()
+            or not context.canonical_config_path.is_file()
+        ):
+            return self._invalid_current_detection(
+                detection, "canonical Archledger config is missing or unsafe"
+            )
+        canonical_config = read_toml(context.canonical_config_path)
+        if canonical_config is None:
+            return self._invalid_current_detection(
+                detection, "canonical Archledger config is invalid"
+            )
         try:
             config_binding = read_storage_binding(context.canonical_config_path.parent)
             binding = read_storage_binding(context.canonical_data_root)
@@ -598,6 +628,18 @@ class ArchledgerProvider(ToolProvider):
             return self._invalid_current_detection(
                 detection, "canonical storage binding or metadata is inconsistent"
             )
+        try:
+            required_directories = archledger_required_directories(
+                canonical_config, context.canonical_data_root
+            )
+        except (TypeError, ValueError) as exc:
+            return self._invalid_current_detection(detection, str(exc))
+        for directory in required_directories:
+            if not is_real_directory(directory, context.canonical_data_root):
+                return self._invalid_current_detection(
+                    detection,
+                    f"required Archledger directory is missing or unsafe: {directory}",
+                )
         return detection
 
     def _invalid_current_detection(
