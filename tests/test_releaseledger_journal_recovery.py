@@ -19,7 +19,7 @@ from ledgermigrate.tools.releaseledger.journal import (
 )
 
 PROJECT_UUID = "081c7c05-2d10-42b7-9b37-3d814c2f400a"
-HISTORICAL_ROOT = Path("/old/termux/ledgercore")
+HISTORICAL_ROOT = Path(Path.cwd().anchor) / "old" / "termux" / "ledgercore"
 
 
 def _binding(mount: str = "data", tool: str = "releaseledger") -> StorageBinding:
