@@ -204,8 +204,8 @@ def test_retained_legacy_source_receipt_allows_current_after_canonical_edit(
 
     assert result.status == "current"
     assert result.details["legacy_source_retained"] is True
-    assert result.details["migration_receipt"] == str(
-        receipt_path.relative_to(tmp_path)
+    assert result.details["migration_receipt"] == (
+        receipt_path.relative_to(tmp_path).as_posix()
     )
     canonical_section = (
         tmp_path
