@@ -856,9 +856,18 @@ class TaskledgerProvider(ToolProvider):
         )
 
     def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
-        from .recovery import build_layout7_recovery_plan
+        from .recovery import (
+            build_layout6_preflight_recovery_plan,
+            build_layout7_recovery_plan,
+        )
 
         context = _context_for_plan(Path(migration_plan.project_root))
+        if (
+            context.layout_version == 6
+            and migration_plan.source_format == "taskledger:layout-6"
+            and migration_plan.target_format == "taskledger:layout-7"
+        ):
+            return build_layout6_preflight_recovery_plan(context, migration_plan)
         return build_layout7_recovery_plan(context, migration_plan)
 
     def apply_recovery_plan(

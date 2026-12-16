@@ -60,6 +60,7 @@ class Layout6TaskSource:
     metadata: dict[str, object]
     body: str
     legacy_task_id: str | None
+    recovered_task_record: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -811,6 +812,18 @@ def task_bundle_fingerprint(
             files[relative] = _json_hash({"metadata": rewritten, "body": body})
         else:
             files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if task.recovered_task_record is not None:
+        rewritten = rewrite_task_metadata(
+            task.metadata,
+            task=task,
+            aliases=aliases,
+            resolver=resolver,
+            introduction_map=introduction_map,
+            blockers=blockers,
+            path=task.task_path,
+            is_task_record=True,
+        )
+        files["task.md"] = _json_hash({"metadata": rewritten, "body": task.body})
     return files, blockers
 
 
@@ -822,6 +835,8 @@ def _raw_task_bundle_fingerprints(task: Layout6TaskSource) -> dict[str, str]:
             fingerprints[relative] = "symlink"
         elif path.is_file():
             fingerprints[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if task.recovered_task_record is not None:
+        fingerprints["task.md"] = hashlib.sha256(task.recovered_task_record).hexdigest()
     return fingerprints
 
 

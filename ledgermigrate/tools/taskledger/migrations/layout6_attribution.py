@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -55,7 +57,7 @@ def _load_yaml_object_bytes(
     return data
 
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _KIND = "taskledger_layout6_to_layout7_attribution"
 _TOP_LEVEL_KEYS_V1 = {
     "schema_version",
@@ -67,6 +69,7 @@ _TOP_LEVEL_KEYS_V1 = {
 _TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
 _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS = _TOP_LEVEL_KEYS_V2 | {"event_groups"}
 _TOP_LEVEL_KEYS_V3 = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
+_TOP_LEVEL_KEYS_V4 = _TOP_LEVEL_KEYS_V3 | {"incomplete_task_identities"}
 _EVENT_KEYS = {
     "source_ledger_ref",
     "relative_path",
@@ -192,6 +195,40 @@ class ReviewedLayout6TaskIdentityGroup:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedLayout6IncompleteTaskIdentity:
+    source_ledger_ref: str
+    task_uuid: UUID
+    legacy_task_id: str
+    source_tree_sha256: str
+    decision: str | None
+    reason: str | None = None
+    task_record_source_path: str | None = None
+    task_record_source_sha256: str | None = None
+    task_record_bytes: bytes | None = None
+    task_record_metadata: dict[str, object] | None = None
+    task_record_body: str | None = None
+
+    def to_dict(self, *, include_bytes: bool = False) -> dict[str, object]:
+        result: dict[str, object] = {
+            "source_ledger_ref": self.source_ledger_ref,
+            "task_uuid": str(self.task_uuid),
+            "legacy_task_id": self.legacy_task_id,
+            "source_tree_sha256": self.source_tree_sha256,
+            "decision": self.decision or "",
+        }
+        if self.reason is not None:
+            result["reason"] = self.reason
+        if self.task_record_source_path is not None:
+            result["task_record_source_path"] = self.task_record_source_path
+            result["task_record_source_sha256"] = self.task_record_source_sha256
+        if include_bytes and self.task_record_bytes is not None:
+            result["task_record_bytes_base64"] = base64.b64encode(
+                self.task_record_bytes
+            ).decode("ascii")
+        return result
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedLayout6Attributions:
     schema_version: int
     source_fingerprint: str
@@ -200,6 +237,7 @@ class ReviewedLayout6Attributions:
     workspace_snapshots: tuple[ReviewedLayout6SnapshotAttribution, ...]
     task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...]
     event_groups: tuple[ReviewedLayout6EventGroupAttribution, ...] = ()
+    incomplete_task_identities: tuple[ReviewedLayout6IncompleteTaskIdentity, ...] = ()
 
     def summary(self) -> dict[str, object]:
         return {
@@ -210,6 +248,9 @@ class ReviewedLayout6Attributions:
             "snapshot_decision_count": len(self.workspace_snapshots),
             "task_identity_decision_count": len(self.task_identity_groups),
             "event_group_decision_count": len(self.event_groups),
+            "incomplete_task_identity_decision_count": sum(
+                item.decision is not None for item in self.incomplete_task_identities
+            ),
             "events": [item.to_dict() for item in self.events],
             "workspace_snapshots": [
                 item.to_dict() for item in self.workspace_snapshots
@@ -218,6 +259,9 @@ class ReviewedLayout6Attributions:
                 item.to_dict() for item in self.task_identity_groups
             ],
             "event_groups": [item.to_dict() for item in self.event_groups],
+            "incomplete_task_identities": [
+                item.to_dict() for item in self.incomplete_task_identities
+            ],
         }
 
 
@@ -894,7 +938,7 @@ def _load_attribution_payload(
     if (
         not isinstance(version, int)
         or isinstance(version, bool)
-        or version not in {1, 2, 3}
+        or version not in {1, 2, 3, 4}
     ):
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map schema_version is unsupported."
@@ -906,8 +950,10 @@ def _load_attribution_payload(
         expected_keys = _TOP_LEVEL_KEYS_V2
         if actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
             expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
-    else:
+    elif version == 3:
         expected_keys = _TOP_LEVEL_KEYS_V3
+    else:
+        expected_keys = _TOP_LEVEL_KEYS_V4
     if set(payload) != expected_keys:
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map fields do not match its schema."
@@ -933,6 +979,229 @@ def _load_attribution_payload(
             },
         )
     return payload, version
+
+
+def _parse_reviewed_task_record(
+    contents: bytes, *, expected_task_uuid: UUID, expected_legacy_task_id: str
+) -> tuple[dict[str, object], str]:
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise layout_attribution_error("Reviewed task record must be UTF-8.") from exc
+    match = re.match(
+        r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z",
+        text,
+        re.DOTALL,
+    )
+    if match is None:
+        raise layout_attribution_error("Reviewed task record has invalid front matter.")
+    try:
+        metadata = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        raise layout_attribution_error(
+            "Reviewed task record front matter is invalid."
+        ) from exc
+    if not isinstance(metadata, dict):
+        raise layout_attribution_error(
+            "Reviewed task record metadata must be a mapping."
+        )
+    task_id = metadata.get("id")
+    legacy_id = metadata.get("legacy_task_id")
+    if (
+        metadata.get("object_type") != "task"
+        or not isinstance(task_id, str)
+        or (task_id != expected_legacy_task_id and legacy_id != expected_legacy_task_id)
+    ):
+        raise layout_attribution_error(
+            "Reviewed task record identity does not match the incomplete task."
+        )
+    stored_uuid = metadata.get("task_uuid")
+    if stored_uuid is not None:
+        try:
+            parsed_uuid = parse_uuid7(stored_uuid)
+        except (TypeError, ValueError) as exc:
+            raise layout_attribution_error(
+                "Reviewed task record task_uuid is invalid."
+            ) from exc
+        if parsed_uuid != expected_task_uuid or str(parsed_uuid) != stored_uuid:
+            raise layout_attribution_error(
+                "Reviewed task record task_uuid does not match the incomplete task."
+            )
+    return dict(metadata), match.group(2)
+
+
+def _load_incomplete_task_identity_decisions(
+    raw_rows: object,
+    candidates: Sequence[dict[str, object]],
+    *,
+    managed_mounts: Sequence[Path],
+) -> tuple[ReviewedLayout6IncompleteTaskIdentity, ...]:
+    if not isinstance(raw_rows, list):
+        raise layout_attribution_error(
+            "Attribution incomplete_task_identities must be a list."
+        )
+    current = {
+        (row.get("source_ledger_ref"), row.get("task_uuid")): row for row in candidates
+    }
+    seen: set[tuple[str, UUID]] = set()
+    decisions: list[ReviewedLayout6IncompleteTaskIdentity] = []
+    common_keys = {
+        "source_ledger_ref",
+        "task_uuid",
+        "legacy_task_id",
+        "source_tree_sha256",
+        "decision",
+    }
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            raise layout_attribution_error(
+                "Each incomplete task identity decision must be a mapping."
+            )
+        source_ref = _require_source_ref(row.get("source_ledger_ref"))
+        task_uuid = _parse_uuid7(row.get("task_uuid"), "task_uuid")
+        if str(task_uuid) != row.get("task_uuid"):
+            raise layout_attribution_error("Attribution task_uuid must be canonical.")
+        key = (source_ref, task_uuid)
+        if key in seen:
+            raise layout_attribution_error(
+                "Attribution repeats an incomplete task identity decision."
+            )
+        seen.add(key)
+        candidate = current.get((source_ref, str(task_uuid)))
+        if candidate is None:
+            raise layout_attribution_error(
+                "Incomplete task identity decision does not match a current identity."
+            )
+        legacy_task_id = row.get("legacy_task_id")
+        if legacy_task_id != candidate.get("legacy_task_id"):
+            raise layout_attribution_error(
+                "Incomplete task identity legacy alias does not match current evidence."
+            )
+        tree_sha256 = _require_sha256(
+            row.get("source_tree_sha256"), "source_tree_sha256"
+        )
+        if tree_sha256 != candidate.get("source_tree_sha256"):
+            raise layout_attribution_error(
+                "Incomplete task identity source tree digest is stale."
+            )
+        decision = row.get("decision")
+        if decision in (None, ""):
+            if set(row) != common_keys:
+                raise layout_attribution_error(
+                    "An undecided incomplete identity may contain only common fields."
+                )
+            decisions.append(
+                ReviewedLayout6IncompleteTaskIdentity(
+                    source_ref, task_uuid, str(legacy_task_id), tree_sha256, None
+                )
+            )
+            continue
+        if decision == "preserve_nonlive":
+            if set(row) != common_keys | {"reason"}:
+                raise layout_attribution_error(
+                    "preserve_nonlive decision fields do not match attribution schema."
+                )
+            reason = row.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise layout_attribution_error(
+                    "preserve_nonlive requires a non-empty reviewed reason."
+                )
+            decisions.append(
+                ReviewedLayout6IncompleteTaskIdentity(
+                    source_ref,
+                    task_uuid,
+                    str(legacy_task_id),
+                    tree_sha256,
+                    "preserve_nonlive",
+                    reason=reason,
+                )
+            )
+            continue
+        restore_keys = common_keys | {
+            "task_record_source_path",
+            "task_record_source_sha256",
+        }
+        if decision != "restore_live" or set(row) != restore_keys:
+            raise layout_attribution_error(
+                "Incomplete task identity decision is "
+                "unsupported or has invalid fields."
+            )
+        raw_path = row.get("task_record_source_path")
+        if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+            raise layout_attribution_error(
+                "Reviewed task record source path must be absolute."
+            )
+        path = Path(raw_path).expanduser()
+        if path.is_symlink() or not path.is_file():
+            raise layout_attribution_error(
+                "Reviewed task record source must be a regular non-symlink file."
+            )
+        resolved = path.resolve(strict=True)
+        if any(
+            resolved == mount.resolve(strict=False)
+            or resolved.is_relative_to(mount.resolve(strict=False))
+            for mount in managed_mounts
+        ):
+            raise layout_attribution_error(
+                "Reviewed task record source must be outside managed Taskledger mounts."
+            )
+        try:
+            record_bytes = path.read_bytes()
+        except OSError as exc:
+            raise layout_attribution_error(
+                "Reviewed task record source cannot be read."
+            ) from exc
+        record_sha256 = _require_sha256(
+            row.get("task_record_source_sha256"), "task_record_source_sha256"
+        )
+        if hashlib.sha256(record_bytes).hexdigest() != record_sha256:
+            raise layout_attribution_error(
+                "Reviewed task record source digest is stale."
+            )
+        metadata, body = _parse_reviewed_task_record(
+            record_bytes,
+            expected_task_uuid=task_uuid,
+            expected_legacy_task_id=str(legacy_task_id),
+        )
+        decisions.append(
+            ReviewedLayout6IncompleteTaskIdentity(
+                source_ref,
+                task_uuid,
+                str(legacy_task_id),
+                tree_sha256,
+                "restore_live",
+                task_record_source_path=str(resolved),
+                task_record_source_sha256=record_sha256,
+                task_record_bytes=record_bytes,
+                task_record_metadata=metadata,
+                task_record_body=body,
+            )
+        )
+    return tuple(
+        sorted(decisions, key=lambda item: (item.source_ledger_ref, item.task_uuid.int))
+    )
+
+
+def load_layout6_incomplete_task_identities_bytes(
+    contents: bytes,
+    *,
+    source_label: str,
+    source_fingerprint: str,
+    incomplete_task_candidates: Sequence[dict[str, object]],
+    managed_mounts: Sequence[Path],
+) -> tuple[ReviewedLayout6IncompleteTaskIdentity, ...]:
+    payload, version = _load_attribution_payload(
+        contents,
+        source_label=source_label,
+        source_fingerprint=source_fingerprint,
+    )
+    if version != 4:
+        return ()
+    return _load_incomplete_task_identity_decisions(
+        payload.get("incomplete_task_identities"),
+        incomplete_task_candidates,
+        managed_mounts=managed_mounts,
+    )
 
 
 def load_layout6_task_identity_groups_bytes(
@@ -994,6 +1263,8 @@ def load_layout6_attribution_map_bytes(
     unresolved_events: Sequence[dict[str, object]],
     unresolved_snapshots: Sequence[dict[str, object]],
     task_identity_candidates: Sequence[dict[str, object]] = (),
+    incomplete_task_candidates: Sequence[dict[str, object]] = (),
+    managed_mounts: Sequence[Path] = (),
 ) -> ReviewedLayout6Attributions:
     payload, version = _load_attribution_payload(
         contents,
@@ -1030,8 +1301,17 @@ def load_layout6_attribution_map_bytes(
             task_identity_candidates,
             schema_version=version,
         )
-        if version in {2, 3}
+        if version in {2, 3, 4}
         else []
+    )
+    incomplete_task_identities = (
+        _load_incomplete_task_identity_decisions(
+            payload.get("incomplete_task_identities"),
+            incomplete_task_candidates,
+            managed_mounts=managed_mounts,
+        )
+        if version == 4
+        else ()
     )
     return ReviewedLayout6Attributions(
         schema_version=version,
@@ -1060,6 +1340,7 @@ def load_layout6_attribution_map_bytes(
         ),
         task_identity_groups=tuple(task_identity_groups),
         event_groups=tuple(event_groups),
+        incomplete_task_identities=tuple(incomplete_task_identities),
     )
 
 
@@ -1167,11 +1448,17 @@ def _render_event_groups(
     return lines
 
 
+def _has_incomplete_identity_references(row: dict[str, object]) -> bool:
+    references = row.get("reference_summary")
+    return isinstance(references, dict) and any(references.values())
+
+
 def render_layout6_attribution_template(
     source_fingerprint: str,
     unresolved_events: Sequence[dict[str, object]],
     unresolved_snapshots: Sequence[dict[str, object]],
     task_identity_candidates: Sequence[dict[str, object]] = (),
+    incomplete_task_candidates: Sequence[dict[str, object]] = (),
 ) -> str:
     if not _is_source_fingerprint(source_fingerprint):
         raise layout_attribution_error("Source fingerprint is invalid.")
@@ -1282,6 +1569,65 @@ def render_layout6_attribution_template(
                     f"{_comment(candidate.get('claim_strengths'))}; source_paths: "
                     f"{_comment(candidate.get('source_paths'))}"
                 )
+    lines.append("incomplete_task_identities:")
+    incomplete = sorted(
+        (
+            row
+            for row in incomplete_task_candidates
+            if row.get("identity_state") != "reserved"
+            or row.get("classification") != "proven_unused_reservation"
+            or _has_incomplete_identity_references(row)
+        ),
+        key=lambda row: (
+            _comment(row.get("source_ledger_ref")),
+            _comment(row.get("task_uuid")),
+        ),
+    )
+    if not incomplete:
+        lines.append("  []")
+    for row in incomplete:
+        references = row.get("reference_summary", {})
+        reference_counts = references if isinstance(references, dict) else {}
+        reference_examples = row.get("reference_examples", {})
+        examples = reference_examples if isinstance(reference_examples, dict) else {}
+        lines.extend(
+            [
+                "  - source_ledger_ref: "
+                + _yaml_string(row.get("source_ledger_ref", "")),
+                f"    task_uuid: {_yaml_string(row.get('task_uuid', ''))}",
+                f"    legacy_task_id: {_yaml_string(row.get('legacy_task_id', ''))}",
+                "    source_tree_sha256: "
+                + _yaml_string(row.get("source_tree_sha256", "")),
+                '    decision: ""',
+                f"    # source_path: {_comment(row.get('path'))}",
+                f"    # classification: {_comment(row.get('classification'))}",
+                f"    # source_shape: {_comment(row.get('source_shape'))}",
+                "    # reference_evidence_sha256: "
+                + _comment(row.get("reference_evidence_sha256")),
+                "    # active_task_count: "
+                + _comment(reference_counts.get("active_task_count", 0)),
+                "    # event_count: "
+                + _comment(reference_counts.get("event_count", 0)),
+                "    # workspace_snapshot_count: "
+                + _comment(reference_counts.get("workspace_snapshot_count", 0)),
+                "    # relationship_count: "
+                + _comment(reference_counts.get("relationship_count", 0)),
+                "    # release_count: "
+                + _comment(reference_counts.get("release_count", 0)),
+                "    # active_task_references: "
+                + _comment(examples.get("active_task", [])),
+                "    # event_references: " + _comment(examples.get("events", [])),
+                "    # workspace_snapshot_references: "
+                + _comment(examples.get("workspace_snapshots", [])),
+                "    # relationship_references: "
+                + _comment(examples.get("relationships", [])),
+                "    # release_references: " + _comment(examples.get("releases", [])),
+                "    # allowed decisions: restore_live, preserve_nonlive",
+                "    # restore_live requires "
+                + "task_record_source_path and task_record_source_sha256",
+                "    # preserve_nonlive requires a reviewed reason",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 

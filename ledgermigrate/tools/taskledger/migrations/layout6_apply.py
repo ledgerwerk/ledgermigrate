@@ -37,10 +37,15 @@ from .layout6_attribution import (
     ReviewedLayout6Attributions,
     ReviewedLayout6TaskIdentityGroup,
     load_layout6_attribution_map_bytes,
+    load_layout6_incomplete_task_identities_bytes,
     load_layout6_task_identity_groups_bytes,
 )
 from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
 from .layout6_identity_resolution import Layout6IdentityResolver
+from .layout6_incomplete import (
+    incomplete_identity_candidates,
+    resolve_incomplete_task_identities,
+)
 from .layout6_mixed_recovery import (
     _git_conflict_blockers,
     plan_completed_receipt_recovery,
@@ -291,6 +296,18 @@ def _migration_sources(
         namespaces, context.project_uuid, reallocated_task_uuids
     )
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+    incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
+    reviewed_incomplete_task_identities = (
+        load_layout6_incomplete_task_identities_bytes(
+            content,
+            source_label="embedded reviewed layout-6 attribution map",
+            source_fingerprint=plan.source_fingerprint,
+            incomplete_task_candidates=incomplete_task_candidates,
+            managed_mounts=tuple(context.mounts.values()),
+        )
+        if content is not None
+        else ()
+    )
     reviewed_task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...] = ()
     inventory = initial_inventory
     canonical_task_bundle_paths: dict[UUID, Path] = {}
@@ -316,6 +333,39 @@ def _migration_sources(
                 {**reallocated_task_uuids, **identity_reallocations},
                 uuid_alias_mappings,
             )
+    inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
+        inventory,
+        incomplete_task_candidates,
+        reviewed_incomplete_task_identities,
+    )
+    stored_plan_data = plan.provider_data.get("migration_plan")
+    stored_source = (
+        stored_plan_data.get("source") if isinstance(stored_plan_data, dict) else None
+    )
+    if not isinstance(stored_source, dict):
+        raise ApplyError(
+            "Taskledger migration source evidence is invalid.",
+            code="LEDGERMIGRATE_INVALID_PLAN",
+        )
+    planned_incomplete_decisions = stored_source.get(
+        "incomplete_task_identity_decisions", []
+    )
+    current_incomplete_decisions = [
+        item.to_dict(include_bytes=True)
+        for item in reviewed_incomplete_task_identities
+        if item.decision is not None
+    ]
+    if planned_incomplete_decisions != current_incomplete_decisions:
+        raise ApplyError(
+            "Reviewed incomplete task identity evidence changed during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    if unresolved_incomplete_identities:
+        raise ApplyError(
+            "Incomplete Taskledger identities remain unresolved during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"identities": unresolved_incomplete_identities},
+        )
     introductions = collect_introductions(namespaces)
     (
         task_blockers,
@@ -403,10 +453,17 @@ def _migration_sources(
             unresolved_events=event_assessment.unresolved_events,
             unresolved_snapshots=snapshot_assessment.blockers,
             task_identity_candidates=task_identity_candidates,
+            incomplete_task_candidates=incomplete_task_candidates,
+            managed_mounts=tuple(context.mounts.values()),
         )
         if reviewed.task_identity_groups != reviewed_task_identity_groups:
             raise ApplyError(
                 "Reviewed task identity decisions changed during staging.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        if reviewed.incomplete_task_identities != reviewed_incomplete_task_identities:
+            raise ApplyError(
+                "Reviewed incomplete task identity decisions changed during staging.",
                 code="LEDGERMIGRATE_STALE_PLAN",
             )
         event_assessment = assess_events(
@@ -541,6 +598,21 @@ def _write_task_bundle(
     blockers: list[dict[str, object]],
     relationship_rows: dict[tuple[str, str, str], dict[str, object]] | None = None,
 ) -> None:
+    if task.recovered_task_record is not None:
+        rewritten = rewrite_task_metadata(
+            task.metadata,
+            task=task,
+            aliases=aliases,
+            resolver=resolver,
+            introduction_map=introduction_map,
+            blockers=blockers,
+            path=task.task_path,
+            is_task_record=True,
+        )
+        atomic_write_text(
+            destination / "task.md",
+            render_front_matter_text(rewritten, task.body),
+        )
     for path in sorted(task.path.rglob("*")):
         relative = path.relative_to(task.path)
         target = destination / relative
@@ -734,6 +806,7 @@ def _write_tombstones(
 def _write_active_task(
     selected: object,
     aliases: dict[UUID, str],
+    live_task_uuids: set[UUID],
     runtime_stage: Path,
 ) -> None:
     if not isinstance(selected, dict):
@@ -751,7 +824,7 @@ def _write_active_task(
             "Taskledger active-task decision has an invalid UUID.",
             code="TASKLEDGER_INVALID_PLAN",
         ) from exc
-    if task_uuid not in aliases:
+    if task_uuid not in live_task_uuids or task_uuid not in aliases:
         raise ApplyError(
             "Taskledger active-task decision references an unknown task.",
             code="LEDGERMIGRATE_STALE_PLAN",
@@ -1362,6 +1435,57 @@ def _verify_layout7_storage_bindings(context: TaskledgerContext) -> list[str]:
     return errors
 
 
+def _verify_layout7_active_task(context: TaskledgerContext) -> list[str]:
+    path = context.mounts["runtime"] / "active-task.yaml"
+    if path.is_symlink():
+        return [f"active-task pointer is a symlink: {path}"]
+    if not path.exists():
+        return []
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise TypeError("active-task pointer must be a mapping")
+        if (
+            payload.get("schema_version") != 1
+            or payload.get("object_type") != "active_task"
+            or payload.get("file_version") != "v2"
+        ):
+            raise ValueError("active-task pointer has an invalid schema")
+        task_id = payload.get("task_id")
+        task_uuid_value = payload.get("task_uuid")
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("active-task pointer task_id is invalid")
+        task_number = re.fullmatch(r"task-(\d{4,})", task_id)
+        if (
+            task_number is None
+            or int(task_number.group(1)) == 0
+            or task_id != f"task-{int(task_number.group(1)):04d}"
+        ):
+            raise ValueError("active-task pointer task_id is not canonical")
+        if not isinstance(task_uuid_value, str):
+            raise TypeError("active-task pointer task_uuid is invalid")
+        task_uuid = parse_uuid7(task_uuid_value)
+        if str(task_uuid) != task_uuid_value:
+            raise ValueError("active-task pointer task_uuid is not canonical")
+        task_path = context.mounts["data"] / "tasks" / str(task_uuid) / "task.md"
+        if task_path.is_symlink() or not task_path.is_file():
+            raise ValueError(
+                "active-task pointer does not reference a live task record"
+            )
+        metadata, _body = read_front_matter_document(task_path)
+        if (
+            metadata.get("object_type") != "task"
+            or metadata.get("id") != task_id
+            or metadata.get("task_uuid") != str(task_uuid)
+        ):
+            raise ValueError(
+                "active-task pointer identity does not match its live task"
+            )
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        return [f"invalid active-task pointer {path}: {exc}"]
+    return []
+
+
 def _verify_layout7(
     context: TaskledgerContext, expected_plan_id: str | None = None
 ) -> list[str]:
@@ -1370,6 +1494,7 @@ def _verify_layout7(
     errors.extend(_verify_layout7_directories(context))
     task_errors, tasks_dir = _verify_layout7_tasks(context)
     errors.extend(task_errors)
+    errors.extend(_verify_layout7_active_task(context))
     errors.extend(_verify_layout7_indexes(context, tasks_dir))
     errors.extend(_verify_layout7_events(context))
     if expected_plan_id is not None:
@@ -1655,7 +1780,12 @@ def _populate_layout7_stage(
     _write_events(event_assessment, stage_roots["logs"])
     _write_snapshots(snapshot_assessment, stage_roots["runtime"])
     _merge_agent_logs(namespaces, stage_roots["logs"])
-    _write_active_task(selected_active, aliases, stage_roots["runtime"])
+    _write_active_task(
+        selected_active,
+        aliases,
+        {task.task_uuid for task in inventory.tasks},
+        stage_roots["runtime"],
+    )
     _write_runtime_controls(source_summary, stage_roots["runtime"])
     if repo_content is not None:
         (stage_roots["data"] / "repos.json").write_bytes(repo_content)

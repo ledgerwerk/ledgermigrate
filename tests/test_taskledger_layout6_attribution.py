@@ -15,6 +15,7 @@ from ledgermigrate.tools.taskledger.migrations.layout6_attribution import (
     ReviewedLayout6Attributions,
     load_layout6_attribution_map,
     load_layout6_attribution_map_bytes,
+    load_layout6_incomplete_task_identities_bytes,
     load_layout6_task_identity_groups_bytes,
     render_layout6_attribution_template,
     write_layout6_attribution_template,
@@ -305,7 +306,7 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
         "evt-ambiguous-2",
     ]
     assert all(row["task_uuid"] == "" for row in payload["events"])
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert payload["task_identity_groups"] == []
     assert len(payload["workspace_snapshots"]) == 1
     assert payload["workspace_snapshots"][0]["task_uuid"] == ""
@@ -349,7 +350,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
         candidates,
     )
     payload = yaml.safe_load(rendered)
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert payload["task_identity_groups"][0]["canonical_task_uuid"] == ""
     assert payload["task_identity_groups"][0]["canonical_source_ledger_ref"] == ""
 
@@ -411,6 +412,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
 
     legacy_v2 = copy.deepcopy(payload)
     legacy_v2["schema_version"] = 2
+    legacy_v2.pop("incomplete_task_identities")
     legacy_v2["task_identity_groups"][0].pop("canonical_source_ledger_ref")
     legacy_decisions = load_layout6_task_identity_groups_bytes(
         yaml.safe_dump(legacy_v2).encode("utf-8"),
@@ -560,3 +562,243 @@ def test_layout6_attribution_template_writer_never_overwrites(
 
     with pytest.raises(PlanError, match="already exists"):
         write_layout6_attribution_template(path, "schema_version: 2\n")
+
+
+def _incomplete_identity_template(
+    task_uuid: str,
+    source_tree_sha256: str,
+) -> tuple[dict[str, object], dict[str, object]]:
+    candidate: dict[str, object] = {
+        "source_ledger_ref": "main",
+        "task_uuid": task_uuid,
+        "legacy_task_id": "task-0028",
+        "path": "/managed/tasks/incomplete",
+        "source_tree_sha256": source_tree_sha256,
+        "identity_state": "incomplete",
+        "classification": "referenced_missing_record",
+        "source_shape": {"file_count": 0, "directories": ["audit"]},
+        "reference_summary": {
+            "active_task_count": 1,
+            "event_count": 2,
+            "workspace_snapshot_count": 1,
+            "relationship_count": 0,
+            "release_count": 0,
+        },
+        "reference_examples": {
+            "active_task": [{"path": "/runtime/active-task.yaml"}],
+            "events": [{"path": "events.ndjson", "line_number": 4}],
+            "workspace_snapshots": [{"path": "task-0028/run.snapshot.json"}],
+            "relationships": [],
+            "releases": [],
+        },
+    }
+    rendered = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT,
+        [],
+        [],
+        incomplete_task_candidates=[candidate],
+    )
+    return yaml.safe_load(rendered), candidate
+
+
+def _authoritative_task_record(task_uuid: str) -> bytes:
+    return (
+        "---\n"
+        "schema_version: 1\n"
+        "object_type: task\n"
+        "id: task-0028\n"
+        "legacy_task_id: task-0028\n"
+        "title: Recovered task\n"
+        "slug: recovered-task\n"
+        "status_stage: draft\n"
+        f"task_uuid: {task_uuid}\n"
+        "---\nRecovered body.\n"
+    ).encode()
+
+
+def test_layout6_attribution_v4_binds_reviewed_incomplete_task_record(
+    tmp_path: Path,
+) -> None:
+    task_uuid = str(uuid7())
+    tree_sha256 = "d" * 64
+    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
+    record = _authoritative_task_record(task_uuid)
+    record_path = tmp_path / "authoritative-task.md"
+    record_path.write_bytes(record)
+    row = payload["incomplete_task_identities"][0]
+    row.update(
+        {
+            "decision": "restore_live",
+            "task_record_source_path": str(record_path),
+            "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
+        }
+    )
+    contents = yaml.safe_dump(payload, sort_keys=False).encode("utf-8")
+    managed_mount = tmp_path / "managed"
+    managed_mount.mkdir()
+
+    decisions = load_layout6_incomplete_task_identities_bytes(
+        contents,
+        source_label="reviewed map",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        incomplete_task_candidates=[candidate],
+        managed_mounts=(managed_mount,),
+    )
+
+    assert len(decisions) == 1
+    assert decisions[0].decision == "restore_live"
+    assert decisions[0].task_uuid == UUID(task_uuid)
+    assert decisions[0].task_record_bytes == record
+    assert decisions[0].task_record_source_sha256 == hashlib.sha256(record).hexdigest()
+    assert payload["schema_version"] == 4
+    assert set(payload) == {
+        "schema_version",
+        "kind",
+        "source_fingerprint",
+        "task_identity_groups",
+        "event_groups",
+        "events",
+        "workspace_snapshots",
+        "incomplete_task_identities",
+    }
+
+
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "tree_digest",
+        "record_digest",
+        "legacy_alias",
+        "record_identity",
+        "source_fingerprint",
+        "unsupported",
+        "empty_reason",
+        "unknown",
+        "duplicate",
+    ],
+)
+def test_layout6_attribution_v4_rejects_stale_or_ambiguous_incomplete_decisions(
+    tmp_path: Path, invalid_case: str
+) -> None:
+    task_uuid = str(uuid7())
+    tree_sha256 = "d" * 64
+    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
+    record = _authoritative_task_record(task_uuid)
+    record_path = tmp_path / "authoritative-task.md"
+    record_path.write_bytes(record)
+    row = payload["incomplete_task_identities"][0]
+    row.update(
+        {
+            "decision": "restore_live",
+            "task_record_source_path": str(record_path),
+            "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
+        }
+    )
+    candidates = [candidate]
+    rows = payload["incomplete_task_identities"]
+    expected_fingerprint = _SOURCE_FINGERPRINT
+    if invalid_case == "tree_digest":
+        row["source_tree_sha256"] = "e" * 64
+    elif invalid_case == "record_digest":
+        row["task_record_source_sha256"] = "f" * 64
+    elif invalid_case == "legacy_alias":
+        row["legacy_task_id"] = "task-0029"
+    elif invalid_case == "record_identity":
+        record = record.replace(b"id: task-0028", b"id: task-0029")
+        record = record.replace(
+            b"legacy_task_id: task-0028", b"legacy_task_id: task-0029"
+        )
+        record_path.write_bytes(record)
+        row["task_record_source_sha256"] = hashlib.sha256(record).hexdigest()
+    elif invalid_case == "source_fingerprint":
+        expected_fingerprint = "e" * 64
+    elif invalid_case == "unsupported":
+        row["decision"] = "guess"
+        row.pop("task_record_source_path")
+        row.pop("task_record_source_sha256")
+    elif invalid_case == "empty_reason":
+        row["decision"] = "preserve_nonlive"
+        row["reason"] = ""
+        row.pop("task_record_source_path")
+        row.pop("task_record_source_sha256")
+    elif invalid_case == "unknown":
+        candidates = []
+    else:
+        rows.append(copy.deepcopy(row))
+    managed_mount = tmp_path / "managed"
+    managed_mount.mkdir()
+
+    with pytest.raises(PlanError):
+        load_layout6_incomplete_task_identities_bytes(
+            yaml.safe_dump(payload, sort_keys=False).encode("utf-8"),
+            source_label="invalid reviewed map",
+            source_fingerprint=expected_fingerprint,
+            incomplete_task_candidates=candidates,
+            managed_mounts=(managed_mount,),
+        )
+
+
+def test_layout6_attribution_v4_rejects_symlink_and_managed_task_record_sources(
+    tmp_path: Path,
+) -> None:
+    task_uuid = str(uuid7())
+    tree_sha256 = "d" * 64
+    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
+    record = _authoritative_task_record(task_uuid)
+    actual_path = tmp_path / "actual-task.md"
+    actual_path.write_bytes(record)
+    linked_path = tmp_path / "linked-task.md"
+    linked_path.symlink_to(actual_path)
+    managed_mount = tmp_path / "managed"
+    managed_mount.mkdir()
+
+    for source_path in (linked_path, managed_mount / "task.md"):
+        if source_path.parent == managed_mount:
+            source_path.write_bytes(record)
+        row = payload["incomplete_task_identities"][0]
+        row.update(
+            {
+                "decision": "restore_live",
+                "task_record_source_path": str(source_path),
+                "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
+            }
+        )
+        with pytest.raises(PlanError):
+            load_layout6_incomplete_task_identities_bytes(
+                yaml.safe_dump(payload, sort_keys=False).encode("utf-8"),
+                source_label="unsafe task record source",
+                source_fingerprint=_SOURCE_FINGERPRINT,
+                incomplete_task_candidates=[candidate],
+                managed_mounts=(managed_mount,),
+            )
+
+
+def test_layout6_attribution_v4_incomplete_template_order_and_evidence() -> None:
+    _, first_candidate = _incomplete_identity_template(str(uuid7()), "d" * 64)
+    _, second_candidate = _incomplete_identity_template(str(uuid7()), "e" * 64)
+    first_candidate["source_ledger_ref"] = "zeta"
+    second_candidate["source_ledger_ref"] = "alpha"
+    forward = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT,
+        [],
+        [],
+        incomplete_task_candidates=[first_candidate, second_candidate],
+    )
+    reverse = render_layout6_attribution_template(
+        _SOURCE_FINGERPRINT,
+        [],
+        [],
+        incomplete_task_candidates=[second_candidate, first_candidate],
+    )
+
+    assert forward == reverse
+    rendered_rows = yaml.safe_load(forward)["incomplete_task_identities"]
+    assert [row["source_ledger_ref"] for row in rendered_rows] == ["alpha", "zeta"]
+    for evidence_label in (
+        "active_task_references",
+        "event_references",
+        "workspace_snapshot_references",
+        "relationship_references",
+        "release_references",
+    ):
+        assert evidence_label in forward

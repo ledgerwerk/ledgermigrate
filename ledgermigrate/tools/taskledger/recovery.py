@@ -264,6 +264,7 @@ def build_layout7_recovery_plan(
             "Taskledger layout.",
             code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
         )
+
     provider_receipt = matching_layout7_receipt(context, migration_plan)
     if provider_receipt is None:
         raise PlanError(
@@ -388,6 +389,87 @@ def build_layout7_recovery_plan(
         ],
     }
     return {**unsigned, "plan_id": _canonical_digest(unsigned)}
+
+
+def build_layout6_preflight_recovery_plan(
+    context: TaskledgerContext, migration_plan: MigrationPlan
+) -> dict[str, Any]:
+    _validate_original_plan(migration_plan)
+    if context.layout_version != 6:
+        raise PlanError(
+            "Pre-layout-7 remediation requires the current Taskledger layout 6.",
+            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
+        )
+    matching_steps = [
+        step
+        for step in migration_plan.steps
+        if step.source_format == "taskledger:layout-6"
+        and step.target_format == "taskledger:layout-7"
+    ]
+    if len(matching_steps) != 1:
+        raise PlanError(
+            "Pre-layout-7 remediation requires an exact layout-6 to layout-7 plan.",
+            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
+        )
+    from .provider import TaskledgerProvider
+
+    provider = TaskledgerProvider()
+    detection = provider.detect(context.project_root)
+    if detection.format_id != "taskledger:layout-6":
+        raise PlanError(
+            "The layout-6 source changed; create a fresh migration plan.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={"detected_format": detection.format_id},
+        )
+    current = provider.revalidate_step_plan(
+        project_root=context.project_root,
+        detection=detection,
+        route=(matching_steps[0],),
+        provider_data=migration_plan.provider_data,
+    )
+    if current.source_fingerprint != migration_plan.source_fingerprint:
+        raise PlanError(
+            "The layout-6 source changed; create a fresh migration plan.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={
+                "expected_source_fingerprint": migration_plan.source_fingerprint,
+                "current_source_fingerprint": current.source_fingerprint,
+            },
+        )
+    blockers = [dict(item) for item in current.blockers]
+    reviewable = [
+        item
+        for item in blockers
+        if item.get("code") == "incomplete_task_bundle"
+        and item.get("review_required") is True
+    ]
+    if not reviewable:
+        raise PlanError(
+            "This blocked migration has no reviewable incomplete identity for "
+            "pre-layout-7 remediation.",
+            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
+            details={"blockers": blockers},
+        )
+    plan: dict[str, Any] = {
+        "kind": "taskledger_layout6_preflight_recovery",
+        "status": "review_required",
+        "migration_plan_id": migration_plan.plan_id,
+        "source_fingerprint": migration_plan.source_fingerprint,
+        "blockers": blockers,
+        "reviewable_incomplete_identity_count": len(reviewable),
+        "next_commands": [
+            (
+                "ledgermigrate attribution-template --tool taskledger "
+                + "--project PROJECT --output PATH"
+            ),
+            (
+                "ledgermigrate plan --tool taskledger --project PROJECT "
+                + "--input-file attribution_map=PATH"
+            ),
+        ],
+    }
+    plan["plan_id"] = _plan_id(plan)
+    return plan
 
 
 def _read_recovery_journal(path: Path, plan: dict[str, Any]) -> dict[str, Any] | None:
@@ -859,6 +941,20 @@ def apply_layout7_recovery_plan(
     *,
     accept_backup_drift: bool = False,
 ) -> dict[str, Any]:
+    if recovery_plan.get("kind") == "taskledger_layout6_preflight_recovery":
+        raise ApplyError(
+            "Pre-layout-7 remediation does not edit layout 6. "
+            "Create a fresh migration plan with reviewed attribution, "
+            "then use normal apply.",
+            code="TASKLEDGER_LAYOUT6_RECOVERY_REQUIRES_NEW_MIGRATION_PLAN",
+            details={
+                "migration_plan_id": migration_plan.plan_id,
+                "expected_command": (
+                    "ledgermigrate plan --tool taskledger --input-file "
+                    "attribution_map=PATH"
+                ),
+            },
+        )
     journal_path, drifted_backups = _validate_recovery_request(
         context,
         recovery_plan,

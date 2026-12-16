@@ -31,6 +31,14 @@ from .layout6_mount_topology import (
 
 _JOURNAL_RELATIVE_PATH = Path("migrations/taskledger-layout5-to-layout6.json")
 _UUID7_EPOCH_MS = 946_684_800_000
+_RESERVATION_SCAFFOLD_DIRS = {
+    "audit",
+    "handoffs",
+    "questions",
+    "requirements",
+    "reviews",
+}
+_RESERVATION_REASON = "unrecorded legacy allocation preserved as a reviewed reservation"
 _UUID7_RANDOM_BITS = 74
 _GAP_CREATED_AT = "2000-01-01T00:00:00+00:00"
 _GAP_REASON = "unrecorded legacy allocation slot preserved during migration"
@@ -344,16 +352,69 @@ def _rewrite_task_relations(
     return updates
 
 
+def _empty_reservation_shape(source: Path) -> dict[str, Any] | None:
+    directories: list[str] = []
+    file_count = 0
+    for path in sorted(source.rglob("*")):
+        if path.is_symlink():
+            return None
+        relative = path.relative_to(source).as_posix()
+        if path.is_file():
+            file_count += 1
+            continue
+        if not path.is_dir():
+            return None
+        if (
+            len(Path(relative).parts) != 1
+            or path.name not in _RESERVATION_SCAFFOLD_DIRS
+        ):
+            return None
+        if any(path.iterdir()):
+            return None
+        directories.append(relative)
+    if file_count:
+        return None
+    return {"file_count": 0, "directories": directories}
+
+
+def _durable_identity_references(
+    context: TaskledgerContext, source: Path, legacy_task_id: str, task_uuid: str
+) -> list[str]:
+    references: set[str] = set()
+    source_root = source.resolve(strict=False)
+    tokens = (legacy_task_id.encode("utf-8"), task_uuid.encode("ascii"))
+    seen_paths: set[Path] = set()
+    for mount in context.mounts.values():
+        root = mount.resolve(strict=False)
+        if root in seen_paths or not root.is_dir():
+            continue
+        seen_paths.add(root)
+        for path in root.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            resolved = path.resolve(strict=False)
+            if resolved == source_root or source_root in resolved.parents:
+                continue
+            try:
+                contents = path.read_bytes()
+            except OSError:
+                references.add(str(path))
+                continue
+            if any(token in contents for token in tokens):
+                references.add(str(path))
+    return sorted(references)
+
+
 def _plan_task_renames(
     context: TaskledgerContext,
     ledger_ref: str,
     ledger_dir: Path,
     blockers: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
     tasks_dir = ledger_dir / "tasks"
     if tasks_dir.is_symlink() or (tasks_dir.exists() and not tasks_dir.is_dir()):
         blockers.append({"code": "invalid_tasks_path", "path": str(tasks_dir)})
-        return [], {}
+        return [], {}, []
     entries = (
         sorted(tasks_dir.iterdir(), key=lambda item: item.name)
         if tasks_dir.exists()
@@ -397,49 +458,28 @@ def _plan_task_renames(
         )
 
     task_renames: list[dict[str, Any]] = []
+    reservation_conversions: list[dict[str, Any]] = []
     live_identities: dict[str, str] = {}
     used_uuids: set[str] = set()
     for source in numeric_dirs:
         legacy_id = source.name
         task_path = source / "task.md"
-        created_at = "legacy-reservation"
-        if task_path.exists():
-            if task_path.is_symlink() or not task_path.is_file():
-                blockers.append({"code": "invalid_task_record", "path": str(task_path)})
-                continue
+        if task_path.is_symlink():
+            blockers.append({"code": "invalid_task_record", "path": str(task_path)})
+            continue
+        if not task_path.is_file():
             try:
-                metadata, _body = read_front_matter_document(task_path)
-                if (
-                    metadata.get("object_type") != "task"
-                    or metadata.get("id") != legacy_id
-                ):
-                    raise ValueError("Task identity does not match its directory.")
-                created_at = _timestamp(metadata.get("created_at"))
-                task_uuid = _deterministic_legacy_task_uuid(
+                tree_digest = _tree_sha256(source)
+                reservation_uuid = _deterministic_legacy_task_uuid(
                     project_uuid=context.project_uuid,
                     ledger_ref=ledger_ref,
                     legacy_task_id=legacy_id,
-                    created_at=created_at,
+                    created_at="legacy-reservation",
                 )
-                tree_digest = _tree_sha256(source)
-            except (OSError, ValueError, TypeError) as exc:
-                blockers.append(
-                    {
-                        "code": "invalid_task_record",
-                        "path": str(task_path),
-                        "message": str(exc),
-                    }
+                shape = _empty_reservation_shape(source)
+                references = _durable_identity_references(
+                    context, source, legacy_id, reservation_uuid
                 )
-                continue
-        else:
-            task_uuid = _deterministic_legacy_task_uuid(
-                project_uuid=context.project_uuid,
-                ledger_ref=ledger_ref,
-                legacy_task_id=legacy_id,
-                created_at=created_at,
-            )
-            try:
-                tree_digest = _tree_sha256(source)
             except (OSError, ValueError) as exc:
                 blockers.append(
                     {
@@ -449,6 +489,82 @@ def _plan_task_renames(
                     }
                 )
                 continue
+            if shape is None or references:
+                blockers.append(
+                    {
+                        "code": "incomplete_legacy_task_identity",
+                        "ledger_ref": ledger_ref,
+                        "legacy_task_id": legacy_id,
+                        "task_uuid": reservation_uuid,
+                        "path": str(source),
+                        "classification": (
+                            "partial_missing_record"
+                            if shape is None
+                            else "referenced_missing_record"
+                        ),
+                        "source_tree_sha256": tree_digest,
+                        "references": references[:5],
+                        "reference_count": len(references),
+                        "review_required": True,
+                    }
+                )
+                continue
+            destination = ledger_dir / "tombstones" / f"{reservation_uuid}.toml"
+            if (
+                reservation_uuid in used_uuids
+                or destination.exists()
+                or destination.is_symlink()
+            ):
+                blockers.append(
+                    {
+                        "code": "reservation_conversion_uuid_collision",
+                        "ledger_ref": ledger_ref,
+                        "legacy_task_id": legacy_id,
+                        "task_uuid": reservation_uuid,
+                    }
+                )
+                continue
+            target = _tombstone_text(
+                reservation_uuid,
+                legacy_id,
+                _RESERVATION_REASON,
+                _GAP_CREATED_AT,
+            ).encode("utf-8")
+            used_uuids.add(reservation_uuid)
+            reservation_conversions.append(
+                {
+                    "old": (Path("tasks") / legacy_id).as_posix(),
+                    "new": (Path("tombstones") / f"{reservation_uuid}.toml").as_posix(),
+                    "legacy_task_id": legacy_id,
+                    "task_uuid": reservation_uuid,
+                    "source_tree_sha256": tree_digest,
+                    "source_shape": shape,
+                    "target_contents_base64": base64.b64encode(target).decode("ascii"),
+                }
+            )
+            continue
+
+        try:
+            metadata, _body = read_front_matter_document(task_path)
+            if metadata.get("object_type") != "task" or metadata.get("id") != legacy_id:
+                raise ValueError("Task identity does not match its directory.")
+            created_at = _timestamp(metadata.get("created_at"))
+            task_uuid = _deterministic_legacy_task_uuid(
+                project_uuid=context.project_uuid,
+                ledger_ref=ledger_ref,
+                legacy_task_id=legacy_id,
+                created_at=created_at,
+            )
+            tree_digest = _tree_sha256(source)
+        except (OSError, ValueError, TypeError) as exc:
+            blockers.append(
+                {
+                    "code": "invalid_task_record",
+                    "path": str(task_path),
+                    "message": str(exc),
+                }
+            )
+            continue
         destination = tasks_dir / task_uuid
         if legacy_id in live_identities or task_uuid in used_uuids:
             blockers.append(
@@ -476,7 +592,7 @@ def _plan_task_renames(
                 "source_tree_sha256": tree_digest,
             }
         )
-    return task_renames, live_identities
+    return task_renames, live_identities, reservation_conversions
 
 
 def _plan_tombstone_renames(
@@ -484,11 +600,12 @@ def _plan_tombstone_renames(
     ledger_ref: str,
     ledger_dir: Path,
     live_identities: dict[str, str],
+    reservation_ids: set[str],
     used_uuids: set[str],
     blockers: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], set[str]]:
     tombstones_dir = ledger_dir / "tombstones"
-    existing_ids = set(live_identities)
+    existing_ids = set(live_identities) | reservation_ids
     if tombstones_dir.is_symlink() or (
         tombstones_dir.exists() and not tombstones_dir.is_dir()
     ):
@@ -626,12 +743,22 @@ def _plan_ledger(
 ) -> dict[str, Any]:
     ledger_dir = context.mounts["data"] / ledger_relative
     blockers.extend(_task_bundle_lock_blockers(ledger_dir, ledger_ref))
-    task_renames, live_identities = _plan_task_renames(
+    task_renames, live_identities, reservation_conversions = _plan_task_renames(
         context, ledger_ref, ledger_dir, blockers
     )
-    used_uuids = set(live_identities.values())
+    reservation_ids = {item["legacy_task_id"] for item in reservation_conversions}
+    used_uuids = {
+        *live_identities.values(),
+        *(item["task_uuid"] for item in reservation_conversions),
+    }
     tombstone_renames, existing_ids = _plan_tombstone_renames(
-        context, ledger_ref, ledger_dir, live_identities, used_uuids, blockers
+        context,
+        ledger_ref,
+        ledger_dir,
+        live_identities,
+        reservation_ids,
+        used_uuids,
+        blockers,
     )
     reservations = _plan_gap_reservations(
         context, ledger_ref, ledger_dir, existing_ids, used_uuids, blockers
@@ -655,6 +782,7 @@ def _plan_ledger(
         "task_renames": task_renames,
         "tombstone_renames": tombstone_renames,
         "reservation_creates": reservations,
+        "reservation_conversions": reservation_conversions,
         "relation_updates": relation_updates,
     }
 
@@ -1140,6 +1268,157 @@ def _apply_tombstone_rename(ledger_dir: Path, item: dict[str, Any]) -> None:
         )
 
 
+def _validate_reservation_conversion(ledger_dir: Path, item: dict[str, Any]) -> None:
+    source = _safe_ledger_path(ledger_dir, item.get("old"))
+    destination = _safe_ledger_path(ledger_dir, item.get("new"))
+    target = _decode_base64(
+        item.get("target_contents_base64"), "reservation conversion target"
+    )
+    expected_digest = item.get("source_tree_sha256")
+    expected_shape = item.get("source_shape")
+    if not isinstance(expected_digest, str) or not isinstance(expected_shape, dict):
+        raise ApplyError(
+            "Taskledger reservation conversion evidence is invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    destination_exists = destination.exists() or destination.is_symlink()
+    if destination_exists and (
+        destination.is_symlink()
+        or not destination.is_file()
+        or destination.read_bytes() != target
+    ):
+        raise ApplyError(
+            f"Taskledger reservation tombstone conflicts with {destination}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    if source.is_symlink():
+        raise ApplyError(
+            f"Taskledger reservation source is unsafe: {source}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    if not source.exists():
+        if destination_exists:
+            return
+        raise ApplyError(
+            f"Taskledger reservation source is missing: {source}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    if not source.is_dir():
+        raise ApplyError(
+            f"Taskledger reservation source is not a directory: {source}.",
+            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
+        )
+    actual_shape = _empty_reservation_shape(source)
+    if actual_shape is None:
+        raise ApplyError(
+            f"Taskledger reservation source contains unexpected content: {source}.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    expected_directories = expected_shape.get("directories")
+    actual_directories = actual_shape.get("directories")
+    if not isinstance(expected_directories, list) or not all(
+        isinstance(path, str) for path in expected_directories
+    ):
+        raise ApplyError(
+            "Taskledger reservation conversion shape is invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    if not isinstance(actual_directories, list) or not all(
+        isinstance(path, str) for path in actual_directories
+    ):
+        raise ApplyError(
+            f"Taskledger reservation source shape changed: {source}.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+    if (
+        set(expected_shape) != {"file_count", "directories"}
+        or expected_shape.get("file_count") != 0
+        or expected_directories != sorted(set(expected_directories))
+        or not set(expected_directories).issubset(_RESERVATION_SCAFFOLD_DIRS)
+        or len(expected_digest) != 64
+        or any(character not in "0123456789abcdef" for character in expected_digest)
+    ):
+        raise ApplyError(
+            "Taskledger reservation conversion shape or digest is invalid.",
+            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+        )
+    if destination_exists:
+        if not set(actual_directories).issubset(expected_directories):
+            raise ApplyError(
+                f"Taskledger reservation source shape changed: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+    elif _tree_sha256(source) != expected_digest or actual_shape != expected_shape:
+        raise ApplyError(
+            f"Taskledger reservation source changed after planning: {source}.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+        )
+
+
+def _apply_reservation_conversion(
+    context: TaskledgerContext,
+    ledger_dir: Path,
+    item: dict[str, Any],
+    journal: dict[str, Any],
+    ledger_ref: object,
+    index: int,
+) -> None:
+    _validate_reservation_conversion(ledger_dir, item)
+    source = _safe_ledger_path(ledger_dir, item.get("old"))
+    destination = _safe_ledger_path(ledger_dir, item.get("new"))
+    target = _decode_base64(
+        item.get("target_contents_base64"), "reservation conversion target"
+    )
+
+    def record_phase(phase: str) -> None:
+        history = journal.setdefault("operation_history", [])
+        if not isinstance(history, list):
+            raise ApplyError(
+                "Taskledger migration journal operation history is invalid.",
+                code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
+            )
+        history.append(
+            {
+                "ledger_ref": ledger_ref,
+                "kind": "reservation_conversions",
+                "index": index,
+                "phase": phase,
+            }
+        )
+        journal["last_operation"] = {
+            "ledger_ref": ledger_ref,
+            "kind": "reservation_conversions",
+            "index": index,
+            "phase": phase,
+        }
+        _write_journal(context, journal)
+
+    if not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(destination, target.decode("utf-8"))
+        record_phase("tombstone_published")
+    if source.exists():
+        actual_shape = _empty_reservation_shape(source)
+        if actual_shape is None:
+            raise ApplyError(
+                f"Taskledger reservation source changed during cleanup: {source}.",
+                code="LEDGERMIGRATE_STALE_PLAN",
+            )
+        expected_shape = item.get("source_shape")
+        if not isinstance(expected_shape, dict):
+            raise ApplyError(
+                "Taskledger reservation conversion shape is invalid.",
+                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+            )
+        for relative in expected_shape.get("directories", []):
+            child = source / relative
+            if child.exists():
+                child.rmdir()
+                record_phase(f"scaffold_removed:{relative}")
+        source.rmdir()
+        record_phase("source_removed")
+
+
 def _apply_reservation(ledger_dir: Path, item: dict[str, Any]) -> None:
     destination = _safe_ledger_path(ledger_dir, item.get("new"))
     target = _decode_base64(item.get("target_contents_base64"), "reservation target")
@@ -1220,6 +1499,7 @@ def _apply_plan_operations(
             ("task_renames", _apply_rename),
             ("tombstone_renames", _apply_tombstone_rename),
             ("reservation_creates", _apply_reservation),
+            ("reservation_conversions", None),
             ("relation_updates", _apply_relation_update),
         ):
             entries = ledger.get(key)
@@ -1235,7 +1515,18 @@ def _apply_plan_operations(
                         f"{key}[{index}] is invalid.",
                         code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
                     )
-                operation(ledger_dir, item)
+                if key == "reservation_conversions":
+                    _apply_reservation_conversion(
+                        context,
+                        ledger_dir,
+                        item,
+                        journal,
+                        ledger.get("ledger_ref"),
+                        index,
+                    )
+                else:
+                    assert operation is not None
+                    operation(ledger_dir, item)
                 journal["last_operation"] = {
                     "ledger_ref": ledger.get("ledger_ref"),
                     "kind": key,
@@ -1368,6 +1659,13 @@ def _validate_reservations(
                 )
 
 
+def _validate_reservation_conversions(
+    ledger_dir: Path, conversions: list[dict[str, Any]]
+) -> None:
+    for item in conversions:
+        _validate_reservation_conversion(ledger_dir, item)
+
+
 def _validate_relation_updates(
     ledger_dir: Path, relations: list[dict[str, Any]]
 ) -> None:
@@ -1422,10 +1720,12 @@ def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) -> 
         renames = _migration_entries(ledger, "task_renames")
         tombstones = _migration_entries(ledger, "tombstone_renames")
         reservations = _migration_entries(ledger, "reservation_creates")
+        conversions = _migration_entries(ledger, "reservation_conversions")
         relations = _migration_entries(ledger, "relation_updates")
         _validate_task_renames(ledger_dir, renames, relations)
         _validate_tombstone_renames(ledger_dir, tombstones)
         _validate_reservations(ledger_dir, reservations)
+        _validate_reservation_conversions(ledger_dir, conversions)
         _validate_relation_updates(ledger_dir, relations)
     _validate_storage_state(context, plan)
 

@@ -29,7 +29,9 @@ from ....models import ProviderPlanResult
 from ..context import TaskledgerContext
 from .layout6_attribution import (
     ReviewedLayout6Attributions,
+    ReviewedLayout6IncompleteTaskIdentity,
     load_layout6_attribution_map_bytes,
+    load_layout6_incomplete_task_identities_bytes,
     load_layout6_task_identity_groups_bytes,
     render_layout6_attribution_template,
     write_layout6_attribution_template,
@@ -39,6 +41,11 @@ from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
 from .layout6_identity_resolution import (
     Layout6IdentityResolver,
     reference_blocker,
+)
+from .layout6_incomplete import (
+    incomplete_identity_candidates,
+    incomplete_identity_reference_summary,
+    resolve_incomplete_task_identities,
 )
 from .layout6_mixed_recovery import plan_completed_receipt_recovery
 from .layout6_mount_topology import (
@@ -634,8 +641,10 @@ def _select_active_task(
     candidates: list[dict[str, object]],
     blockers: list[dict[str, object]],
     aliases: dict[UUID, str],
+    live_task_uuids: set[UUID],
     override: str | None,
 ) -> dict[str, object] | None:
+    selected: dict[str, object] | None = None
     if override == "clear":
         return None
     if override is not None:
@@ -649,6 +658,16 @@ def _select_active_task(
                 {"code": "unknown_active_task_override", "task_uuid": override}
             )
             return None
+        if task_uuid not in live_task_uuids:
+            blockers.append(
+                {
+                    "code": "active_task_targets_nonlive_identity",
+                    "task_uuid": str(task_uuid),
+                    "task_id": aliases[task_uuid],
+                    "required_input": "active_task=clear or active_task=<live UUID>",
+                }
+            )
+            return None
         return {
             "task_uuid": str(task_uuid),
             "task_id": aliases[task_uuid],
@@ -657,17 +676,34 @@ def _select_active_task(
 
     selected_candidates = [item for item in candidates if item["selected"] is True]
     if selected_candidates:
-        return {**selected_candidates[0], "selected_by": "selected_ledger_ref"}
-    if len(candidates) == 1:
-        return {**candidates[0], "selected_by": "sole_candidate"}
-    if len(candidates) > 1:
-        blockers.append(
-            {
-                "code": "ambiguous_active_task",
-                "candidates": candidates,
-            }
-        )
-    return None
+        selected = {**selected_candidates[0], "selected_by": "selected_ledger_ref"}
+    elif len(candidates) == 1:
+        selected = {**candidates[0], "selected_by": "sole_candidate"}
+    elif len(candidates) > 1:
+        blockers.append({"code": "ambiguous_active_task", "candidates": candidates})
+    if selected is not None:
+        task_uuid_value = selected.get("task_uuid")
+        if isinstance(task_uuid_value, str):
+            selected_task_uuid: UUID | None
+            try:
+                selected_task_uuid = parse_uuid7(task_uuid_value)
+            except ValueError:
+                selected_task_uuid = None
+            if (
+                selected_task_uuid is not None
+                and selected_task_uuid not in live_task_uuids
+            ):
+                blockers.append(
+                    {
+                        "code": "active_task_targets_nonlive_identity",
+                        "task_uuid": task_uuid_value,
+                        "task_id": selected.get("task_id"),
+                        "path": selected.get("path"),
+                        "required_input": "active_task=clear or "
+                        + "active_task=<live UUID>",
+                    }
+                )
+    return selected
 
 
 def _read_layout6_lock_status(path: Path, now: datetime) -> str:
@@ -1376,9 +1412,22 @@ def build_layout6_provider_plan(
         namespaces, context.project_uuid, reallocated_task_uuids
     )
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+    incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
+    reviewed_incomplete_task_identities: tuple[
+        ReviewedLayout6IncompleteTaskIdentity, ...
+    ] = ()
     inventory = initial_inventory
     canonical_task_bundle_paths: dict[UUID, Path] = {}
     if attribution_map_content is not None:
+        reviewed_incomplete_task_identities = (
+            load_layout6_incomplete_task_identities_bytes(
+                attribution_map_content,
+                source_label="embedded reviewed layout-6 attribution map",
+                source_fingerprint=source_fingerprint,
+                incomplete_task_candidates=incomplete_task_candidates,
+                managed_mounts=tuple(context.mounts.values()),
+            )
+        )
         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
             attribution_map_content,
             source_label="embedded reviewed layout-6 attribution map",
@@ -1400,17 +1449,12 @@ def build_layout6_provider_plan(
                 {**reallocated_task_uuids, **identity_reallocations},
                 uuid_alias_mappings,
             )
-    blockers.extend(inventory.blockers)
-    blockers.extend(
-        {
-            "code": "incomplete_task_bundle",
-            "source_ledger_ref": item.namespace.ref,
-            "path": str(item.path),
-            "task_uuid": str(item.task_uuid),
-        }
-        for item in inventory.identities
-        if item.state == "incomplete"
+    inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
+        inventory,
+        incomplete_task_candidates,
+        reviewed_incomplete_task_identities,
     )
+    blockers.extend(inventory.blockers)
     introductions = collect_introductions(namespaces)
     blockers.extend(introductions.blockers)
     (
@@ -1497,7 +1541,11 @@ def build_layout6_provider_plan(
     )
     blockers.extend(active_blockers)
     selected_active = _select_active_task(
-        candidates, blockers, inventory.project_aliases, active_task
+        candidates,
+        blockers,
+        inventory.project_aliases,
+        {task.task_uuid for task in inventory.tasks},
+        active_task,
     )
     if selected_active is not None and reviewed_active_pointer_resolution:
         preferred = next(
@@ -1541,7 +1589,17 @@ def build_layout6_provider_plan(
             unresolved_events=event_assessment.unresolved_events,
             unresolved_snapshots=snapshot_assessment.blockers,
             task_identity_candidates=task_identity_candidates,
+            incomplete_task_candidates=incomplete_task_candidates,
+            managed_mounts=tuple(context.mounts.values()),
         )
+        if (
+            attribution_data.incomplete_task_identities
+            != reviewed_incomplete_task_identities
+        ):
+            raise PlanError(
+                "Reviewed incomplete task identity decisions changed during planning.",
+                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
+            )
         secondary = _inspect_secondary_state(
             namespaces,
             inventory.tasks,
@@ -1562,6 +1620,61 @@ def build_layout6_provider_plan(
             event_assessment,
             snapshot_assessment,
         ) = secondary
+    incomplete_identity_evidence = incomplete_identity_reference_summary(
+        incomplete_task_candidates,
+        active_task_candidates=candidates,
+        event_assessment=event_assessment,
+        snapshot_assessment=snapshot_assessment,
+        inventory=inventory,
+        releases=releases,
+    )
+    unresolved_keys = {
+        (row.get("source_ledger_ref"), row.get("task_uuid"))
+        for row in unresolved_incomplete_identities
+    }
+    reviewed_incomplete_keys = {
+        (item.source_ledger_ref, str(item.task_uuid))
+        for item in reviewed_incomplete_task_identities
+        if item.decision is not None
+    }
+    for row in incomplete_identity_evidence:
+        key = (row.get("source_ledger_ref"), row.get("task_uuid"))
+        is_referenced_reserved = (
+            row.get("identity_state") == "reserved"
+            and row.get("classification") == "referenced_missing_record"
+            and key not in reviewed_incomplete_keys
+        )
+        if key not in unresolved_keys and not is_referenced_reserved:
+            continue
+        reference_summary = row.get("reference_summary", {})
+        reference_summary = (
+            reference_summary if isinstance(reference_summary, dict) else {}
+        )
+        blockers.append(
+            {
+                "code": "incomplete_task_bundle",
+                "source_ledger_ref": row.get("source_ledger_ref"),
+                "path": row.get("path"),
+                "task_uuid": row.get("task_uuid"),
+                "legacy_task_id": row.get("legacy_task_id"),
+                "classification": row.get("classification"),
+                "source_tree_sha256": row.get("source_tree_sha256"),
+                "reference_evidence_sha256": row.get("reference_evidence_sha256"),
+                "source_shape": row.get("source_shape"),
+                "reference_summary": reference_summary,
+                "reference_examples": row.get("reference_examples"),
+                "required_decisions": ["restore_live", "preserve_nonlive"],
+                "active_task_resolution_required": bool(
+                    reference_summary.get("active_task_count", 0)
+                ),
+                "required_input": (
+                    "review incomplete identity; if preserving a selected active "
+                    "identity, also set active_task=clear or rebind to a live UUID"
+                ),
+                "review_required": True,
+                "remediation_kind": "incomplete_task_identity",
+            }
+        )
     blockers.extend(secondary_blockers)
 
     control_choices, control_warnings, control_blockers = runtime_control_choices(
@@ -1605,6 +1718,20 @@ def build_layout6_provider_plan(
         control_choices=control_choices,
         control_warnings=control_warnings,
     )
+    source_summary["incomplete_task_identity_evidence"] = incomplete_identity_evidence
+    source_summary["incomplete_task_identity_decisions"] = [
+        item.to_dict(include_bytes=True)
+        for item in reviewed_incomplete_task_identities
+        if item.decision is not None
+    ]
+    source_summary["incomplete_task_identity_review_required"] = bool(
+        unresolved_incomplete_identities
+    )
+    if incomplete_identity_evidence:
+        source_summary["incomplete_task_identity_template_command"] = (
+            "ledgermigrate attribution-template --tool taskledger "
+            "--project PROJECT --output PATH"
+        )
     source_summary["completed_receipt_relationship_backfills"] = (
         completed_receipt_relationships
     )
@@ -1744,6 +1871,9 @@ def write_layout6_attribution_template_for_context(
     unresolved_events = source_data.get("unresolved_events", [])
     unresolved_snapshots = source_data.get("unresolved_workspace_snapshots", [])
     task_identity_candidates = source_data.get("reviewable_task_identity_groups", [])
+    incomplete_task_candidates = source_data.get(
+        "incomplete_task_identity_evidence", []
+    )
     output_path = output.expanduser().resolve(strict=False)
     if not isinstance(source_fingerprint, str):
         raise PlanError("Taskledger source fingerprint is missing.")
@@ -1751,6 +1881,7 @@ def write_layout6_attribution_template_for_context(
         not isinstance(unresolved_events, list)
         or not isinstance(unresolved_snapshots, list)
         or not isinstance(task_identity_candidates, list)
+        or not isinstance(incomplete_task_candidates, list)
     ):
         raise PlanError("Taskledger attribution evidence is invalid.")
     raw_output = output.expanduser()
@@ -1773,6 +1904,7 @@ def write_layout6_attribution_template_for_context(
         unresolved_events,
         unresolved_snapshots,
         task_identity_candidates,
+        incomplete_task_candidates,
     )
     write_layout6_attribution_template(output_path, template)
     return {
@@ -1788,5 +1920,6 @@ def write_layout6_attribution_template_for_context(
             for row in unresolved_snapshots
             if isinstance(row, dict)
         ),
+        "incomplete_task_identity_count": len(incomplete_task_candidates),
         "task_identity_group_count": len(task_identity_candidates),
     }

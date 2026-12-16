@@ -747,3 +747,162 @@ def test_layout5_apply_rejects_git_conflict_added_after_planning(
             f"{context.mounts['data'].name}.layout6-backup-*"
         )
     )
+
+
+def _write_empty_legacy_reservation(context: TaskledgerContext) -> Path:
+    source = context.mounts["data"] / "ledgers" / "main" / "tasks" / "task-0002"
+    for name in ("audit", "handoffs", "questions", "requirements", "reviews"):
+        (source / name).mkdir(parents=True, exist_ok=True)
+    return source
+
+
+def test_layout5_converts_proven_empty_existing_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    _sample_source(context)
+    source = _write_empty_legacy_reservation(context)
+    source_shape = migration._empty_reservation_shape(source)
+    assert source_shape is not None
+    source_digest = migration._tree_sha256(source)
+    before = fingerprint_mounts(context.mounts)
+
+    provider_plan = migration.build_layout5_provider_plan(context)
+    assert provider_plan.blockers == ()
+    assert fingerprint_mounts(context.mounts) == before
+    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
+    assert [item["legacy_task_id"] for item in ledger_plan["task_renames"]] == [
+        "task-0001",
+        "task-0003",
+    ]
+    conversion = ledger_plan["reservation_conversions"][0]
+    assert conversion["legacy_task_id"] == "task-0002"
+    assert conversion["source_tree_sha256"] == source_digest
+    assert conversion["source_shape"] == source_shape
+    assert conversion["old"] == "tasks/task-0002"
+    assert conversion["new"] == f"tombstones/{conversion['task_uuid']}.toml"
+
+    monkeypatch.setattr(migration, "load_taskledger_context", lambda _root: context)
+    result = migration.apply_layout5_to_layout6(
+        _migration_context(context, provider_plan)
+    )
+    assert result.status == "applied"
+    assert not source.exists()
+    assert not (
+        context.mounts["data"] / "ledgers" / "main" / "tasks" / conversion["task_uuid"]
+    ).exists()
+    tombstone = context.mounts["data"] / "ledgers" / "main" / conversion["new"]
+    payload = tomllib.loads(tombstone.read_text(encoding="utf-8"))
+    assert payload["task_uuid"] == conversion["task_uuid"]
+    assert payload["legacy_task_id"] == "task-0002"
+
+    journal_path = Path(result.provider_receipt_path or "")
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    phases = [
+        item["phase"]
+        for item in journal["operation_history"]
+        if item["kind"] == "reservation_conversions"
+    ]
+    assert "tombstone_published" in phases
+    assert "source_removed" in phases
+    backup_source = (
+        Path(journal["backup_paths"]["data"])
+        / "ledgers"
+        / "main"
+        / "tasks"
+        / "task-0002"
+    )
+    assert sorted(path.name for path in backup_source.iterdir()) == sorted(
+        source_shape["directories"]
+    )
+    assert not [path for path in backup_source.rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("reference_kind", ["active", "event", "snapshot"])
+def test_layout5_blocks_referenced_missing_record_directory(
+    tmp_path: Path, reference_kind: str
+) -> None:
+    context = _context(tmp_path)
+    _write_task(context, "task-0001")
+    _write_task(context, "task-0003")
+    source = _write_empty_legacy_reservation(context)
+    task_uuid = migration._deterministic_legacy_task_uuid(
+        project_uuid=context.project_uuid,
+        ledger_ref="main",
+        legacy_task_id="task-0002",
+        created_at="legacy-reservation",
+    )
+    if reference_kind == "active":
+        reference = context.mounts["runtime"] / "ledgers" / "main" / "active-task.yaml"
+        reference.parent.mkdir(parents=True)
+        reference.write_text(
+            f"task_id: task-0002\ntask_uuid: {task_uuid}\n", encoding="utf-8"
+        )
+    elif reference_kind == "event":
+        reference = context.mounts["logs"] / "ledgers" / "main" / "events.ndjson"
+        reference.parent.mkdir(parents=True)
+        reference.write_text(
+            json.dumps({"task_id": "task-0002", "task_uuid": task_uuid}) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        reference = (
+            context.mounts["runtime"]
+            / "ledgers"
+            / "main"
+            / "workspace-snapshots"
+            / "task-0002"
+            / "run-0001.workspace-snapshot.json"
+        )
+        reference.parent.mkdir(parents=True)
+        reference.write_text(
+            json.dumps({"task_id": "task-0002", "task_uuid": task_uuid}),
+            encoding="utf-8",
+        )
+    before = fingerprint_mounts(context.mounts)
+
+    provider_plan = migration.build_layout5_provider_plan(context)
+    blockers = [
+        item
+        for item in provider_plan.blockers
+        if item.get("code") == "incomplete_legacy_task_identity"
+    ]
+    assert len(blockers) == 1
+    assert blockers[0]["classification"] == "referenced_missing_record"
+    assert str(reference) in blockers[0]["references"]
+    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
+    assert ledger_plan["reservation_conversions"] == []
+    assert all(
+        item["legacy_task_id"] != "task-0002" for item in ledger_plan["task_renames"]
+    )
+    assert source.is_dir()
+    assert fingerprint_mounts(context.mounts) == before
+
+
+@pytest.mark.parametrize("partial_shape", ["file", "unexpected_directory"])
+def test_layout5_blocks_partial_missing_record_directory(
+    tmp_path: Path, partial_shape: str
+) -> None:
+    context = _context(tmp_path)
+    _write_task(context, "task-0001")
+    _write_task(context, "task-0003")
+    source = _write_empty_legacy_reservation(context)
+    if partial_shape == "file":
+        (source / "notes.txt").write_text("preserve me\n", encoding="utf-8")
+    else:
+        (source / "unexpected" / "nested").mkdir(parents=True)
+
+    provider_plan = migration.build_layout5_provider_plan(context)
+    blockers = [
+        item
+        for item in provider_plan.blockers
+        if item.get("code") == "incomplete_legacy_task_identity"
+    ]
+    assert len(blockers) == 1
+    assert blockers[0]["classification"] == "partial_missing_record"
+    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
+    assert ledger_plan["reservation_conversions"] == []
+    assert all(
+        item["legacy_task_id"] != "task-0002" for item in ledger_plan["task_renames"]
+    )
+    assert source.exists()
