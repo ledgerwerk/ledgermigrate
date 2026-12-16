@@ -34,6 +34,9 @@ from ledgermigrate.tools.taskledger.context import (
     load_taskledger_context,
 )
 from ledgermigrate.tools.taskledger.migrations import layout6_apply as apply_module
+from ledgermigrate.tools.taskledger.migrations.layout6_branch_layout import (
+    Layout6Namespace,
+)
 from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
 from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
 
@@ -188,6 +191,43 @@ def _complete_layout7_migration(
     result = apply_plan(provider, plan)
     assert result.status == "applied"
     return context, provider, plan, result
+
+
+def test_copy_mount_extras_skips_namespace_local_indexes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    namespaces: list[Layout6Namespace] = []
+    for ref in ("feature", "main"):
+        data_dir = context.mounts["data"] / "ledgers" / ref
+        index_path = data_dir / "indexes" / "dependencies.json"
+        index_path.parent.mkdir(parents=True)
+        index_path.write_text(f"{ref} index\n", encoding="utf-8")
+        (data_dir / f"{ref}-extra.txt").write_text(ref, encoding="utf-8")
+        namespaces.append(
+            Layout6Namespace(
+                ref=ref,
+                data_dir=data_dir,
+                logs_dir=context.mounts["logs"] / "ledgers" / ref,
+                indexes_dir=context.mounts["indexes"] / "ledgers" / ref,
+                runtime_dir=context.mounts["runtime"] / "ledgers" / ref,
+            )
+        )
+
+    stage_roots = {
+        role: tmp_path / "stage" / role
+        for role in ("data", "logs", "runtime", "indexes")
+    }
+    for root in stage_roots.values():
+        root.mkdir(parents=True)
+
+    apply_module._copy_mount_extras(context, tuple(namespaces), stage_roots)
+
+    assert not (stage_roots["data"] / "indexes").exists()
+    for ref in ("feature", "main"):
+        assert (stage_roots["data"] / f"{ref}-extra.txt").read_text(
+            encoding="utf-8"
+        ) == ref
 
 
 def _nonbinding_mount_fingerprint(context: TaskledgerContext) -> str:
@@ -866,12 +906,20 @@ def test_reviewed_cross_namespace_task_identity_merge_deduplicates_equal_history
     assert json.loads(event_rows[0])["event_id"] == "evt-cross-namespace-1"
 
 
-def test_reviewed_task_identity_merge_keeps_divergent_bundles_blocked(
+def test_reviewed_task_identity_merge_selects_and_preserves_canonical_bundle(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     context = _context(tmp_path, monkeypatch)
     canonical_task_uuid = _write_task(context, "task-0001")
     feature_uuid = _write_task(context, "task-0001", ledger_ref="feature")
+    main_task = (
+        context.mounts["data"]
+        / "ledgers"
+        / "main"
+        / "tasks"
+        / canonical_task_uuid
+        / "task.md"
+    )
     feature_task = (
         context.mounts["data"]
         / "ledgers"
@@ -884,21 +932,87 @@ def test_reviewed_task_identity_merge_keeps_divergent_bundles_blocked(
         feature_task.read_text(encoding="utf-8") + "Divergent content.\n",
         encoding="utf-8",
     )
+    feature_task_bytes = feature_task.read_bytes()
     _write_task_event(context, "main", "evt-divergent-namespace-1")
     _write_task_event(context, "feature", "evt-divergent-namespace-1")
     provider = TaskledgerProvider()
     _template_result, reviewed_path = _review_task_identity_template(
         context, provider, tmp_path, canonical_task_uuid
     )
+    reviewed_map = yaml.safe_load(reviewed_path.read_text(encoding="utf-8"))
+    reviewed_map["task_identity_groups"][0]["canonical_source_ledger_ref"] = ""
+    reviewed_path.write_text(yaml.safe_dump(reviewed_map), encoding="utf-8")
+    uuid_only = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    assert any(
+        blocker["code"] == "divergent_task_uuid"
+        for blocker in uuid_only.provider_data["migration_plan"]["blockers"]
+    )
+
+    reviewed_map["task_identity_groups"][0]["canonical_source_ledger_ref"] = "main"
+    reviewed_path.write_text(yaml.safe_dump(reviewed_map), encoding="utf-8")
 
     reviewed = build_plan(
         provider,
         context.project_root,
         inputs={"attribution_map": str(reviewed_path)},
     )
-    blockers = reviewed.provider_data["migration_plan"]["blockers"]
-    assert any(blocker["code"] == "divergent_task_uuid" for blocker in blockers)
+    migration_plan = reviewed.provider_data["migration_plan"]
+    blockers = migration_plan["blockers"]
+    assert not any(blocker["code"] == "divergent_task_uuid" for blocker in blockers)
     assert not any(blocker["code"] == "duplicate_event_id" for blocker in blockers)
+    assert migration_plan["source"]["task_bundle_deduplications"] == []
+    selections = migration_plan["source"]["canonical_task_bundle_selections"]
+    assert len(selections) == 1
+    selection = selections[0]
+    assert selection["canonical_source_ledger_ref"] == "main"
+    assert selection["selected_source_path"] == str(main_task.parent)
+    assert selection["selected_source_bundle_fingerprint"]
+    assert (
+        selection["selected_source_file_fingerprints"]["task.md"]
+        == hashlib.sha256(main_task.read_bytes()).hexdigest()
+    )
+    assert len(selection["nonselected_sources"]) == 1
+    nonselected = selection["nonselected_sources"][0]
+    assert nonselected["source_ledger_ref"] == "feature"
+    assert nonselected["source_path"] == str(feature_task.parent)
+    assert nonselected["source_bundle_fingerprint"]
+    assert (
+        nonselected["source_file_fingerprints"]["task.md"]
+        == hashlib.sha256(feature_task_bytes).hexdigest()
+    )
+
+    applied = apply_plan(provider, reviewed)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    migrated_task = context.mounts["data"] / "tasks" / canonical_task_uuid / "task.md"
+    migrated_text = migrated_task.read_text(encoding="utf-8")
+    assert "Task body." in migrated_text
+    assert "Divergent content." not in migrated_text
+    data_backup = next(
+        Path(path)
+        for path in applied.backup_paths
+        if (
+            Path(path) / "ledgers" / "feature" / "tasks" / feature_uuid / "task.md"
+        ).is_file()
+    )
+    preserved_feature_task = (
+        data_backup / "ledgers" / "feature" / "tasks" / feature_uuid / "task.md"
+    )
+    assert preserved_feature_task.read_bytes() == feature_task_bytes
+    receipt = json.loads(
+        Path(applied.provider_receipt_path).read_text(encoding="utf-8")
+    )
+    assert receipt["canonical_task_bundle_selections"] == selections
+    assert (
+        receipt["reviewed_attribution"]["task_identity_groups"][0][
+            "canonical_source_ledger_ref"
+        ]
+        == "main"
+    )
 
 
 def test_reviewed_event_attribution_template_is_exact_and_source_bound(

@@ -243,6 +243,7 @@ def _migration_sources(
     plan: MigrationPlan,
 ) -> tuple[
     tuple[Layout6Namespace, ...],
+    dict[UUID, Path],
     Layout6PrimaryInventory,
     Layout6IntroductionAssessment,
     dict[tuple[str, str], str],
@@ -292,6 +293,7 @@ def _migration_sources(
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
     reviewed_task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...] = ()
     inventory = initial_inventory
+    canonical_task_bundle_paths: dict[UUID, Path] = {}
     if content is not None:
         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
             content,
@@ -300,11 +302,13 @@ def _migration_sources(
             task_identity_candidates=task_identity_candidates,
         )
         if reviewed_task_identity_groups:
-            identity_reallocations, uuid_alias_mappings = (
-                reviewed_task_identity_reallocations(
-                    initial_inventory,
-                    [decision.to_dict() for decision in reviewed_task_identity_groups],
-                )
+            (
+                identity_reallocations,
+                uuid_alias_mappings,
+                canonical_task_bundle_paths,
+            ) = reviewed_task_identity_reallocations(
+                initial_inventory,
+                [decision.to_dict() for decision in reviewed_task_identity_groups],
             )
             inventory = scan_layout6_tasks(
                 namespaces,
@@ -313,8 +317,13 @@ def _migration_sources(
                 uuid_alias_mappings,
             )
     introductions = collect_introductions(namespaces)
-    task_blockers, _, _ = reconcile_duplicate_identities(
-        inventory, introductions.id_map
+    (
+        task_blockers,
+        _,
+        _,
+        canonical_task_bundle_selections,
+    ) = reconcile_duplicate_identities(
+        inventory, introductions.id_map, canonical_task_bundle_paths
     )
     completed_receipt_relationships, relation_blockers = (
         _plan_completed_receipt_relationship_backfills(
@@ -366,6 +375,18 @@ def _migration_sources(
             "Taskledger completed-receipt recovery changed during staging.",
             code="LEDGERMIGRATE_STALE_PLAN",
         )
+    if (
+        stored_source.get("canonical_task_bundle_selections")
+        != canonical_task_bundle_selections
+    ):
+        raise ApplyError(
+            "Reviewed canonical task bundle selection changed during staging.",
+            code="LEDGERMIGRATE_STALE_PLAN",
+            details={
+                "planned": stored_source.get("canonical_task_bundle_selections"),
+                "current": canonical_task_bundle_selections,
+            },
+        )
     aliases = inventory.project_aliases
     event_assessment = assess_events(
         namespaces, inventory.resolver, aliases, event_history
@@ -414,6 +435,7 @@ def _migration_sources(
         )
     return (
         namespaces,
+        canonical_task_bundle_paths,
         inventory,
         introductions,
         introductions.id_map,
@@ -485,6 +507,7 @@ def _copy_mount_extras(
                 namespace.data_dir,
                 stage_roots["data"],
                 {
+                    "indexes",
                     "tasks",
                     "intros",
                     "releases",
@@ -1529,6 +1552,7 @@ def _populate_layout7_stage(
         path.mkdir()
     (
         namespaces,
+        canonical_task_bundle_paths,
         inventory,
         introductions,
         introduction_map,
@@ -1588,6 +1612,9 @@ def _populate_layout7_stage(
     blockers: list[dict[str, object]] = []
     seen_live: set[UUID] = set()
     for task in inventory.tasks:
+        selected_source_path = canonical_task_bundle_paths.get(task.task_uuid)
+        if selected_source_path is not None and task.path != selected_source_path:
+            continue
         target = stage_roots["data"] / "tasks" / str(task.task_uuid)
         if task.task_uuid in seen_live:
             duplicate = (
@@ -2200,6 +2227,9 @@ def _finalize_layout7_migration(
         "task_count": len(expected_uuids),
         "active_task_target": selected_active,
         "reviewed_attribution": source_summary.get("reviewed_attribution"),
+        "canonical_task_bundle_selections": source_summary.get(
+            "canonical_task_bundle_selections", []
+        ),
         "event_resolution_summary": source_summary.get("event_resolution_summary", {}),
         "event_resolutions": source_summary.get("event_resolutions", []),
         "workspace_snapshot_resolution_summary": source_summary.get(

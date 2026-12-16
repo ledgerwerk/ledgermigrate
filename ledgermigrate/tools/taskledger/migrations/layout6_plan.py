@@ -1044,6 +1044,7 @@ def _layout6_source_summary(
     introduction_slug_map: dict[tuple[str, str], str],
     introduction_deduplications: list[dict[str, object]],
     task_deduplications: list[dict[str, object]],
+    canonical_task_bundle_selections: list[dict[str, object]],
     tombstone_deduplications: list[dict[str, object]],
     releases: Any,
     release_deduplications: list[dict[str, object]],
@@ -1166,6 +1167,7 @@ def _layout6_source_summary(
         "alias_mapping": alias_mapping,
         "alias_collisions": inventory.resolver.collisions(),
         "task_bundle_deduplications": task_deduplications,
+        "canonical_task_bundle_selections": canonical_task_bundle_selections,
         "tombstone_deduplications": tombstone_deduplications,
         "introduction_remaps": intro_remaps,
         "introduction_deduplications": introduction_deduplications,
@@ -1375,6 +1377,7 @@ def build_layout6_provider_plan(
     )
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
     inventory = initial_inventory
+    canonical_task_bundle_paths: dict[UUID, Path] = {}
     if attribution_map_content is not None:
         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
             attribution_map_content,
@@ -1383,11 +1386,13 @@ def build_layout6_provider_plan(
             task_identity_candidates=task_identity_candidates,
         )
         if reviewed_task_identity_groups:
-            identity_reallocations, uuid_alias_mappings = (
-                reviewed_task_identity_reallocations(
-                    initial_inventory,
-                    [decision.to_dict() for decision in reviewed_task_identity_groups],
-                )
+            (
+                identity_reallocations,
+                uuid_alias_mappings,
+                canonical_task_bundle_paths,
+            ) = reviewed_task_identity_reallocations(
+                initial_inventory,
+                [decision.to_dict() for decision in reviewed_task_identity_groups],
             )
             inventory = scan_layout6_tasks(
                 namespaces,
@@ -1408,8 +1413,13 @@ def build_layout6_provider_plan(
     )
     introductions = collect_introductions(namespaces)
     blockers.extend(introductions.blockers)
-    task_blockers, task_deduplications, tombstone_deduplications = (
-        reconcile_duplicate_identities(inventory, introductions.id_map)
+    (
+        task_blockers,
+        task_deduplications,
+        tombstone_deduplications,
+        canonical_task_bundle_selections,
+    ) = reconcile_duplicate_identities(
+        inventory, introductions.id_map, canonical_task_bundle_paths
     )
     blockers.extend(task_blockers)
     completed_receipt_relationships, relation_blockers = (
@@ -1567,6 +1577,7 @@ def build_layout6_provider_plan(
         introduction_slug_map=introductions.slug_map,
         introduction_deduplications=list(introductions.deduplications),
         task_deduplications=task_deduplications,
+        canonical_task_bundle_selections=canonical_task_bundle_selections,
         tombstone_deduplications=tombstone_deduplications,
         releases=releases,
         release_deduplications=list(releases.deduplications),

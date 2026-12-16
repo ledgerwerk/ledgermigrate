@@ -503,20 +503,25 @@ def reviewable_task_identity_groups(
 def reviewed_task_identity_reallocations(
     inventory: Layout6PrimaryInventory,
     decisions: list[dict[str, object]],
-) -> tuple[dict[Path, UUID], dict[tuple[str, UUID], UUID]]:
+) -> tuple[dict[Path, UUID], dict[tuple[str, UUID], UUID], dict[UUID, Path]]:
     reallocated: dict[Path, UUID] = {}
     uuid_alias_mappings: dict[tuple[str, UUID], UUID] = {}
+    canonical_task_bundle_paths: dict[UUID, Path] = {}
     for decision in decisions:
         task_id = decision.get("task_id")
         raw_canonical = decision.get("canonical_task_uuid")
         raw_sources = decision.get("candidate_sources")
+        raw_canonical_source = decision.get("canonical_source_ledger_ref")
         if (
             not isinstance(task_id, str)
             or not isinstance(raw_canonical, str)
             or not isinstance(raw_sources, list)
+            or raw_canonical_source is not None
+            and not isinstance(raw_canonical_source, str)
         ):
             raise TypeError("Reviewed task identity decision is malformed.")
         canonical_task_uuid = parse_uuid7(raw_canonical)
+        canonical_source_ref = raw_canonical_source or None
         sources: set[tuple[str, UUID]] = set()
         for source in raw_sources:
             if not isinstance(source, dict):
@@ -527,6 +532,7 @@ def reviewed_task_identity_reallocations(
                 raise TypeError("Reviewed task identity source is malformed.")
             sources.add((source_ref, parse_uuid7(source_uuid)))
         matched_sources: set[tuple[str, UUID]] = set()
+        selected_paths: list[Path] = []
         for task in inventory.tasks:
             source_key = (task.namespace.ref, task.task_uuid)
             if task.task_id == task_id and source_key in sources:
@@ -534,9 +540,21 @@ def reviewed_task_identity_reallocations(
                 if task.task_uuid != canonical_task_uuid:
                     reallocated[task.path] = canonical_task_uuid
                     uuid_alias_mappings[source_key] = canonical_task_uuid
+                if canonical_source_ref is not None and source_key == (
+                    canonical_source_ref,
+                    canonical_task_uuid,
+                ):
+                    selected_paths.append(task.path)
         if matched_sources != sources:
             raise TypeError("Reviewed task identity sources changed during planning.")
-    return reallocated, uuid_alias_mappings
+        if canonical_source_ref is not None:
+            if len(selected_paths) != 1:
+                raise TypeError("Reviewed canonical task bundle source is not unique.")
+            prior_path = canonical_task_bundle_paths.get(canonical_task_uuid)
+            if prior_path is not None and prior_path != selected_paths[0]:
+                raise TypeError("Reviewed canonical task bundle source is ambiguous.")
+            canonical_task_bundle_paths[canonical_task_uuid] = selected_paths[0]
+    return reallocated, uuid_alias_mappings, canonical_task_bundle_paths
 
 
 _RELATIONSHIP_FIELDS = {
@@ -803,10 +821,46 @@ def task_bundle_fingerprint(
     return files, blockers
 
 
+def _raw_task_bundle_fingerprints(task: Layout6TaskSource) -> dict[str, str]:
+    fingerprints: dict[str, str] = {}
+    for path in sorted(task.path.rglob("*")):
+        relative = path.relative_to(task.path).as_posix()
+        if path.is_symlink():
+            fingerprints[relative] = "symlink"
+        elif path.is_file():
+            fingerprints[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return fingerprints
+
+
+def _task_bundle_source_evidence(
+    task: Layout6TaskSource,
+    source_fingerprints: dict[Path, dict[str, str]],
+    migrated_fingerprints: dict[Path, dict[str, str]],
+) -> dict[str, object]:
+    raw_files = source_fingerprints[task.path]
+    migrated_files = migrated_fingerprints[task.path]
+    return {
+        "source_ledger_ref": task.namespace.ref,
+        "source_task_uuid": task.path.name,
+        "source_path": str(task.path),
+        "source_bundle_fingerprint": _json_hash(raw_files),
+        "source_file_fingerprints": raw_files,
+        "migrated_bundle_fingerprint": _json_hash(migrated_files),
+        "migrated_file_fingerprints": migrated_files,
+    }
+
+
 def reconcile_duplicate_identities(
     inventory: Layout6PrimaryInventory,
     introduction_map: dict[tuple[str, str], str],
-) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+    selected_task_paths: dict[UUID, Path] | None = None,
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    selected_task_paths = selected_task_paths or {}
     by_uuid: dict[UUID, list[Layout6IdentitySource]] = {}
     tasks_by_uuid: dict[UUID, list[Layout6TaskSource]] = {}
     for identity in inventory.identities:
@@ -817,6 +871,7 @@ def reconcile_duplicate_identities(
     blockers: list[dict[str, object]] = []
     deduplications: list[dict[str, object]] = []
     tombstone_deduplications: list[dict[str, object]] = []
+    bundle_selections: list[dict[str, object]] = []
     for task_uuid, duplicates in sorted(by_uuid.items(), key=lambda item: item[0].int):
         if len(duplicates) < 2:
             continue
@@ -865,30 +920,89 @@ def reconcile_duplicate_identities(
                 )
             continue
 
-        task_fingerprints: list[dict[str, str]] = []
-        for task in live_tasks:
-            fingerprint, task_blockers = task_bundle_fingerprint(
+        ordered_tasks = sorted(
+            live_tasks, key=lambda item: (item.namespace.ref, str(item.path))
+        )
+        migrated_fingerprints: dict[Path, dict[str, str]] = {}
+        source_fingerprints: dict[Path, dict[str, str]] = {}
+        for task in ordered_tasks:
+            migrated, task_blockers = task_bundle_fingerprint(
                 task,
                 inventory.project_aliases,
                 inventory.resolver,
                 introduction_map,
             )
-            task_fingerprints.append(fingerprint)
+            migrated_fingerprints[task.path] = migrated
+            source_fingerprints[task.path] = _raw_task_bundle_fingerprints(task)
             blockers.extend(task_blockers)
         differing_files = sorted(
             relative
-            for relative in {name for files in task_fingerprints for name in files}
-            if len({files.get(relative) for files in task_fingerprints}) > 1
+            for relative in {
+                name for files in migrated_fingerprints.values() for name in files
+            }
+            if len({files.get(relative) for files in migrated_fingerprints.values()})
+            > 1
         )
-        if differing_files:
-            blockers.append(
+        selected_path = selected_task_paths.get(task_uuid)
+        selected_task = None
+        if selected_path is not None:
+            selected_matches = [
+                task for task in ordered_tasks if task.path == selected_path
+            ]
+            if len(selected_matches) != 1:
+                blockers.append(
+                    {
+                        "code": "reviewed_canonical_task_bundle_not_found",
+                        "task_uuid": str(task_uuid),
+                        "selected_source_path": str(selected_path),
+                        "sources": source_paths,
+                    }
+                )
+                continue
+            selected_task = selected_matches[0]
+
+            selected_evidence = _task_bundle_source_evidence(
+                selected_task, source_fingerprints, migrated_fingerprints
+            )
+            bundle_selections.append(
                 {
-                    "code": "divergent_task_uuid",
-                    "task_uuid": str(task_uuid),
-                    "sources": source_paths,
+                    "task_id": selected_task.task_id,
+                    "canonical_task_uuid": str(task_uuid),
+                    "canonical_source_ledger_ref": selected_task.namespace.ref,
+                    "selected_source_task_uuid": selected_task.path.name,
+                    "selected_source_path": str(selected_task.path),
+                    "selected_source_bundle_fingerprint": selected_evidence[
+                        "source_bundle_fingerprint"
+                    ],
+                    "selected_source_file_fingerprints": selected_evidence[
+                        "source_file_fingerprints"
+                    ],
+                    "selected_migrated_bundle_fingerprint": selected_evidence[
+                        "migrated_bundle_fingerprint"
+                    ],
+                    "selected_migrated_file_fingerprints": selected_evidence[
+                        "migrated_file_fingerprints"
+                    ],
                     "differing_files": differing_files,
+                    "nonselected_sources": [
+                        _task_bundle_source_evidence(
+                            task, source_fingerprints, migrated_fingerprints
+                        )
+                        for task in ordered_tasks
+                        if task.path != selected_path
+                    ],
                 }
             )
+        if differing_files:
+            if selected_task is None:
+                blockers.append(
+                    {
+                        "code": "divergent_task_uuid",
+                        "task_uuid": str(task_uuid),
+                        "sources": source_paths,
+                        "differing_files": differing_files,
+                    }
+                )
         else:
             deduplications.append(
                 {
@@ -901,7 +1015,7 @@ def reconcile_duplicate_identities(
                     "deduplicated_count": len(live_tasks) - 1,
                 }
             )
-    return blockers, deduplications, tombstone_deduplications
+    return blockers, deduplications, tombstone_deduplications, bundle_selections
 
 
 def _read_introduction(

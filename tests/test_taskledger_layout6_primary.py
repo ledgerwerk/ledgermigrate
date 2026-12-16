@@ -162,16 +162,19 @@ def test_duplicate_task_bundles_dedupe_only_when_semantically_equal(
     feature_task = _write_task(feature, task_uuid, task_id="task-0001")
 
     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
-    blockers, deduplications, tombstone_deduplications = reconcile_duplicate_identities(
-        inventory, {}
-    )
+    (
+        blockers,
+        deduplications,
+        tombstone_deduplications,
+        _,
+    ) = reconcile_duplicate_identities(inventory, {})
     assert blockers == []
     assert deduplications[0]["kind"] == "task_bundle"
     assert tombstone_deduplications == []
 
     feature_task.write_text(feature_task.read_text(encoding="utf-8") + "Changed.\n")
     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
-    blockers, deduplications, _ = reconcile_duplicate_identities(inventory, {})
+    blockers, deduplications, _, _ = reconcile_duplicate_identities(inventory, {})
     assert deduplications == []
     assert blockers[0]["code"] == "divergent_task_uuid"
 
@@ -200,7 +203,7 @@ def test_duplicate_task_bundles_normalize_unquoted_yaml_timestamps(
         (changes / "change-0001.md").write_text(change, encoding="utf-8")
 
     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
-    blockers, deduplications, _ = reconcile_duplicate_identities(inventory, {})
+    blockers, deduplications, _, _ = reconcile_duplicate_identities(inventory, {})
 
     assert blockers == []
     assert deduplications[0]["kind"] == "task_bundle"
@@ -348,16 +351,19 @@ def test_tombstones_dedupe_only_when_identity_evidence_matches(tmp_path: Path) -
     _write_tombstone(feature, task_uuid)
 
     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
-    blockers, deduplications, tombstone_deduplications = reconcile_duplicate_identities(
-        inventory, {}
-    )
+    (
+        blockers,
+        deduplications,
+        tombstone_deduplications,
+        _,
+    ) = reconcile_duplicate_identities(inventory, {})
     assert blockers == []
     assert deduplications == []
     assert tombstone_deduplications[0]["deduplicated_count"] == 1
 
     _write_tombstone(feature, task_uuid, reason="different deletion evidence")
     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
-    blockers, _deduplications, tombstone_deduplications = (
+    blockers, _deduplications, tombstone_deduplications, _ = (
         reconcile_duplicate_identities(inventory, {})
     )
     assert tombstone_deduplications == []

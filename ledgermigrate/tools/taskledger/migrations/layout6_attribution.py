@@ -55,7 +55,7 @@ def _load_yaml_object_bytes(
     return data
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _KIND = "taskledger_layout6_to_layout7_attribution"
 _TOP_LEVEL_KEYS_V1 = {
     "schema_version",
@@ -66,6 +66,7 @@ _TOP_LEVEL_KEYS_V1 = {
 }
 _TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
 _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS = _TOP_LEVEL_KEYS_V2 | {"event_groups"}
+_TOP_LEVEL_KEYS_V3 = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
 _EVENT_KEYS = {
     "source_ledger_ref",
     "relative_path",
@@ -91,7 +92,8 @@ _SNAPSHOT_KEYS = {
     "source_sha256",
     "task_uuid",
 }
-_TASK_IDENTITY_KEYS = {"task_id", "candidate_sources", "canonical_task_uuid"}
+_TASK_IDENTITY_KEYS_V2 = {"task_id", "candidate_sources", "canonical_task_uuid"}
+_TASK_IDENTITY_KEYS_V3 = _TASK_IDENTITY_KEYS_V2 | {"canonical_source_ledger_ref"}
 _CANDIDATE_SOURCE_KEYS = {"source_ledger_ref", "task_uuid"}
 
 
@@ -175,6 +177,7 @@ class ReviewedLayout6TaskIdentityGroup:
     task_id: str
     candidate_sources: tuple[tuple[str, UUID], ...]
     canonical_task_uuid: UUID
+    canonical_source_ledger_ref: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -184,6 +187,7 @@ class ReviewedLayout6TaskIdentityGroup:
                 for source_ref, task_uuid in self.candidate_sources
             ],
             "canonical_task_uuid": str(self.canonical_task_uuid),
+            "canonical_source_ledger_ref": self.canonical_source_ledger_ref,
         }
 
 
@@ -771,6 +775,8 @@ def _parse_task_identity_sources(
 def _load_task_identity_groups(
     raw_groups: object,
     task_identity_candidates: Sequence[dict[str, object]],
+    *,
+    schema_version: int,
 ) -> list[ReviewedLayout6TaskIdentityGroup]:
     if not isinstance(raw_groups, list):
         raise layout_attribution_error(
@@ -788,13 +794,16 @@ def _load_task_identity_groups(
         )
         candidates_by_task_id[task_id] = sources
 
+    expected_group_keys = (
+        _TASK_IDENTITY_KEYS_V3 if schema_version >= 3 else _TASK_IDENTITY_KEYS_V2
+    )
     decisions: list[ReviewedLayout6TaskIdentityGroup] = []
     seen_task_ids: set[str] = set()
     for raw_group in raw_groups:
-        if not isinstance(raw_group, dict) or set(raw_group) != _TASK_IDENTITY_KEYS:
+        if not isinstance(raw_group, dict) or set(raw_group) != expected_group_keys:
             raise layout_attribution_error(
-                "Each task identity group must contain only task_id, "
-                "candidate_sources, and canonical_task_uuid."
+                "Each task identity group must contain only the fields supported by "
+                "its attribution schema."
             )
         task_id = raw_group.get("task_id")
         if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:
@@ -821,7 +830,16 @@ def _load_task_identity_groups(
                 details={"task_id": task_id},
             )
         raw_canonical = raw_group.get("canonical_task_uuid")
+        raw_source_ref = raw_group.get("canonical_source_ledger_ref", "")
+        if schema_version >= 3 and not isinstance(raw_source_ref, str):
+            raise layout_attribution_error(
+                "Attribution canonical_source_ledger_ref must be a string."
+            )
         if raw_canonical is None or raw_canonical == "":
+            if raw_source_ref not in (None, ""):
+                raise layout_attribution_error(
+                    "A canonical bundle source requires canonical_task_uuid."
+                )
             continue
         canonical_task_uuid = _parse_uuid7(
             raw_canonical, "task identity canonical_task_uuid"
@@ -834,11 +852,25 @@ def _load_task_identity_groups(
                     "canonical_task_uuid": str(canonical_task_uuid),
                 },
             )
+        canonical_source_ledger_ref = None
+        if raw_source_ref not in (None, ""):
+            canonical_source_ledger_ref = _require_source_ref(raw_source_ref)
+            if (canonical_source_ledger_ref, canonical_task_uuid) not in sources:
+                raise layout_attribution_error(
+                    "Attribution canonical_source_ledger_ref must identify the source "
+                    "candidate for canonical_task_uuid.",
+                    details={
+                        "task_id": task_id,
+                        "canonical_task_uuid": str(canonical_task_uuid),
+                        "canonical_source_ledger_ref": canonical_source_ledger_ref,
+                    },
+                )
         decisions.append(
             ReviewedLayout6TaskIdentityGroup(
                 task_id=task_id,
                 candidate_sources=sources,
                 canonical_task_uuid=canonical_task_uuid,
+                canonical_source_ledger_ref=canonical_source_ledger_ref,
             )
         )
     return sorted(decisions, key=lambda item: item.task_id)
@@ -862,15 +894,20 @@ def _load_attribution_payload(
     if (
         not isinstance(version, int)
         or isinstance(version, bool)
-        or version not in {1, 2}
+        or version not in {1, 2, 3}
     ):
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map schema_version is unsupported."
         )
-    expected_keys = _TOP_LEVEL_KEYS_V1 if version == 1 else _TOP_LEVEL_KEYS_V2
     actual_keys = set(payload)
-    if version == 2 and actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
-        expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
+    if version == 1:
+        expected_keys = _TOP_LEVEL_KEYS_V1
+    elif version == 2:
+        expected_keys = _TOP_LEVEL_KEYS_V2
+        if actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
+            expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
+    else:
+        expected_keys = _TOP_LEVEL_KEYS_V3
     if set(payload) != expected_keys:
         raise layout_attribution_error(
             "Reviewed layout-6 attribution map fields do not match its schema."
@@ -914,7 +951,9 @@ def load_layout6_task_identity_groups_bytes(
         return ()
     return tuple(
         _load_task_identity_groups(
-            payload.get("task_identity_groups"), task_identity_candidates
+            payload.get("task_identity_groups"),
+            task_identity_candidates,
+            schema_version=version,
         )
     )
 
@@ -987,9 +1026,11 @@ def load_layout6_attribution_map_bytes(
     snapshots = _load_snapshot_decisions(raw_snapshots, snapshot_index)
     task_identity_groups = (
         _load_task_identity_groups(
-            payload.get("task_identity_groups"), task_identity_candidates
+            payload.get("task_identity_groups"),
+            task_identity_candidates,
+            schema_version=version,
         )
-        if version == 2
+        if version in {2, 3}
         else []
     )
     return ReviewedLayout6Attributions(
@@ -1061,6 +1102,7 @@ def _render_task_identity_groups(
                     ]
                 )
         lines.append('    canonical_task_uuid: ""')
+        lines.append('    canonical_source_ledger_ref: ""')
         lines.append("    # candidate task records:")
         candidates = group.get("candidates")
         if isinstance(candidates, list):
@@ -1134,7 +1176,7 @@ def render_layout6_attribution_template(
     if not _is_source_fingerprint(source_fingerprint):
         raise layout_attribution_error("Source fingerprint is invalid.")
     lines = [
-        "schema_version: 2",
+        f"schema_version: {_SCHEMA_VERSION}",
         f"kind: {_yaml_string(_KIND)}",
         f"source_fingerprint: {_yaml_string(source_fingerprint)}",
         "task_identity_groups:",

@@ -171,7 +171,7 @@ def test_layout6_attribution_loader_rejects_unknown_fields(tmp_path: Path) -> No
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("schema_version", 3), ("schema_version", True), ("kind", "wrong")],
+    [("schema_version", 4), ("schema_version", True), ("kind", "wrong")],
 )
 def test_layout6_attribution_loader_rejects_unsupported_schema(
     tmp_path: Path,
@@ -305,7 +305,7 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
         "evt-ambiguous-2",
     ]
     assert all(row["task_uuid"] == "" for row in payload["events"])
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["task_identity_groups"] == []
     assert len(payload["workspace_snapshots"]) == 1
     assert payload["workspace_snapshots"][0]["task_uuid"] == ""
@@ -349,8 +349,9 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
         candidates,
     )
     payload = yaml.safe_load(rendered)
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["task_identity_groups"][0]["canonical_task_uuid"] == ""
+    assert payload["task_identity_groups"][0]["canonical_source_ledger_ref"] == ""
 
     empty_decisions = load_layout6_attribution_map_bytes(
         rendered.encode("utf-8"),
@@ -374,6 +375,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
     )
 
     payload["task_identity_groups"][0]["canonical_task_uuid"] = _FIRST_UUID
+    payload["task_identity_groups"][0]["canonical_source_ledger_ref"] = "main"
     reviewed = yaml.safe_dump(payload).encode("utf-8")
     loaded = load_layout6_attribution_map_bytes(
         reviewed,
@@ -385,6 +387,38 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
     )
     assert loaded.task_identity_groups[0].task_id == "task-0001"
     assert loaded.task_identity_groups[0].canonical_task_uuid == UUID(_FIRST_UUID)
+    assert loaded.task_identity_groups[0].canonical_source_ledger_ref == "main"
+
+    wrong_source = copy.deepcopy(payload)
+    wrong_source["task_identity_groups"][0]["canonical_source_ledger_ref"] = "feature"
+    with pytest.raises(PlanError):
+        load_layout6_task_identity_groups_bytes(
+            yaml.safe_dump(wrong_source).encode("utf-8"),
+            source_label="mismatched canonical bundle source",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            task_identity_candidates=candidates,
+        )
+
+    missing_source_uuid = copy.deepcopy(payload)
+    missing_source_uuid["task_identity_groups"][0]["canonical_task_uuid"] = ""
+    with pytest.raises(PlanError):
+        load_layout6_task_identity_groups_bytes(
+            yaml.safe_dump(missing_source_uuid).encode("utf-8"),
+            source_label="canonical bundle source without UUID",
+            source_fingerprint=_SOURCE_FINGERPRINT,
+            task_identity_candidates=candidates,
+        )
+
+    legacy_v2 = copy.deepcopy(payload)
+    legacy_v2["schema_version"] = 2
+    legacy_v2["task_identity_groups"][0].pop("canonical_source_ledger_ref")
+    legacy_decisions = load_layout6_task_identity_groups_bytes(
+        yaml.safe_dump(legacy_v2).encode("utf-8"),
+        source_label="legacy v2 map",
+        source_fingerprint=_SOURCE_FINGERPRINT,
+        task_identity_candidates=candidates,
+    )
+    assert legacy_decisions[0].canonical_source_ledger_ref is None
 
     payload["task_identity_groups"][0]["candidate_sources"][0]["task_uuid"] = str(
         uuid7()
