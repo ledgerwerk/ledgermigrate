@@ -512,6 +512,7 @@ def _copy_mount_extras(
                     "intros",
                     "releases",
                     "tombstones",
+                    "task-directory-migration-v5-to-v6.json",
                     "repos.json",
                     "active-task.yaml",
                 },
