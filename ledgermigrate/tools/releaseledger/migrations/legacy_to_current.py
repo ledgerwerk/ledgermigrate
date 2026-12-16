@@ -272,6 +272,33 @@ def _context_paths(context: ReleaseledgerContext) -> tuple[Path, ...]:
     return tuple(paths)
 
 
+def _journal_item_path(
+    raw: str, historical_root: str, root: Path, protected_external: Sequence[Path]
+) -> tuple[Path | None, bool]:
+    candidate = Path(raw)
+    historical = Path(historical_root) if historical_root else root
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve(strict=False).relative_to(root), True
+        except ValueError:
+            pass
+        try:
+            return candidate.relative_to(historical), True
+        except ValueError:
+            resolved = candidate.resolve(strict=False)
+            if any(
+                resolved == protected
+                or resolved in protected.parents
+                or protected in resolved.parents
+                for protected in protected_external
+            ):
+                return resolved, False
+            return None, False
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None, False
+    return candidate, True
+
+
 def _migration_journal_blockers(
     project_root: Path, target_paths: Sequence[Path]
 ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], str]:
@@ -288,30 +315,6 @@ def _migration_journal_blockers(
             protected_relative.append(resolved.relative_to(root))
         except ValueError:
             protected_external.append(resolved)
-
-    def item_path(raw: str, historical_root: str) -> tuple[Path | None, bool]:
-        candidate = Path(raw)
-        historical = Path(historical_root) if historical_root else root
-        if candidate.is_absolute():
-            try:
-                return candidate.resolve(strict=False).relative_to(root), True
-            except ValueError:
-                pass
-            try:
-                return candidate.relative_to(historical), True
-            except ValueError:
-                resolved = candidate.resolve(strict=False)
-                if any(
-                    resolved == protected
-                    or resolved in protected.parents
-                    or protected in resolved.parents
-                    for protected in protected_external
-                ):
-                    return resolved, False
-                return None, False
-        if candidate.is_absolute() or ".." in candidate.parts:
-            return None, False
-        return candidate, True
 
     def overlaps(path: Path, protected: Sequence[Path]) -> bool:
         return any(
@@ -332,7 +335,10 @@ def _migration_journal_blockers(
                 {
                     "code": "RELEASELEDGER_JOURNAL_MANUAL_INTERVENTION",
                     "path": finding.get("path"),
-                    "message": "An unresolved Releaseledger migration journal must be reconciled before format migration.",
+                    "message": (
+                        "An unresolved Releaseledger migration journal must be "
+                        "reconciled before format migration."
+                    ),
                 }
             )
             continue
@@ -341,7 +347,10 @@ def _migration_journal_blockers(
                 {
                     "code": "RELEASELEDGER_JOURNAL_MANUAL_INTERVENTION",
                     "path": finding.get("path"),
-                    "message": "Ambiguous migration history blocks Releaseledger format migration.",
+                    "message": (
+                        "Ambiguous migration history blocks Releaseledger "
+                        "format migration."
+                    ),
                 }
             )
             continue
@@ -371,7 +380,9 @@ def _migration_journal_blockers(
                     if not isinstance(raw, str):
                         safe = False
                         break
-                    path, project_relative = item_path(raw, historical_root)
+                    path, project_relative = _journal_item_path(
+                        raw, historical_root, root, protected_external
+                    )
                     if path is None or not any(
                         tool in path.parts for tool in tool_names
                     ):
@@ -394,10 +405,71 @@ def _migration_journal_blockers(
                 {
                     "code": "RELEASELEDGER_JOURNAL_EVIDENCE_STALE",
                     "path": finding.get("path"),
-                    "message": "Foreign journal paths cannot be proven disjoint from Releaseledger targets.",
+                    "message": (
+                        "Foreign journal paths cannot be proven disjoint from "
+                        "Releaseledger targets."
+                    ),
                 }
             )
     return blockers, warnings, list(findings), str(report["journal_set_sha256"])
+
+
+def _check_destination_states(
+    context: Any,
+    inventory: Mapping[str, Any],
+    merged_config: Mapping[str, Any],
+    config_state: dict[str, Any],
+    data_state: dict[str, Any],
+    indexes_state: dict[str, Any],
+    blockers: list[dict[str, Any]],
+) -> None:
+    for component, state in (
+        ("config", config_state),
+        ("data", data_state),
+        ("indexes", indexes_state),
+    ):
+        if state["state"] in {
+            "invalid",
+            "symlink",
+            "invalid-binding",
+            "foreign-bound",
+            "non-empty-unbound",
+        }:
+            blockers.append(
+                {
+                    "code": "RELEASELEDGER_BINDING_CONFLICT",
+                    "component": component,
+                    **state,
+                }
+            )
+    if data_state["state"] == "owned":
+        if _target_inventory_matches(context.canonical_data_root, inventory):
+            data_state["state"] = "owned-exact"
+        else:
+            blockers.append(
+                {
+                    "code": "RELEASELEDGER_DESTINATION_CONFLICT",
+                    "component": "data",
+                    "state": "owned-divergent",
+                    "path": str(context.canonical_data_root),
+                }
+            )
+    if config_state["state"] == "owned":
+        if context.canonical_config is None:
+            config_state["state"] = "owned-empty-shell"
+        elif context.canonical_config == merged_config:
+            config_state["state"] = "owned-exact"
+        else:
+            blockers.append(
+                {
+                    "code": "RELEASELEDGER_DESTINATION_CONFLICT",
+                    "component": "config",
+                    "state": "owned-divergent",
+                    "path": str(context.canonical_config_path.parent),
+                }
+            )
+    if indexes_state["state"] == "owned":
+        indexes_state["state"] = "owned-exact"
 
 
 def build_legacy_plan(
@@ -441,7 +513,8 @@ def build_legacy_plan(
             data_root.relative_to(root)
         except ValueError as exc:
             raise PlanError(
-                "Legacy Releaseledger data root is outside the project and cannot be fingerprinted safely.",
+                "Legacy Releaseledger data root is outside the project and "
+                "cannot be fingerprinted safely.",
                 code="RELEASELEDGER_LEGACY_SOURCE_UNSAFE",
                 details={"data_root": str(data_root)},
             ) from exc
@@ -458,7 +531,9 @@ def build_legacy_plan(
             blockers.append(
                 {
                     "code": "RELEASELEDGER_LEGACY_SOURCE_UNSAFE",
-                    "message": "Unexpected legacy paths are not selected for migration.",
+                    "message": (
+                        "Unexpected legacy paths are not selected for migration."
+                    ),
                     "paths": inventory["unexpected_paths"],
                 }
             )
@@ -519,53 +594,15 @@ def build_legacy_plan(
         config_state = _binding_marker(config_dir, config_binding)
         data_state = _binding_marker(data_target, data_binding)
         indexes_state = _binding_marker(indexes_target, indexes_binding)
-        for component, state in (
-            ("config", config_state),
-            ("data", data_state),
-            ("indexes", indexes_state),
-        ):
-            if state["state"] in {
-                "invalid",
-                "symlink",
-                "invalid-binding",
-                "foreign-bound",
-                "non-empty-unbound",
-            }:
-                blockers.append(
-                    {
-                        "code": "RELEASELEDGER_BINDING_CONFLICT",
-                        "component": component,
-                        **state,
-                    }
-                )
-        if data_state["state"] == "owned":
-            if _target_inventory_matches(data_target, inventory):
-                data_state["state"] = "owned-exact"
-            else:
-                blockers.append(
-                    {
-                        "code": "RELEASELEDGER_DESTINATION_CONFLICT",
-                        "component": "data",
-                        "state": "owned-divergent",
-                        "path": str(data_target),
-                    }
-                )
-        if config_state["state"] == "owned":
-            if context.canonical_config is None:
-                config_state["state"] = "owned-empty-shell"
-            elif context.canonical_config == merged_config:
-                config_state["state"] = "owned-exact"
-            else:
-                blockers.append(
-                    {
-                        "code": "RELEASELEDGER_DESTINATION_CONFLICT",
-                        "component": "config",
-                        "state": "owned-divergent",
-                        "path": str(config_dir),
-                    }
-                )
-        if indexes_state["state"] == "owned":
-            indexes_state["state"] = "owned-exact"
+        _check_destination_states(
+            context,
+            inventory,
+            merged_config,
+            config_state,
+            data_state,
+            indexes_state,
+            blockers,
+        )
         target_paths = (
             config_dir,
             data_target,
@@ -581,7 +618,8 @@ def build_legacy_plan(
         warnings.extend(journal_warnings)
         if inventory["excluded_paths"]:
             warnings.append(
-                "Legacy indexes and known temporary files are excluded and will be rebuilt or retained as non-authoritative cache."
+                "Legacy indexes and known temporary files are excluded and will "
+                "be rebuilt or retained as non-authoritative cache."
             )
         warnings.append("Legacy Releaseledger source will be retained after migration.")
         source_paths = _context_paths(context)
@@ -834,12 +872,131 @@ def apply_legacy_plan(context: MigrationContext, step: StepSpec) -> StepApplyRes
                 or current.provider_data != context.plan.provider_data
             ):
                 raise ApplyError(
-                    "Releaseledger migration evidence changed after acquiring the write lock.",
+                    "Releaseledger migration evidence changed after acquiring "
+                    "the write lock.",
                     code="LEDGERMIGRATE_STALE_PLAN",
                 )
             return _apply_legacy_plan_locked(context, step)
     except StorageMigrationError as exc:
         raise ApplyError(str(exc), code=exc.code) from exc
+
+
+def _stage_legacy_outputs(
+    transaction_root: Path,
+    staged_data: Path,
+    data: Mapping[str, Any],
+    inventory: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    identity = data.get("identity")
+    if not isinstance(identity, Mapping) or not isinstance(
+        identity.get("target_uuid"), str
+    ):
+        raise ApplyError(
+            "Releaseledger identity is malformed.",
+            code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+        )
+    project_uuid = identity["target_uuid"]
+    write_storage_binding(staged_data, _binding(project_uuid, "data", "project"))
+    config_text = data.get("transformed_config")
+    if not isinstance(config_text, str):
+        raise ApplyError(
+            "Releaseledger transformed config is missing.",
+            code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+        )
+    staged_config = transaction_root / "config.toml"
+    staged_config.write_text(config_text, encoding="utf-8")
+    parsed = tomllib.loads(staged_config.read_text(encoding="utf-8"))
+    if parsed.get("config_version") != 2:
+        raise ApplyError(
+            "Staged Releaseledger config failed validation.",
+            code="RELEASELEDGER_STAGE_INVALID",
+        )
+    manifest_output = data.get("manifest_output")
+    if not isinstance(manifest_output, str):
+        raise ApplyError(
+            "Releaseledger manifest output is missing.",
+            code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+        )
+    staged_manifest = transaction_root / "ledger.toml"
+    staged_manifest.write_text(manifest_output, encoding="utf-8")
+    parse_ledger_manifest_v3(tomllib.loads(staged_manifest.read_text(encoding="utf-8")))
+    staged_inventory = build_inventory(staged_data)
+    if not _inventory_conserved(staged_inventory, inventory):
+        raise ApplyError(
+            "Staged Releaseledger inventory differs from the source.",
+            code="RELEASELEDGER_INVENTORY_MISMATCH",
+        )
+    return project_uuid, config_text, manifest_output
+
+
+def _activate_legacy_outputs(
+    root: Path,
+    data: Mapping[str, Any],
+    inventory: Mapping[str, Any],
+    project_uuid: str,
+    config_dir: Path,
+    data_path: Path,
+    indexes_path: Path,
+    index_marker: Path,
+    config_path: Path,
+    manifest_path: Path,
+    staged_data: Path,
+    config_text: str,
+    manifest_output: str,
+    data_exact: bool,
+    config_exact: bool,
+    manifest_exact: bool,
+) -> None:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    if not data_exact:
+        if data_path.exists():
+            if data_path.is_dir():
+                shutil.rmtree(data_path)
+            else:
+                data_path.unlink()
+        shutil.copytree(staged_data, data_path)
+    actual_data = read_storage_binding(data_path)
+    if not storage_bindings_match(
+        actual_data, _binding(project_uuid, "data", "project")
+    ):
+        raise ApplyError(
+            "Activated Releaseledger data binding is inconsistent.",
+            code="RELEASELEDGER_BINDING_CONFLICT",
+        )
+    if not config_exact:
+        atomic_write_text(config_path, config_text)
+        write_storage_binding(config_dir, _binding(project_uuid, "config", "project"))
+    actual_config = read_storage_binding(config_dir)
+    if not storage_bindings_match(
+        actual_config, _binding(project_uuid, "config", "project")
+    ):
+        raise ApplyError(
+            "Activated Releaseledger config binding is inconsistent.",
+            code="RELEASELEDGER_BINDING_CONFLICT",
+        )
+    indexes_path.mkdir(parents=True, exist_ok=True)
+    actual_index = read_storage_binding(indexes_path) if index_marker.exists() else None
+    expected_index = _binding(project_uuid, "indexes", "cache")
+    if actual_index is None:
+        write_storage_binding(indexes_path, expected_index)
+    elif not storage_bindings_match(actual_index, expected_index):
+        raise ApplyError(
+            "Releaseledger indexes binding changed during apply.",
+            code="RELEASELEDGER_BINDING_CONFLICT",
+        )
+    if not manifest_exact:
+        atomic_write_text(manifest_path, manifest_output)
+    if not _activated_fingerprint(root, data):
+        raise ApplyError(
+            "Activated Releaseledger output could not be fingerprinted.",
+            code="RELEASELEDGER_STAGE_INVALID",
+        )
+    if not _inventory_conserved(build_inventory(data_path), inventory):
+        raise ApplyError(
+            "Activated Releaseledger inventory differs from the source.",
+            code="RELEASELEDGER_INVENTORY_MISMATCH",
+        )
 
 
 def _apply_legacy_plan_locked(
@@ -932,47 +1089,9 @@ def _apply_legacy_plan_locked(
     receipt_created = False
     try:
         _copy_inventory(source_root, staged_data, inventory)
-        identity = data.get("identity")
-        if not isinstance(identity, Mapping) or not isinstance(
-            identity.get("target_uuid"), str
-        ):
-            raise ApplyError(
-                "Releaseledger identity is malformed.",
-                code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
-            )
-        project_uuid = identity["target_uuid"]
-        write_storage_binding(staged_data, _binding(project_uuid, "data", "project"))
-        config_text = data.get("transformed_config")
-        if not isinstance(config_text, str):
-            raise ApplyError(
-                "Releaseledger transformed config is missing.",
-                code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
-            )
-        staged_config = transaction_root / "config.toml"
-        staged_config.write_text(config_text, encoding="utf-8")
-        parsed = tomllib.loads(staged_config.read_text(encoding="utf-8"))
-        if parsed.get("config_version") != 2:
-            raise ApplyError(
-                "Staged Releaseledger config failed validation.",
-                code="RELEASELEDGER_STAGE_INVALID",
-            )
-        manifest_output = data.get("manifest_output")
-        if not isinstance(manifest_output, str):
-            raise ApplyError(
-                "Releaseledger manifest output is missing.",
-                code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
-            )
-        staged_manifest = transaction_root / "ledger.toml"
-        staged_manifest.write_text(manifest_output, encoding="utf-8")
-        parse_ledger_manifest_v3(
-            tomllib.loads(staged_manifest.read_text(encoding="utf-8"))
+        project_uuid, config_text, manifest_output = _stage_legacy_outputs(
+            transaction_root, staged_data, data, inventory
         )
-        staged_inventory = build_inventory(staged_data)
-        if not _inventory_conserved(staged_inventory, inventory):
-            raise ApplyError(
-                "Staged Releaseledger inventory differs from the source.",
-                code="RELEASELEDGER_INVENTORY_MISMATCH",
-            )
 
         config_path = root / str(target_data["config"])
         config_dir = root / str(target_data["config_directory"])
@@ -1013,60 +1132,24 @@ def _apply_legacy_plan_locked(
         for target in targets:
             backups[target] = _backup_path(root, backup_root, target)
         try:
-            config_dir.mkdir(parents=True, exist_ok=True)
-            data_path.parent.mkdir(parents=True, exist_ok=True)
-            if not data_exact:
-                if data_path.exists():
-                    if data_path.is_dir():
-                        shutil.rmtree(data_path)
-                    else:
-                        data_path.unlink()
-                shutil.copytree(staged_data, data_path)
-            actual_data = read_storage_binding(data_path)
-            if not storage_bindings_match(
-                actual_data, _binding(project_uuid, "data", "project")
-            ):
-                raise ApplyError(
-                    "Activated Releaseledger data binding is inconsistent.",
-                    code="RELEASELEDGER_BINDING_CONFLICT",
-                )
-            if not config_exact:
-                atomic_write_text(config_path, config_text)
-                write_storage_binding(
-                    config_dir, _binding(project_uuid, "config", "project")
-                )
-            actual_config = read_storage_binding(config_dir)
-            if not storage_bindings_match(
-                actual_config, _binding(project_uuid, "config", "project")
-            ):
-                raise ApplyError(
-                    "Activated Releaseledger config binding is inconsistent.",
-                    code="RELEASELEDGER_BINDING_CONFLICT",
-                )
-            indexes_path.mkdir(parents=True, exist_ok=True)
-            actual_index = (
-                read_storage_binding(indexes_path) if index_marker.exists() else None
+            _activate_legacy_outputs(
+                root,
+                data,
+                inventory,
+                project_uuid,
+                config_dir,
+                data_path,
+                indexes_path,
+                index_marker,
+                config_path,
+                manifest_path,
+                staged_data,
+                config_text,
+                manifest_output,
+                data_exact,
+                config_exact,
+                manifest_exact,
             )
-            expected_index = _binding(project_uuid, "indexes", "cache")
-            if actual_index is None:
-                write_storage_binding(indexes_path, expected_index)
-            elif not storage_bindings_match(actual_index, expected_index):
-                raise ApplyError(
-                    "Releaseledger indexes binding changed during apply.",
-                    code="RELEASELEDGER_BINDING_CONFLICT",
-                )
-            if not manifest_exact:
-                atomic_write_text(manifest_path, manifest_output)
-            if not _activated_fingerprint(root, data):
-                raise ApplyError(
-                    "Activated Releaseledger output could not be fingerprinted.",
-                    code="RELEASELEDGER_STAGE_INVALID",
-                )
-            if not _inventory_conserved(build_inventory(data_path), inventory):
-                raise ApplyError(
-                    "Activated Releaseledger inventory differs from the source.",
-                    code="RELEASELEDGER_INVENTORY_MISMATCH",
-                )
         except BaseException:
             _rollback_activation(targets, backups, path_existed)
             raise

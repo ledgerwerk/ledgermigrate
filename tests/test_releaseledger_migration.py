@@ -28,13 +28,15 @@ def _legacy_project(root: Path, *, config_name: str = ".releaseledger.toml") -> 
     entries.mkdir(parents=True)
     (release / "release.md").write_text(
         "---\nobject_type: release\nschema_version: 2\nversion: 1.0.0\n"
-        "status: planned\ntitle: Legacy release\nversioning:\n  schema_version: 1\n  revision: 1\n---\n"
+        "status: planned\ntitle: Legacy release\nversioning:\n"
+        "  schema_version: 1\n  revision: 1\n---\n"
         "release body\n",
         encoding="utf-8",
     )
     (entries / "entry-0001.md").write_text(
         "---\nobject_type: release_entry\nschema_version: 2\nentry_id: entry-0001\n"
-        "release_version: 1.0.0\nkind: changed\nsummary: Legacy entry\nversioning:\n  schema_version: 1\n  revision: 1\n---\nentry body\n",
+        "release_version: 1.0.0\nkind: changed\nsummary: Legacy entry\n"
+        "versioning:\n  schema_version: 1\n  revision: 1\n---\nentry body\n",
         encoding="utf-8",
     )
     events = release.parent.parent / "events" / "events.jsonl"

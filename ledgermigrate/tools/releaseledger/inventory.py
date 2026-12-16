@@ -99,14 +99,9 @@ def _excluded(relative: PurePosixPath) -> str | None:
     return None
 
 
-def build_inventory(data_root: Path) -> dict[str, Any]:
-    root = Path(data_root)
-    if root.is_symlink() or not root.is_dir():
-        raise PlanError(
-            f"Legacy Releaseledger data root is missing or unsafe: {root}",
-            code="RELEASELEDGER_LEGACY_SOURCE_UNSAFE",
-        )
-    roots = _ledger_roots(root)
+def _inventory_paths(
+    root: Path, roots: list[tuple[str, Path]]
+) -> tuple[list[str], list[dict[str, str]], list[str]]:
     root_paths = {path for _ref, path in roots}
     selected: list[str] = []
     excluded: list[dict[str, str]] = []
@@ -144,6 +139,18 @@ def build_inventory(data_root: Path) -> dict[str, Any]:
             code="RELEASELEDGER_LEGACY_SOURCE_UNSAFE",
             details={"symlinks": sorted(symlinks)},
         )
+    return selected, excluded, unexpected
+
+
+def build_inventory(data_root: Path) -> dict[str, Any]:
+    root = Path(data_root)
+    if root.is_symlink() or not root.is_dir():
+        raise PlanError(
+            f"Legacy Releaseledger data root is missing or unsafe: {root}",
+            code="RELEASELEDGER_LEGACY_SOURCE_UNSAFE",
+        )
+    roots = _ledger_roots(root)
+    selected, excluded, unexpected = _inventory_paths(root, roots)
 
     selected = sorted(set(selected))
     file_rows = [
@@ -222,7 +229,8 @@ def build_inventory(data_root: Path) -> dict[str, Any]:
                         event = json.loads(line)
                         if not isinstance(event, Mapping):
                             raise PlanError(
-                                f"Releaseledger event row is not an object at {event_file}:{line_number}",
+                                "Releaseledger event row is not an object at "
+                                f"{event_file}:{line_number}",
                                 code="RELEASELEDGER_RECORD_UNSUPPORTED",
                             )
                         event_count += 1

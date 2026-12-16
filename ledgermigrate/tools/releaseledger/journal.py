@@ -113,7 +113,8 @@ def _load_root_map(
             or not reason
         ):
             raise PlanError(
-                "Root map entries require historical_root, current_root, project_uuid and reason.",
+                "Root map entries require historical_root, current_root, "
+                "project_uuid and reason.",
                 code="RELEASELEDGER_JOURNAL_ROOT_MAP_INVALID",
             )
         historical_path = Path(historical).expanduser()
@@ -134,7 +135,8 @@ def _load_root_map(
             )
         if project_uuid is not None and uuid != project_uuid:
             raise PlanError(
-                "Root map project UUID does not match the canonical Ledgercore project.",
+                "Root map project UUID does not match the canonical "
+                "Ledgercore project.",
                 code="RELEASELEDGER_JOURNAL_ROOT_MAP_INVALID",
                 details={"mapped_uuid": uuid, "project_uuid": project_uuid},
             )
@@ -545,7 +547,10 @@ def build_journal_recovery_plan(
                 {
                     "code": "RELEASELEDGER_JOURNAL_MANUAL_INTERVENTION",
                     "path": finding["path"],
-                    "message": "Schema-3 recovery is outside the Releaseledger legacy journal planner.",
+                    "message": (
+                        "Schema-3 recovery is outside the Releaseledger legacy "
+                        "journal planner."
+                    ),
                 }
             )
             plan_rows.append(

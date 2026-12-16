@@ -309,7 +309,9 @@ class ReleaseledgerProvider(ToolProvider):
                 self.current_format,
                 {
                     **base_details,
-                    "reason": "canonical Releaseledger store is invalid or inconsistent",
+                    "reason": (
+                        "canonical Releaseledger store is invalid or inconsistent"
+                    ),
                 },
                 paths,
             )
@@ -329,7 +331,8 @@ class ReleaseledgerProvider(ToolProvider):
                 STEP_ID,
                 SOURCE_FORMAT,
                 self.current_format,
-                "Migrate a Releaseledger config-v1 project and durable legacy data into Ledgercore layout 3.",
+                "Migrate a Releaseledger config-v1 project and durable legacy "
+                "data into Ledgercore layout 3.",
                 "implemented",
             ),
         )
@@ -482,7 +485,10 @@ class ReleaseledgerProvider(ToolProvider):
             blockers.append(
                 {
                     "code": "LEDGERMIGRATE_CLEANUP_JOURNAL_BLOCKED",
-                    "message": "Unresolved Releaseledger migration journals block source cleanup.",
+                    "message": (
+                        "Unresolved Releaseledger migration journals block "
+                        "source cleanup."
+                    ),
                     "journal_report": journal_report,
                 }
             )

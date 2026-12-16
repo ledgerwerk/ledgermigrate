@@ -168,6 +168,23 @@ def _safe_directory_chain(root: Path, path: Path) -> bool:
     return not root.is_symlink()
 
 
+def _check_source_overlaps(
+    sources: Sequence[Path], blockers: list[dict[str, Any]]
+) -> None:
+    for index, path in enumerate(sources):
+        for other in sources[index + 1 :]:
+            if path == other or path in other.parents or other in path.parents:
+                blockers.append(
+                    {
+                        "code": "LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
+                        "message": (
+                            "Cleanup source paths overlap; enumerate only "
+                            "individually owned paths."
+                        ),
+                    }
+                )
+
+
 def build_cleanup_plan(
     provider: Any,
     *,
@@ -188,7 +205,9 @@ def build_cleanup_plan(
         plan_blockers.append(
             {
                 "code": "LEDGERMIGRATE_UNKNOWN_PLAN_INPUT",
-                "message": "Cleanup plans do not accept caller-supplied policy overrides.",
+                "message": (
+                    "Cleanup plans do not accept caller-supplied policy overrides."
+                ),
             }
         )
 
@@ -215,7 +234,10 @@ def build_cleanup_plan(
         plan_blockers.append(
             {
                 "code": "LEDGERMIGRATE_CLEANUP_RECEIPT_REQUIRED",
-                "message": "The provider receipt does not prove that the legacy source was retained.",
+                "message": (
+                    "The provider receipt does not prove that the legacy source "
+                    "was retained."
+                ),
             }
         )
 
@@ -227,7 +249,10 @@ def build_cleanup_plan(
         plan_blockers.append(
             {
                 "code": "LEDGERMIGRATE_CLEANUP_RECEIPT_REQUIRED",
-                "message": "The applied Ledgermigrate receipt linked to this provider receipt was not found.",
+                "message": (
+                    "The applied Ledgermigrate receipt linked to this provider "
+                    "receipt was not found."
+                ),
             }
         )
 
@@ -267,15 +292,7 @@ def build_cleanup_plan(
             {"path": relative.as_posix(), "content_fingerprint": content_hash}
         )
         normalized_sources.append(path)
-    for index, path in enumerate(normalized_sources):
-        for other in normalized_sources[index + 1 :]:
-            if path == other or path in other.parents or other in path.parents:
-                plan_blockers.append(
-                    {
-                        "code": "LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
-                        "message": "Cleanup source paths overlap; enumerate only individually owned paths.",
-                    }
-                )
+    _check_source_overlaps(normalized_sources, plan_blockers)
     try:
         source_fingerprint = bound_fingerprint(root, normalized_sources)
     except PlanError as exc:
@@ -304,7 +321,9 @@ def build_cleanup_plan(
         plan_blockers.append(
             {
                 "code": "LEDGERMIGRATE_CLEANUP_TARGET_DRIFT",
-                "message": "The current target differs from the verified migration result.",
+                "message": (
+                    "The current target differs from the verified migration result."
+                ),
             }
         )
 
@@ -542,6 +561,61 @@ def _resume_prepared_cleanup(
     }
 
 
+def _backup_cleanup_sources(
+    root: Path, backup_root: Path, sources: list[Any]
+) -> list[dict[str, str]]:
+    backed_up: list[dict[str, str]] = []
+    for source in sources:
+        if not isinstance(source, Mapping) or not isinstance(source.get("path"), str):
+            raise ApplyError(
+                "Cleanup source list is malformed.",
+                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
+            )
+        relative = Path(source["path"])
+        source_path = root / relative
+        backup_path = backup_root / relative
+        if source_path.is_symlink() or not source_path.exists():
+            raise ApplyError(
+                "Cleanup source is missing or unsafe.",
+                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
+                details={"path": str(source_path)},
+            )
+        content_hash = _content_fingerprint(source_path)
+        if content_hash != source.get("content_fingerprint"):
+            raise ApplyError(
+                "Cleanup source changed after planning.",
+                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
+                details={"path": str(source_path)},
+            )
+        if backup_path.is_symlink():
+            raise ApplyError(
+                "Cleanup backup path is unsafe.",
+                code="LEDGERMIGRATE_CLEANUP_BACKUP_REQUIRED",
+                details={"path": str(backup_path)},
+            )
+        if backup_path.exists() and _content_fingerprint(backup_path) != content_hash:
+            if backup_path.is_dir():
+                shutil.rmtree(backup_path)
+            else:
+                backup_path.unlink()
+        if not backup_path.exists():
+            backup_path.parent.mkdir(parents=True, exist_ok=True)
+            if source_path.is_dir():
+                shutil.copytree(source_path, backup_path, symlinks=True)
+            else:
+                shutil.copy2(source_path, backup_path)
+        if _content_fingerprint(backup_path) != content_hash:
+            raise ApplyError(
+                "Cleanup backup does not match its source.",
+                code="LEDGERMIGRATE_CLEANUP_BACKUP_REQUIRED",
+                details={"path": str(source_path)},
+            )
+        backed_up.append(
+            {"path": relative.as_posix(), "content_fingerprint": content_hash}
+        )
+    return backed_up
+
+
 def _apply_cleanup_plan_locked(
     provider: Any, cleanup_plan: Mapping[str, Any], *, confirmation: str
 ) -> dict[str, Any]:
@@ -635,61 +709,13 @@ def _apply_cleanup_plan_locked(
             code="LEDGERMIGRATE_CLEANUP_BACKUP_REQUIRED",
         )
     backup_root.mkdir(parents=True, exist_ok=True)
-    backed_up: list[dict[str, str]] = []
     sources = cleanup_plan.get("sources")
     if not isinstance(sources, list):
         raise ApplyError(
             "Cleanup source list is malformed.",
             code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
         )
-    for source in sources:
-        if not isinstance(source, Mapping) or not isinstance(source.get("path"), str):
-            raise ApplyError(
-                "Cleanup source list is malformed.",
-                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
-            )
-        relative = Path(source["path"])
-        source_path = root / relative
-        backup_path = backup_root / relative
-        if source_path.is_symlink() or not source_path.exists():
-            raise ApplyError(
-                "Cleanup source is missing or unsafe.",
-                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
-                details={"path": str(source_path)},
-            )
-        content_hash = _content_fingerprint(source_path)
-        if content_hash != source.get("content_fingerprint"):
-            raise ApplyError(
-                "Cleanup source changed after planning.",
-                code="LEDGERMIGRATE_CLEANUP_SOURCE_DRIFT",
-                details={"path": str(source_path)},
-            )
-        if backup_path.is_symlink():
-            raise ApplyError(
-                "Cleanup backup path is unsafe.",
-                code="LEDGERMIGRATE_CLEANUP_BACKUP_REQUIRED",
-                details={"path": str(backup_path)},
-            )
-        if backup_path.exists() and _content_fingerprint(backup_path) != content_hash:
-            if backup_path.is_dir():
-                shutil.rmtree(backup_path)
-            else:
-                backup_path.unlink()
-        if not backup_path.exists():
-            backup_path.parent.mkdir(parents=True, exist_ok=True)
-            if source_path.is_dir():
-                shutil.copytree(source_path, backup_path, symlinks=True)
-            else:
-                shutil.copy2(source_path, backup_path)
-        if _content_fingerprint(backup_path) != content_hash:
-            raise ApplyError(
-                "Cleanup backup does not match its source.",
-                code="LEDGERMIGRATE_CLEANUP_BACKUP_REQUIRED",
-                details={"path": str(source_path)},
-            )
-        backed_up.append(
-            {"path": relative.as_posix(), "content_fingerprint": content_hash}
-        )
+    backed_up = _backup_cleanup_sources(root, backup_root, sources)
 
     current_sources = [root / str(row["path"]) for row in sources]
     if bound_fingerprint(root, current_sources) != cleanup_plan.get(
