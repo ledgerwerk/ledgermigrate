@@ -1,0 +1,53 @@
+rows:
+- sha: b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4
+  inspected: false
+  inspected_paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  target_entry_key: null
+  target_entry_id: null
+  notes: ''
+  stale: false
+- sha: 014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6
+  inspected: false
+  inspected_paths:
+  - README.md
+  - benchmarks/archledger.toml
+  - docs/PORTING.md
+  - docs/REMOVAL_GATE.md
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/tools/archledger/context.py
+  - ledgermigrate/tools/archledger/migrations/__init__.py
+  - ledgermigrate/tools/archledger/migrations/project_layout_v10.py
+  - ledgermigrate/tools/archledger/provider.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_apply.py
+  - tests/test_archledger_project_layout_plan.py
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  target_entry_key: null
+  target_entry_id: null
+  notes: ''
+  stale: false
+- sha: f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85
+  inspected: false
+  inspected_paths:
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_plan.py
+  observed_behavior: ''
+  public_impact: unknown
+  decision: needs_review
+  target_entry_key: null
+  target_entry_id: null
+  notes: ''
+  stale: false

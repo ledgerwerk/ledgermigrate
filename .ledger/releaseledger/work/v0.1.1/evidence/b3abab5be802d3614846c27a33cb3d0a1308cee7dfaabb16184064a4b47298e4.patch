@@ -1,0 +1,923 @@
+ .../tools/taskledger/migrations/layout6_apply.py   |  44 ++++++-
+ .../taskledger/migrations/layout6_attribution.py   |  68 ++++++++--
+ .../tools/taskledger/migrations/layout6_plan.py    |  25 +++-
+ .../tools/taskledger/migrations/layout6_primary.py | 144 ++++++++++++++++++---
+ tests/test_taskledger_layout6_attribution.py       |  40 +++++-
+ tests/test_taskledger_layout6_plan.py              | 120 ++++++++++++++++-
+ tests/test_taskledger_layout6_primary.py           |  24 ++--
+ 7 files changed, 408 insertions(+), 57 deletions(-)
+
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+index fe8ac57..afbfff4 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+@@ -243,6 +243,7 @@ def _migration_sources(
+     plan: MigrationPlan,
+ ) -> tuple[
+     tuple[Layout6Namespace, ...],
++    dict[UUID, Path],
+     Layout6PrimaryInventory,
+     Layout6IntroductionAssessment,
+     dict[tuple[str, str], str],
+@@ -292,6 +293,7 @@ def _migration_sources(
+     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+     reviewed_task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...] = ()
+     inventory = initial_inventory
++    canonical_task_bundle_paths: dict[UUID, Path] = {}
+     if content is not None:
+         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
+             content,
+@@ -300,11 +302,13 @@ def _migration_sources(
+             task_identity_candidates=task_identity_candidates,
+         )
+         if reviewed_task_identity_groups:
+-            identity_reallocations, uuid_alias_mappings = (
+-                reviewed_task_identity_reallocations(
+-                    initial_inventory,
+-                    [decision.to_dict() for decision in reviewed_task_identity_groups],
+-                )
++            (
++                identity_reallocations,
++                uuid_alias_mappings,
++                canonical_task_bundle_paths,
++            ) = reviewed_task_identity_reallocations(
++                initial_inventory,
++                [decision.to_dict() for decision in reviewed_task_identity_groups],
+             )
+             inventory = scan_layout6_tasks(
+                 namespaces,
+@@ -313,8 +317,13 @@ def _migration_sources(
+                 uuid_alias_mappings,
+             )
+     introductions = collect_introductions(namespaces)
+-    task_blockers, _, _ = reconcile_duplicate_identities(
+-        inventory, introductions.id_map
++    (
++        task_blockers,
++        _,
++        _,
++        canonical_task_bundle_selections,
++    ) = reconcile_duplicate_identities(
++        inventory, introductions.id_map, canonical_task_bundle_paths
+     )
+     completed_receipt_relationships, relation_blockers = (
+         _plan_completed_receipt_relationship_backfills(
+@@ -366,6 +375,18 @@ def _migration_sources(
+             "Taskledger completed-receipt recovery changed during staging.",
+             code="LEDGERMIGRATE_STALE_PLAN",
+         )
++    if (
++        stored_source.get("canonical_task_bundle_selections")
++        != canonical_task_bundle_selections
++    ):
++        raise ApplyError(
++            "Reviewed canonical task bundle selection changed during staging.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={
++                "planned": stored_source.get("canonical_task_bundle_selections"),
++                "current": canonical_task_bundle_selections,
++            },
++        )
+     aliases = inventory.project_aliases
+     event_assessment = assess_events(
+         namespaces, inventory.resolver, aliases, event_history
+@@ -414,6 +435,7 @@ def _migration_sources(
+         )
+     return (
+         namespaces,
++        canonical_task_bundle_paths,
+         inventory,
+         introductions,
+         introductions.id_map,
+@@ -485,6 +507,7 @@ def _copy_mount_extras(
+                 namespace.data_dir,
+                 stage_roots["data"],
+                 {
++                    "indexes",
+                     "tasks",
+                     "intros",
+                     "releases",
+@@ -1529,6 +1552,7 @@ def _populate_layout7_stage(
+         path.mkdir()
+     (
+         namespaces,
++        canonical_task_bundle_paths,
+         inventory,
+         introductions,
+         introduction_map,
+@@ -1588,6 +1612,9 @@ def _populate_layout7_stage(
+     blockers: list[dict[str, object]] = []
+     seen_live: set[UUID] = set()
+     for task in inventory.tasks:
++        selected_source_path = canonical_task_bundle_paths.get(task.task_uuid)
++        if selected_source_path is not None and task.path != selected_source_path:
++            continue
+         target = stage_roots["data"] / "tasks" / str(task.task_uuid)
+         if task.task_uuid in seen_live:
+             duplicate = (
+@@ -2200,6 +2227,9 @@ def _finalize_layout7_migration(
+         "task_count": len(expected_uuids),
+         "active_task_target": selected_active,
+         "reviewed_attribution": source_summary.get("reviewed_attribution"),
++        "canonical_task_bundle_selections": source_summary.get(
++            "canonical_task_bundle_selections", []
++        ),
+         "event_resolution_summary": source_summary.get("event_resolution_summary", {}),
+         "event_resolutions": source_summary.get("event_resolutions", []),
+         "workspace_snapshot_resolution_summary": source_summary.get(
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py b/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+index 492464c..cb1ea1f 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+@@ -55,7 +55,7 @@ def _load_yaml_object_bytes(
+     return data
+ 
+ 
+-_SCHEMA_VERSION = 2
++_SCHEMA_VERSION = 3
+ _KIND = "taskledger_layout6_to_layout7_attribution"
+ _TOP_LEVEL_KEYS_V1 = {
+     "schema_version",
+@@ -66,6 +66,7 @@ _TOP_LEVEL_KEYS_V1 = {
+ }
+ _TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
+ _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS = _TOP_LEVEL_KEYS_V2 | {"event_groups"}
++_TOP_LEVEL_KEYS_V3 = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
+ _EVENT_KEYS = {
+     "source_ledger_ref",
+     "relative_path",
+@@ -91,7 +92,8 @@ _SNAPSHOT_KEYS = {
+     "source_sha256",
+     "task_uuid",
+ }
+-_TASK_IDENTITY_KEYS = {"task_id", "candidate_sources", "canonical_task_uuid"}
++_TASK_IDENTITY_KEYS_V2 = {"task_id", "candidate_sources", "canonical_task_uuid"}
++_TASK_IDENTITY_KEYS_V3 = _TASK_IDENTITY_KEYS_V2 | {"canonical_source_ledger_ref"}
+ _CANDIDATE_SOURCE_KEYS = {"source_ledger_ref", "task_uuid"}
+ 
+ 
+@@ -175,6 +177,7 @@ class ReviewedLayout6TaskIdentityGroup:
+     task_id: str
+     candidate_sources: tuple[tuple[str, UUID], ...]
+     canonical_task_uuid: UUID
++    canonical_source_ledger_ref: str | None = None
+ 
+     def to_dict(self) -> dict[str, object]:
+         return {
+@@ -184,6 +187,7 @@ class ReviewedLayout6TaskIdentityGroup:
+                 for source_ref, task_uuid in self.candidate_sources
+             ],
+             "canonical_task_uuid": str(self.canonical_task_uuid),
++            "canonical_source_ledger_ref": self.canonical_source_ledger_ref,
+         }
+ 
+ 
+@@ -771,6 +775,8 @@ def _parse_task_identity_sources(
+ def _load_task_identity_groups(
+     raw_groups: object,
+     task_identity_candidates: Sequence[dict[str, object]],
++    *,
++    schema_version: int,
+ ) -> list[ReviewedLayout6TaskIdentityGroup]:
+     if not isinstance(raw_groups, list):
+         raise layout_attribution_error(
+@@ -788,13 +794,16 @@ def _load_task_identity_groups(
+         )
+         candidates_by_task_id[task_id] = sources
+ 
++    expected_group_keys = (
++        _TASK_IDENTITY_KEYS_V3 if schema_version >= 3 else _TASK_IDENTITY_KEYS_V2
++    )
+     decisions: list[ReviewedLayout6TaskIdentityGroup] = []
+     seen_task_ids: set[str] = set()
+     for raw_group in raw_groups:
+-        if not isinstance(raw_group, dict) or set(raw_group) != _TASK_IDENTITY_KEYS:
++        if not isinstance(raw_group, dict) or set(raw_group) != expected_group_keys:
+             raise layout_attribution_error(
+-                "Each task identity group must contain only task_id, "
+-                "candidate_sources, and canonical_task_uuid."
++                "Each task identity group must contain only the fields supported by "
++                "its attribution schema."
+             )
+         task_id = raw_group.get("task_id")
+         if not isinstance(task_id, str) or not task_id or task_id.strip() != task_id:
+@@ -821,7 +830,16 @@ def _load_task_identity_groups(
+                 details={"task_id": task_id},
+             )
+         raw_canonical = raw_group.get("canonical_task_uuid")
++        raw_source_ref = raw_group.get("canonical_source_ledger_ref", "")
++        if schema_version >= 3 and not isinstance(raw_source_ref, str):
++            raise layout_attribution_error(
++                "Attribution canonical_source_ledger_ref must be a string."
++            )
+         if raw_canonical is None or raw_canonical == "":
++            if raw_source_ref not in (None, ""):
++                raise layout_attribution_error(
++                    "A canonical bundle source requires canonical_task_uuid."
++                )
+             continue
+         canonical_task_uuid = _parse_uuid7(
+             raw_canonical, "task identity canonical_task_uuid"
+@@ -834,11 +852,25 @@ def _load_task_identity_groups(
+                     "canonical_task_uuid": str(canonical_task_uuid),
+                 },
+             )
++        canonical_source_ledger_ref = None
++        if raw_source_ref not in (None, ""):
++            canonical_source_ledger_ref = _require_source_ref(raw_source_ref)
++            if (canonical_source_ledger_ref, canonical_task_uuid) not in sources:
++                raise layout_attribution_error(
++                    "Attribution canonical_source_ledger_ref must identify the source "
++                    "candidate for canonical_task_uuid.",
++                    details={
++                        "task_id": task_id,
++                        "canonical_task_uuid": str(canonical_task_uuid),
++                        "canonical_source_ledger_ref": canonical_source_ledger_ref,
++                    },
++                )
+         decisions.append(
+             ReviewedLayout6TaskIdentityGroup(
+                 task_id=task_id,
+                 candidate_sources=sources,
+                 canonical_task_uuid=canonical_task_uuid,
++                canonical_source_ledger_ref=canonical_source_ledger_ref,
+             )
+         )
+     return sorted(decisions, key=lambda item: item.task_id)
+@@ -862,15 +894,20 @@ def _load_attribution_payload(
+     if (
+         not isinstance(version, int)
+         or isinstance(version, bool)
+-        or version not in {1, 2}
++        or version not in {1, 2, 3}
+     ):
+         raise layout_attribution_error(
+             "Reviewed layout-6 attribution map schema_version is unsupported."
+         )
+-    expected_keys = _TOP_LEVEL_KEYS_V1 if version == 1 else _TOP_LEVEL_KEYS_V2
+     actual_keys = set(payload)
+-    if version == 2 and actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
+-        expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
++    if version == 1:
++        expected_keys = _TOP_LEVEL_KEYS_V1
++    elif version == 2:
++        expected_keys = _TOP_LEVEL_KEYS_V2
++        if actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
++            expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
++    else:
++        expected_keys = _TOP_LEVEL_KEYS_V3
+     if set(payload) != expected_keys:
+         raise layout_attribution_error(
+             "Reviewed layout-6 attribution map fields do not match its schema."
+@@ -914,7 +951,9 @@ def load_layout6_task_identity_groups_bytes(
+         return ()
+     return tuple(
+         _load_task_identity_groups(
+-            payload.get("task_identity_groups"), task_identity_candidates
++            payload.get("task_identity_groups"),
++            task_identity_candidates,
++            schema_version=version,
+         )
+     )
+ 
+@@ -987,9 +1026,11 @@ def load_layout6_attribution_map_bytes(
+     snapshots = _load_snapshot_decisions(raw_snapshots, snapshot_index)
+     task_identity_groups = (
+         _load_task_identity_groups(
+-            payload.get("task_identity_groups"), task_identity_candidates
++            payload.get("task_identity_groups"),
++            task_identity_candidates,
++            schema_version=version,
+         )
+-        if version == 2
++        if version in {2, 3}
+         else []
+     )
+     return ReviewedLayout6Attributions(
+@@ -1061,6 +1102,7 @@ def _render_task_identity_groups(
+                     ]
+                 )
+         lines.append('    canonical_task_uuid: ""')
++        lines.append('    canonical_source_ledger_ref: ""')
+         lines.append("    # candidate task records:")
+         candidates = group.get("candidates")
+         if isinstance(candidates, list):
+@@ -1134,7 +1176,7 @@ def render_layout6_attribution_template(
+     if not _is_source_fingerprint(source_fingerprint):
+         raise layout_attribution_error("Source fingerprint is invalid.")
+     lines = [
+-        "schema_version: 2",
++        f"schema_version: {_SCHEMA_VERSION}",
+         f"kind: {_yaml_string(_KIND)}",
+         f"source_fingerprint: {_yaml_string(source_fingerprint)}",
+         "task_identity_groups:",
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+index 540d67c..4bb8f13 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+@@ -1044,6 +1044,7 @@ def _layout6_source_summary(
+     introduction_slug_map: dict[tuple[str, str], str],
+     introduction_deduplications: list[dict[str, object]],
+     task_deduplications: list[dict[str, object]],
++    canonical_task_bundle_selections: list[dict[str, object]],
+     tombstone_deduplications: list[dict[str, object]],
+     releases: Any,
+     release_deduplications: list[dict[str, object]],
+@@ -1166,6 +1167,7 @@ def _layout6_source_summary(
+         "alias_mapping": alias_mapping,
+         "alias_collisions": inventory.resolver.collisions(),
+         "task_bundle_deduplications": task_deduplications,
++        "canonical_task_bundle_selections": canonical_task_bundle_selections,
+         "tombstone_deduplications": tombstone_deduplications,
+         "introduction_remaps": intro_remaps,
+         "introduction_deduplications": introduction_deduplications,
+@@ -1375,6 +1377,7 @@ def build_layout6_provider_plan(
+     )
+     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
+     inventory = initial_inventory
++    canonical_task_bundle_paths: dict[UUID, Path] = {}
+     if attribution_map_content is not None:
+         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
+             attribution_map_content,
+@@ -1383,11 +1386,13 @@ def build_layout6_provider_plan(
+             task_identity_candidates=task_identity_candidates,
+         )
+         if reviewed_task_identity_groups:
+-            identity_reallocations, uuid_alias_mappings = (
+-                reviewed_task_identity_reallocations(
+-                    initial_inventory,
+-                    [decision.to_dict() for decision in reviewed_task_identity_groups],
+-                )
++            (
++                identity_reallocations,
++                uuid_alias_mappings,
++                canonical_task_bundle_paths,
++            ) = reviewed_task_identity_reallocations(
++                initial_inventory,
++                [decision.to_dict() for decision in reviewed_task_identity_groups],
+             )
+             inventory = scan_layout6_tasks(
+                 namespaces,
+@@ -1408,8 +1413,13 @@ def build_layout6_provider_plan(
+     )
+     introductions = collect_introductions(namespaces)
+     blockers.extend(introductions.blockers)
+-    task_blockers, task_deduplications, tombstone_deduplications = (
+-        reconcile_duplicate_identities(inventory, introductions.id_map)
++    (
++        task_blockers,
++        task_deduplications,
++        tombstone_deduplications,
++        canonical_task_bundle_selections,
++    ) = reconcile_duplicate_identities(
++        inventory, introductions.id_map, canonical_task_bundle_paths
+     )
+     blockers.extend(task_blockers)
+     completed_receipt_relationships, relation_blockers = (
+@@ -1567,6 +1577,7 @@ def build_layout6_provider_plan(
+         introduction_slug_map=introductions.slug_map,
+         introduction_deduplications=list(introductions.deduplications),
+         task_deduplications=task_deduplications,
++        canonical_task_bundle_selections=canonical_task_bundle_selections,
+         tombstone_deduplications=tombstone_deduplications,
+         releases=releases,
+         release_deduplications=list(releases.deduplications),
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+index 40b9436..8276865 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+@@ -503,20 +503,25 @@ def reviewable_task_identity_groups(
+ def reviewed_task_identity_reallocations(
+     inventory: Layout6PrimaryInventory,
+     decisions: list[dict[str, object]],
+-) -> tuple[dict[Path, UUID], dict[tuple[str, UUID], UUID]]:
++) -> tuple[dict[Path, UUID], dict[tuple[str, UUID], UUID], dict[UUID, Path]]:
+     reallocated: dict[Path, UUID] = {}
+     uuid_alias_mappings: dict[tuple[str, UUID], UUID] = {}
++    canonical_task_bundle_paths: dict[UUID, Path] = {}
+     for decision in decisions:
+         task_id = decision.get("task_id")
+         raw_canonical = decision.get("canonical_task_uuid")
+         raw_sources = decision.get("candidate_sources")
++        raw_canonical_source = decision.get("canonical_source_ledger_ref")
+         if (
+             not isinstance(task_id, str)
+             or not isinstance(raw_canonical, str)
+             or not isinstance(raw_sources, list)
++            or raw_canonical_source is not None
++            and not isinstance(raw_canonical_source, str)
+         ):
+             raise TypeError("Reviewed task identity decision is malformed.")
+         canonical_task_uuid = parse_uuid7(raw_canonical)
++        canonical_source_ref = raw_canonical_source or None
+         sources: set[tuple[str, UUID]] = set()
+         for source in raw_sources:
+             if not isinstance(source, dict):
+@@ -527,6 +532,7 @@ def reviewed_task_identity_reallocations(
+                 raise TypeError("Reviewed task identity source is malformed.")
+             sources.add((source_ref, parse_uuid7(source_uuid)))
+         matched_sources: set[tuple[str, UUID]] = set()
++        selected_paths: list[Path] = []
+         for task in inventory.tasks:
+             source_key = (task.namespace.ref, task.task_uuid)
+             if task.task_id == task_id and source_key in sources:
+@@ -534,9 +540,21 @@ def reviewed_task_identity_reallocations(
+                 if task.task_uuid != canonical_task_uuid:
+                     reallocated[task.path] = canonical_task_uuid
+                     uuid_alias_mappings[source_key] = canonical_task_uuid
++                if canonical_source_ref is not None and source_key == (
++                    canonical_source_ref,
++                    canonical_task_uuid,
++                ):
++                    selected_paths.append(task.path)
+         if matched_sources != sources:
+             raise TypeError("Reviewed task identity sources changed during planning.")
+-    return reallocated, uuid_alias_mappings
++        if canonical_source_ref is not None:
++            if len(selected_paths) != 1:
++                raise TypeError("Reviewed canonical task bundle source is not unique.")
++            prior_path = canonical_task_bundle_paths.get(canonical_task_uuid)
++            if prior_path is not None and prior_path != selected_paths[0]:
++                raise TypeError("Reviewed canonical task bundle source is ambiguous.")
++            canonical_task_bundle_paths[canonical_task_uuid] = selected_paths[0]
++    return reallocated, uuid_alias_mappings, canonical_task_bundle_paths
+ 
+ 
+ _RELATIONSHIP_FIELDS = {
+@@ -803,10 +821,46 @@ def task_bundle_fingerprint(
+     return files, blockers
+ 
+ 
++def _raw_task_bundle_fingerprints(task: Layout6TaskSource) -> dict[str, str]:
++    fingerprints: dict[str, str] = {}
++    for path in sorted(task.path.rglob("*")):
++        relative = path.relative_to(task.path).as_posix()
++        if path.is_symlink():
++            fingerprints[relative] = "symlink"
++        elif path.is_file():
++            fingerprints[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
++    return fingerprints
++
++
++def _task_bundle_source_evidence(
++    task: Layout6TaskSource,
++    source_fingerprints: dict[Path, dict[str, str]],
++    migrated_fingerprints: dict[Path, dict[str, str]],
++) -> dict[str, object]:
++    raw_files = source_fingerprints[task.path]
++    migrated_files = migrated_fingerprints[task.path]
++    return {
++        "source_ledger_ref": task.namespace.ref,
++        "source_task_uuid": task.path.name,
++        "source_path": str(task.path),
++        "source_bundle_fingerprint": _json_hash(raw_files),
++        "source_file_fingerprints": raw_files,
++        "migrated_bundle_fingerprint": _json_hash(migrated_files),
++        "migrated_file_fingerprints": migrated_files,
++    }
++
++
+ def reconcile_duplicate_identities(
+     inventory: Layout6PrimaryInventory,
+     introduction_map: dict[tuple[str, str], str],
+-) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
++    selected_task_paths: dict[UUID, Path] | None = None,
++) -> tuple[
++    list[dict[str, object]],
++    list[dict[str, object]],
++    list[dict[str, object]],
++    list[dict[str, object]],
++]:
++    selected_task_paths = selected_task_paths or {}
+     by_uuid: dict[UUID, list[Layout6IdentitySource]] = {}
+     tasks_by_uuid: dict[UUID, list[Layout6TaskSource]] = {}
+     for identity in inventory.identities:
+@@ -817,6 +871,7 @@ def reconcile_duplicate_identities(
+     blockers: list[dict[str, object]] = []
+     deduplications: list[dict[str, object]] = []
+     tombstone_deduplications: list[dict[str, object]] = []
++    bundle_selections: list[dict[str, object]] = []
+     for task_uuid, duplicates in sorted(by_uuid.items(), key=lambda item: item[0].int):
+         if len(duplicates) < 2:
+             continue
+@@ -865,30 +920,89 @@ def reconcile_duplicate_identities(
+                 )
+             continue
+ 
+-        task_fingerprints: list[dict[str, str]] = []
+-        for task in live_tasks:
+-            fingerprint, task_blockers = task_bundle_fingerprint(
++        ordered_tasks = sorted(
++            live_tasks, key=lambda item: (item.namespace.ref, str(item.path))
++        )
++        migrated_fingerprints: dict[Path, dict[str, str]] = {}
++        source_fingerprints: dict[Path, dict[str, str]] = {}
++        for task in ordered_tasks:
++            migrated, task_blockers = task_bundle_fingerprint(
+                 task,
+                 inventory.project_aliases,
+                 inventory.resolver,
+                 introduction_map,
+             )
+-            task_fingerprints.append(fingerprint)
++            migrated_fingerprints[task.path] = migrated
++            source_fingerprints[task.path] = _raw_task_bundle_fingerprints(task)
+             blockers.extend(task_blockers)
+         differing_files = sorted(
+             relative
+-            for relative in {name for files in task_fingerprints for name in files}
+-            if len({files.get(relative) for files in task_fingerprints}) > 1
++            for relative in {
++                name for files in migrated_fingerprints.values() for name in files
++            }
++            if len({files.get(relative) for files in migrated_fingerprints.values()})
++            > 1
+         )
+-        if differing_files:
+-            blockers.append(
++        selected_path = selected_task_paths.get(task_uuid)
++        selected_task = None
++        if selected_path is not None:
++            selected_matches = [
++                task for task in ordered_tasks if task.path == selected_path
++            ]
++            if len(selected_matches) != 1:
++                blockers.append(
++                    {
++                        "code": "reviewed_canonical_task_bundle_not_found",
++                        "task_uuid": str(task_uuid),
++                        "selected_source_path": str(selected_path),
++                        "sources": source_paths,
++                    }
++                )
++                continue
++            selected_task = selected_matches[0]
++
++            selected_evidence = _task_bundle_source_evidence(
++                selected_task, source_fingerprints, migrated_fingerprints
++            )
++            bundle_selections.append(
+                 {
+-                    "code": "divergent_task_uuid",
+-                    "task_uuid": str(task_uuid),
+-                    "sources": source_paths,
++                    "task_id": selected_task.task_id,
++                    "canonical_task_uuid": str(task_uuid),
++                    "canonical_source_ledger_ref": selected_task.namespace.ref,
++                    "selected_source_task_uuid": selected_task.path.name,
++                    "selected_source_path": str(selected_task.path),
++                    "selected_source_bundle_fingerprint": selected_evidence[
++                        "source_bundle_fingerprint"
++                    ],
++                    "selected_source_file_fingerprints": selected_evidence[
++                        "source_file_fingerprints"
++                    ],
++                    "selected_migrated_bundle_fingerprint": selected_evidence[
++                        "migrated_bundle_fingerprint"
++                    ],
++                    "selected_migrated_file_fingerprints": selected_evidence[
++                        "migrated_file_fingerprints"
++                    ],
+                     "differing_files": differing_files,
++                    "nonselected_sources": [
++                        _task_bundle_source_evidence(
++                            task, source_fingerprints, migrated_fingerprints
++                        )
++                        for task in ordered_tasks
++                        if task.path != selected_path
++                    ],
+                 }
+             )
++        if differing_files:
++            if selected_task is None:
++                blockers.append(
++                    {
++                        "code": "divergent_task_uuid",
++                        "task_uuid": str(task_uuid),
++                        "sources": source_paths,
++                        "differing_files": differing_files,
++                    }
++                )
+         else:
+             deduplications.append(
+                 {
+@@ -901,7 +1015,7 @@ def reconcile_duplicate_identities(
+                     "deduplicated_count": len(live_tasks) - 1,
+                 }
+             )
+-    return blockers, deduplications, tombstone_deduplications
++    return blockers, deduplications, tombstone_deduplications, bundle_selections
+ 
+ 
+ def _read_introduction(
+diff --git a/tests/test_taskledger_layout6_attribution.py b/tests/test_taskledger_layout6_attribution.py
+index dddf76d..142d4b7 100644
+--- a/tests/test_taskledger_layout6_attribution.py
++++ b/tests/test_taskledger_layout6_attribution.py
+@@ -171,7 +171,7 @@ def test_layout6_attribution_loader_rejects_unknown_fields(tmp_path: Path) -> No
+ 
+ @pytest.mark.parametrize(
+     ("field", "value"),
+-    [("schema_version", 3), ("schema_version", True), ("kind", "wrong")],
++    [("schema_version", 4), ("schema_version", True), ("kind", "wrong")],
+ )
+ def test_layout6_attribution_loader_rejects_unsupported_schema(
+     tmp_path: Path,
+@@ -305,7 +305,7 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
+         "evt-ambiguous-2",
+     ]
+     assert all(row["task_uuid"] == "" for row in payload["events"])
+-    assert payload["schema_version"] == 2
++    assert payload["schema_version"] == 3
+     assert payload["task_identity_groups"] == []
+     assert len(payload["workspace_snapshots"]) == 1
+     assert payload["workspace_snapshots"][0]["task_uuid"] == ""
+@@ -349,8 +349,9 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+         candidates,
+     )
+     payload = yaml.safe_load(rendered)
+-    assert payload["schema_version"] == 2
++    assert payload["schema_version"] == 3
+     assert payload["task_identity_groups"][0]["canonical_task_uuid"] == ""
++    assert payload["task_identity_groups"][0]["canonical_source_ledger_ref"] == ""
+ 
+     empty_decisions = load_layout6_attribution_map_bytes(
+         rendered.encode("utf-8"),
+@@ -374,6 +375,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+     )
+ 
+     payload["task_identity_groups"][0]["canonical_task_uuid"] = _FIRST_UUID
++    payload["task_identity_groups"][0]["canonical_source_ledger_ref"] = "main"
+     reviewed = yaml.safe_dump(payload).encode("utf-8")
+     loaded = load_layout6_attribution_map_bytes(
+         reviewed,
+@@ -385,6 +387,38 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+     )
+     assert loaded.task_identity_groups[0].task_id == "task-0001"
+     assert loaded.task_identity_groups[0].canonical_task_uuid == UUID(_FIRST_UUID)
++    assert loaded.task_identity_groups[0].canonical_source_ledger_ref == "main"
++
++    wrong_source = copy.deepcopy(payload)
++    wrong_source["task_identity_groups"][0]["canonical_source_ledger_ref"] = "feature"
++    with pytest.raises(PlanError):
++        load_layout6_task_identity_groups_bytes(
++            yaml.safe_dump(wrong_source).encode("utf-8"),
++            source_label="mismatched canonical bundle source",
++            source_fingerprint=_SOURCE_FINGERPRINT,
++            task_identity_candidates=candidates,
++        )
++
++    missing_source_uuid = copy.deepcopy(payload)
++    missing_source_uuid["task_identity_groups"][0]["canonical_task_uuid"] = ""
++    with pytest.raises(PlanError):
++        load_layout6_task_identity_groups_bytes(
++            yaml.safe_dump(missing_source_uuid).encode("utf-8"),
++            source_label="canonical bundle source without UUID",
++            source_fingerprint=_SOURCE_FINGERPRINT,
++            task_identity_candidates=candidates,
++        )
++
++    legacy_v2 = copy.deepcopy(payload)
++    legacy_v2["schema_version"] = 2
++    legacy_v2["task_identity_groups"][0].pop("canonical_source_ledger_ref")
++    legacy_decisions = load_layout6_task_identity_groups_bytes(
++        yaml.safe_dump(legacy_v2).encode("utf-8"),
++        source_label="legacy v2 map",
++        source_fingerprint=_SOURCE_FINGERPRINT,
++        task_identity_candidates=candidates,
++    )
++    assert legacy_decisions[0].canonical_source_ledger_ref is None
+ 
+     payload["task_identity_groups"][0]["candidate_sources"][0]["task_uuid"] = str(
+         uuid7()
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index 85cc385..ffc5058 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -34,6 +34,9 @@ from ledgermigrate.tools.taskledger.context import (
+     load_taskledger_context,
+ )
+ from ledgermigrate.tools.taskledger.migrations import layout6_apply as apply_module
++from ledgermigrate.tools.taskledger.migrations.layout6_branch_layout import (
++    Layout6Namespace,
++)
+ from ledgermigrate.tools.taskledger.migrations.layout6_mount_topology import path_digest
+ from ledgermigrate.tools.taskledger.provider import TaskledgerProvider
+ 
+@@ -190,6 +193,43 @@ def _complete_layout7_migration(
+     return context, provider, plan, result
+ 
+ 
++def test_copy_mount_extras_skips_namespace_local_indexes(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    namespaces: list[Layout6Namespace] = []
++    for ref in ("feature", "main"):
++        data_dir = context.mounts["data"] / "ledgers" / ref
++        index_path = data_dir / "indexes" / "dependencies.json"
++        index_path.parent.mkdir(parents=True)
++        index_path.write_text(f"{ref} index\n", encoding="utf-8")
++        (data_dir / f"{ref}-extra.txt").write_text(ref, encoding="utf-8")
++        namespaces.append(
++            Layout6Namespace(
++                ref=ref,
++                data_dir=data_dir,
++                logs_dir=context.mounts["logs"] / "ledgers" / ref,
++                indexes_dir=context.mounts["indexes"] / "ledgers" / ref,
++                runtime_dir=context.mounts["runtime"] / "ledgers" / ref,
++            )
++        )
++
++    stage_roots = {
++        role: tmp_path / "stage" / role
++        for role in ("data", "logs", "runtime", "indexes")
++    }
++    for root in stage_roots.values():
++        root.mkdir(parents=True)
++
++    apply_module._copy_mount_extras(context, tuple(namespaces), stage_roots)
++
++    assert not (stage_roots["data"] / "indexes").exists()
++    for ref in ("feature", "main"):
++        assert (stage_roots["data"] / f"{ref}-extra.txt").read_text(
++            encoding="utf-8"
++        ) == ref
++
++
+ def _nonbinding_mount_fingerprint(context: TaskledgerContext) -> str:
+     digest = hashlib.sha256()
+     roots = sorted({Path(path).resolve() for path in context.mounts.values()})
+@@ -866,12 +906,20 @@ def test_reviewed_cross_namespace_task_identity_merge_deduplicates_equal_history
+     assert json.loads(event_rows[0])["event_id"] == "evt-cross-namespace-1"
+ 
+ 
+-def test_reviewed_task_identity_merge_keeps_divergent_bundles_blocked(
++def test_reviewed_task_identity_merge_selects_and_preserves_canonical_bundle(
+     tmp_path: Path, monkeypatch: Any
+ ) -> None:
+     context = _context(tmp_path, monkeypatch)
+     canonical_task_uuid = _write_task(context, "task-0001")
+     feature_uuid = _write_task(context, "task-0001", ledger_ref="feature")
++    main_task = (
++        context.mounts["data"]
++        / "ledgers"
++        / "main"
++        / "tasks"
++        / canonical_task_uuid
++        / "task.md"
++    )
+     feature_task = (
+         context.mounts["data"]
+         / "ledgers"
+@@ -884,21 +932,87 @@ def test_reviewed_task_identity_merge_keeps_divergent_bundles_blocked(
+         feature_task.read_text(encoding="utf-8") + "Divergent content.\n",
+         encoding="utf-8",
+     )
++    feature_task_bytes = feature_task.read_bytes()
+     _write_task_event(context, "main", "evt-divergent-namespace-1")
+     _write_task_event(context, "feature", "evt-divergent-namespace-1")
+     provider = TaskledgerProvider()
+     _template_result, reviewed_path = _review_task_identity_template(
+         context, provider, tmp_path, canonical_task_uuid
+     )
++    reviewed_map = yaml.safe_load(reviewed_path.read_text(encoding="utf-8"))
++    reviewed_map["task_identity_groups"][0]["canonical_source_ledger_ref"] = ""
++    reviewed_path.write_text(yaml.safe_dump(reviewed_map), encoding="utf-8")
++    uuid_only = build_plan(
++        provider,
++        context.project_root,
++        inputs={"attribution_map": str(reviewed_path)},
++    )
++    assert any(
++        blocker["code"] == "divergent_task_uuid"
++        for blocker in uuid_only.provider_data["migration_plan"]["blockers"]
++    )
++
++    reviewed_map["task_identity_groups"][0]["canonical_source_ledger_ref"] = "main"
++    reviewed_path.write_text(yaml.safe_dump(reviewed_map), encoding="utf-8")
+ 
+     reviewed = build_plan(
+         provider,
+         context.project_root,
+         inputs={"attribution_map": str(reviewed_path)},
+     )
+-    blockers = reviewed.provider_data["migration_plan"]["blockers"]
+-    assert any(blocker["code"] == "divergent_task_uuid" for blocker in blockers)
++    migration_plan = reviewed.provider_data["migration_plan"]
++    blockers = migration_plan["blockers"]
++    assert not any(blocker["code"] == "divergent_task_uuid" for blocker in blockers)
+     assert not any(blocker["code"] == "duplicate_event_id" for blocker in blockers)
++    assert migration_plan["source"]["task_bundle_deduplications"] == []
++    selections = migration_plan["source"]["canonical_task_bundle_selections"]
++    assert len(selections) == 1
++    selection = selections[0]
++    assert selection["canonical_source_ledger_ref"] == "main"
++    assert selection["selected_source_path"] == str(main_task.parent)
++    assert selection["selected_source_bundle_fingerprint"]
++    assert (
++        selection["selected_source_file_fingerprints"]["task.md"]
++        == hashlib.sha256(main_task.read_bytes()).hexdigest()
++    )
++    assert len(selection["nonselected_sources"]) == 1
++    nonselected = selection["nonselected_sources"][0]
++    assert nonselected["source_ledger_ref"] == "feature"
++    assert nonselected["source_path"] == str(feature_task.parent)
++    assert nonselected["source_bundle_fingerprint"]
++    assert (
++        nonselected["source_file_fingerprints"]["task.md"]
++        == hashlib.sha256(feature_task_bytes).hexdigest()
++    )
++
++    applied = apply_plan(provider, reviewed)
++    assert applied.status == "applied"
++    assert provider.verify_local(context.project_root).status == "current"
++    migrated_task = context.mounts["data"] / "tasks" / canonical_task_uuid / "task.md"
++    migrated_text = migrated_task.read_text(encoding="utf-8")
++    assert "Task body." in migrated_text
++    assert "Divergent content." not in migrated_text
++    data_backup = next(
++        Path(path)
++        for path in applied.backup_paths
++        if (
++            Path(path) / "ledgers" / "feature" / "tasks" / feature_uuid / "task.md"
++        ).is_file()
++    )
++    preserved_feature_task = (
++        data_backup / "ledgers" / "feature" / "tasks" / feature_uuid / "task.md"
++    )
++    assert preserved_feature_task.read_bytes() == feature_task_bytes
++    receipt = json.loads(
++        Path(applied.provider_receipt_path).read_text(encoding="utf-8")
++    )
++    assert receipt["canonical_task_bundle_selections"] == selections
++    assert (
++        receipt["reviewed_attribution"]["task_identity_groups"][0][
++            "canonical_source_ledger_ref"
++        ]
++        == "main"
++    )
+ 
+ 
+ def test_reviewed_event_attribution_template_is_exact_and_source_bound(
+diff --git a/tests/test_taskledger_layout6_primary.py b/tests/test_taskledger_layout6_primary.py
+index 596d5a9..d3007a0 100644
+--- a/tests/test_taskledger_layout6_primary.py
++++ b/tests/test_taskledger_layout6_primary.py
+@@ -162,16 +162,19 @@ def test_duplicate_task_bundles_dedupe_only_when_semantically_equal(
+     feature_task = _write_task(feature, task_uuid, task_id="task-0001")
+ 
+     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+-    blockers, deduplications, tombstone_deduplications = reconcile_duplicate_identities(
+-        inventory, {}
+-    )
++    (
++        blockers,
++        deduplications,
++        tombstone_deduplications,
++        _,
++    ) = reconcile_duplicate_identities(inventory, {})
+     assert blockers == []
+     assert deduplications[0]["kind"] == "task_bundle"
+     assert tombstone_deduplications == []
+ 
+     feature_task.write_text(feature_task.read_text(encoding="utf-8") + "Changed.\n")
+     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+-    blockers, deduplications, _ = reconcile_duplicate_identities(inventory, {})
++    blockers, deduplications, _, _ = reconcile_duplicate_identities(inventory, {})
+     assert deduplications == []
+     assert blockers[0]["code"] == "divergent_task_uuid"
+ 
+@@ -200,7 +203,7 @@ def test_duplicate_task_bundles_normalize_unquoted_yaml_timestamps(
+         (changes / "change-0001.md").write_text(change, encoding="utf-8")
+ 
+     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+-    blockers, deduplications, _ = reconcile_duplicate_identities(inventory, {})
++    blockers, deduplications, _, _ = reconcile_duplicate_identities(inventory, {})
+ 
+     assert blockers == []
+     assert deduplications[0]["kind"] == "task_bundle"
+@@ -348,16 +351,19 @@ def test_tombstones_dedupe_only_when_identity_evidence_matches(tmp_path: Path) -
+     _write_tombstone(feature, task_uuid)
+ 
+     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+-    blockers, deduplications, tombstone_deduplications = reconcile_duplicate_identities(
+-        inventory, {}
+-    )
++    (
++        blockers,
++        deduplications,
++        tombstone_deduplications,
++        _,
++    ) = reconcile_duplicate_identities(inventory, {})
+     assert blockers == []
+     assert deduplications == []
+     assert tombstone_deduplications[0]["deduplicated_count"] == 1
+ 
+     _write_tombstone(feature, task_uuid, reason="different deletion evidence")
+     inventory = scan_layout6_tasks((main, feature), _PROJECT_UUID)
+-    blockers, _deduplications, tombstone_deduplications = (
++    blockers, _deduplications, tombstone_deduplications, _ = (
+         reconcile_duplicate_identities(inventory, {})
+     )
+     assert tombstone_deduplications == []

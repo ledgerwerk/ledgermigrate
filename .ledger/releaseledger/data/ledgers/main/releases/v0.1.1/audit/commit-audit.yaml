@@ -1,0 +1,110 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 3
+release_version: v0.1.1
+git_base_ref: v0.1.0
+git_base_sha: 41964bc53fe2449e8fe7f9a2caaf3be65642d81154afa34b765e95a7456c46b4
+git_head_ref: HEAD
+git_head_sha: f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85
+git_range: 41964bc53fe2449e8fe7f9a2caaf3be65642d81154afa34b765e95a7456c46b4..f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85
+commit_count: 3
+rows:
+- sha: b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4
+  source_ref: git:b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4
+  short_sha: b3abab5
+  changed_paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  stats:
+    files_changed: 7
+    insertions: 408
+    deletions: 57
+  inspected: true
+  inspected_paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_primary.py
+  observed_behavior: Reviewed task identity decisions can select a canonical source
+    bundle, preserving the selected task content across layout migration.
+  public_impact: public
+  decision: accepted
+  stale: false
+  evidence_subject: 'fix: migration fix'
+  target_entry_id: entry-0001
+  notes: ''
+- sha: 014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6
+  source_ref: git:014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6
+  short_sha: 014cddb
+  changed_paths:
+  - README.md
+  - benchmarks/archledger.toml
+  - docs/PORTING.md
+  - docs/REMOVAL_GATE.md
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/tools/archledger/context.py
+  - ledgermigrate/tools/archledger/migrations/__init__.py
+  - ledgermigrate/tools/archledger/migrations/project_layout_v10.py
+  - ledgermigrate/tools/archledger/provider.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_apply.py
+  - tests/test_archledger_project_layout_plan.py
+  stats:
+    files_changed: 13
+    insertions: 4524
+    deletions: 74
+  inspected: true
+  inspected_paths:
+  - README.md
+  - benchmarks/archledger.toml
+  - docs/PORTING.md
+  - docs/REMOVAL_GATE.md
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/tools/archledger/context.py
+  - ledgermigrate/tools/archledger/migrations/__init__.py
+  - ledgermigrate/tools/archledger/migrations/project_layout_v10.py
+  - ledgermigrate/tools/archledger/provider.py
+  - skills/ledgermigrate/SKILL.md
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_apply.py
+  - tests/test_archledger_project_layout_plan.py
+  observed_behavior: Migrates Archledger config v10 and source schema 4 project layouts
+    to the canonical layout, retaining legacy sources and recording receipts.
+  public_impact: public
+  decision: accepted
+  stale: false
+  evidence_subject: 'feat: add archledger migration'
+  target_entry_id: entry-0002
+  notes: ''
+- sha: f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85
+  source_ref: git:f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85
+  short_sha: f66d7ce
+  changed_paths:
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_plan.py
+  stats:
+    files_changed: 2
+    insertions: 7
+    deletions: 3
+  inspected: true
+  inspected_paths:
+  - tests/test_archledger_detection.py
+  - tests/test_archledger_project_layout_plan.py
+  observed_behavior: Makes Archledger tests portable across Windows path separators,
+    newline conventions, and FIFO availability.
+  public_impact: internal
+  decision: internal
+  stale: false
+  evidence_subject: 'fix: pytest'
+  notes: ''

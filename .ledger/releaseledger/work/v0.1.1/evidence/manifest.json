@@ -1,0 +1,69 @@
+{
+  "candidate_count": 3,
+  "candidates": [
+    {
+      "additions": 408,
+      "deletions": 57,
+      "patch_file": "b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4.patch",
+      "patch_sha256": "ec35f6dbe29445e5221565cc739943eea34f9d779af6e253c9071a4d53ace561",
+      "paths": [
+        "ledgermigrate/tools/taskledger/migrations/layout6_apply.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_attribution.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_plan.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_primary.py",
+        "tests/test_taskledger_layout6_attribution.py",
+        "tests/test_taskledger_layout6_plan.py",
+        "tests/test_taskledger_layout6_primary.py"
+      ],
+      "sha": "b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4",
+      "short_sha": "b3abab5",
+      "source_ref": "git:b3abab5be802d3614846c27a33cb3d0a1308cee7dfaabb16184064a4b47298e4"
+    },
+    {
+      "additions": 4524,
+      "deletions": 74,
+      "patch_file": "014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6.patch",
+      "patch_sha256": "b4a0d14463fc20c30d1d5e0bfd4d1580dfd643d1a97a0c3b3e1f79d552baf01b",
+      "paths": [
+        "README.md",
+        "benchmarks/archledger.toml",
+        "docs/PORTING.md",
+        "docs/REMOVAL_GATE.md",
+        "ledgermigrate/benchmark/data/archledger.toml",
+        "ledgermigrate/tools/archledger/context.py",
+        "ledgermigrate/tools/archledger/migrations/__init__.py",
+        "ledgermigrate/tools/archledger/migrations/project_layout_v10.py",
+        "ledgermigrate/tools/archledger/provider.py",
+        "skills/ledgermigrate/SKILL.md",
+        "tests/test_archledger_detection.py",
+        "tests/test_archledger_project_layout_apply.py",
+        "tests/test_archledger_project_layout_plan.py"
+      ],
+      "sha": "014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6",
+      "short_sha": "014cddb",
+      "source_ref": "git:014cddbd9b4d317d83037c538316b277c4f9e0e43b00285953e2ebf43c72e1c6"
+    },
+    {
+      "additions": 7,
+      "deletions": 3,
+      "patch_file": "f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85.patch",
+      "patch_sha256": "cf453b6d21449847200b7966bacb8c0b02bff1f5dc6986a9c07f9ab1140f2743",
+      "paths": [
+        "tests/test_archledger_detection.py",
+        "tests/test_archledger_project_layout_plan.py"
+      ],
+      "sha": "f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85",
+      "short_sha": "f66d7ce",
+      "source_ref": "git:f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85"
+    }
+  ],
+  "git_base_ref": "41964bc53fe2449e8fe7f9a2caaf3be65642d81154afa34b765e95a7456c46b4",
+  "git_base_sha": "41964bc53fe2449e8fe7f9a2caaf3be65642d81154afa34b765e95a7456c46b4",
+  "git_head_ref": "f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85",
+  "git_head_sha": "f66d7ceb030fc2d9e44c1845950c6e3767b50e462b232bfea993824ea19fdc85",
+  "git_object_format": "sha256",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.1.1",
+  "schema_version": 1
+}

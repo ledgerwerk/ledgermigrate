@@ -1,0 +1,64 @@
+ tests/test_archledger_detection.py           | 4 ++--
+ tests/test_archledger_project_layout_plan.py | 6 +++++-
+ 2 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/tests/test_archledger_detection.py b/tests/test_archledger_detection.py
+index ed6c508..2b61c9f 100644
+--- a/tests/test_archledger_detection.py
++++ b/tests/test_archledger_detection.py
+@@ -204,8 +204,8 @@ def test_retained_legacy_source_receipt_allows_current_after_canonical_edit(
+ 
+     assert result.status == "current"
+     assert result.details["legacy_source_retained"] is True
+-    assert result.details["migration_receipt"] == str(
+-        receipt_path.relative_to(tmp_path)
++    assert result.details["migration_receipt"] == (
++        receipt_path.relative_to(tmp_path).as_posix()
+     )
+     canonical_section = (
+         tmp_path
+diff --git a/tests/test_archledger_project_layout_plan.py b/tests/test_archledger_project_layout_plan.py
+index 6504568..546a2ae 100644
+--- a/tests/test_archledger_project_layout_plan.py
++++ b/tests/test_archledger_project_layout_plan.py
+@@ -569,6 +569,7 @@ def test_source_tree_root_symlink_blocks_without_following_it(tmp_path: Path) ->
+     )
+ 
+ 
++@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation is unavailable")
+ def test_source_tree_fifo_blocks_and_remains_unchanged(tmp_path: Path) -> None:
+     _project(tmp_path)
+     fifo = tmp_path / ".ledger/arch/archledger/profiles/arc42/sections/pipe"
+@@ -804,6 +805,7 @@ def test_existing_binding_and_metadata_are_preserved_when_valid(tmp_path: Path)
+         "version: 5\n"
+         "next_number: 30\n",
+         encoding="utf-8",
++        newline="\n",
+     )
+     original_storage = storage.read_bytes()
+ 
+@@ -1005,6 +1007,7 @@ def test_stage_copies_canonical_state_then_overlays_approved_sections(
+         mount="data",
+         storage="project",
+     )
++    original_placeholder = canonical_placeholder.read_bytes()
+     write_storage_binding(canonical_data, binding)
+     metadata_path = canonical_data / "storage.yaml"
+     metadata_path.write_text(
+@@ -1014,6 +1017,7 @@ def test_stage_copies_canonical_state_then_overlays_approved_sections(
+         "version: 4\n"
+         "next_number: 13\n",
+         encoding="utf-8",
++        newline="\n",
+     )
+     canonical_metadata = metadata_path.read_bytes()
+     legacy_section = (
+@@ -1034,7 +1038,7 @@ def test_stage_copies_canonical_state_then_overlays_approved_sections(
+     assert (
+         stage / "data/profiles/arc42/sections/content-0001.md"
+     ).read_bytes() == original_section
+-    assert canonical_placeholder.read_bytes() == PLACEHOLDER_SECTION.encode("utf-8")
++    assert canonical_placeholder.read_bytes() == original_placeholder
+     assert (stage / "data/storage.yaml").read_bytes() == canonical_metadata
+     assert metadata_path.read_bytes() == canonical_metadata
+ 
