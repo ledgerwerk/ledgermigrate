@@ -170,9 +170,7 @@ Do not collapse metadata, identity, project-layout and storage-layout transition
 into one opaque operation. Replace the bootstrap umbrella step with exact edges
 as historical benchmark tags establish producer formats.
 
-Current provider status: the Archledger detection contract exists, but its
-mutating route is unimplemented. Historical benchmark and doctor evidence are
-still required before product-side migration code can be removed.
+Current provider status: the exact `archledger:project-layout-v10-source-4` to `archledger:config-12-layout-3-source-4` edge is implemented and benchmarked against v0.3.1 and v0.3.2, with current doctor, strict check, and strict build passing. Earlier config formats and the generic umbrella route remain unsupported. This is not complete Archledger historical coverage and does not clear product migration code for removal.
 
 ## Porting rule
 

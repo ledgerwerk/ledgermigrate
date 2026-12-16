@@ -12,9 +12,9 @@ old on-disk format:
 
 They must not mutate old storage themselves.
 
-## 0.1.x release scope
+## Current support boundary
 
-Ledgermigrate 0.1.x supports historical Taskledger migration through layout 7. Releaseledger and Archledger providers detect formats, but their historical mutation steps are not implemented. Do not treat 0.1.x as migration support for those products or as project-wide v1 completion.
+Taskledger migrates its declared historical routes. Releaseledger has no mutating route. Archledger migrates only `archledger:project-layout-v10-source-4` to `archledger:config-12-layout-3-source-4`, benchmarked against v0.3.1 and v0.3.2. Older Archledger formats and the generic umbrella migration remain unsupported. This is not full Archledger historical coverage or project-wide v1 completion.
 
 ## MVP scope
 
@@ -34,9 +34,7 @@ This bootstrap repository provides:
 - `skills/ledgermigrate/SKILL.md` for LLM operators;
 - `AGENTS.md` for coding agents adding migration versions and benchmarks.
 
-Taskledger historical routes are implemented as four explicit transitions:
-pre-storage metadata to layout 4, layout 4 to 5, layout 5 to 6, and layout 6 to 7. Releaseledger and Archledger currently have detection and planning contracts,
-but their mutating migration steps remain unimplemented.
+Taskledger historical routes are implemented as four explicit transitions: pre-storage metadata to layout 4, layout 4 to 5, layout 5 to 6, and layout 6 to 7. Releaseledger remains detection and planning only. Archledger's exact config-v10/source-4 project-layout edge is implemented; its other historical transitions remain unsupported.
 
 ## Supported Taskledger formats
 

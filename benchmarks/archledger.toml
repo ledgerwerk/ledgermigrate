@@ -6,3 +6,68 @@ commands = [
   ["archledger", "record", "create", "concept", "Migration benchmark record", "--section", "cross_cutting_concepts"],
 ]
 assertions = []
+
+
+# v0.3.1 is the first local tag whose initializer emits config-v10/source-v4.
+# v0.3.2 retains that persisted format. The recipe runs the tagged CLI from the
+# historical shared-workspace subdirectory, where it creates the visible config
+# and its configured data root.
+[[recipe]]
+name = "project-layout-v10-source4-0.3"
+versions = ">=0.3.1,<0.4"
+commands = [
+  ['bash', '-c', 'mkdir -p .ledger/arch && cd .ledger/arch && archledger init --archledger-dir archledger --project-uuid 1d41c550-f0e8-4d08-89ac-a2f7cc4f9c7c --project-name archledger-benchmark --source-format markdown'],
+  ['python', '-c', '''from pathlib import Path
+for path in Path(".ledger/arch/archledger/profiles/arc42/sections").glob("*.md"):
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(
+            "<!-- archledger: add section-level prose here -->",
+            "Historical migration benchmark prose.",
+        ),
+        encoding="utf-8",
+    )
+'''],
+  ['bash', '-c', 'cd .ledger/arch && archledger new concept "Migration benchmark record" --status accepted --section cross_cutting_concepts && archledger record body set concept-0013 --text "A concept created by Archledger v0.3.1 and preserved by migration."'],
+  ['bash', '-c', '''cat > .ledger/ledger.toml <<'EOF'
+schema_version = 3
+
+[project]
+uuid = "1d41c550-f0e8-4d08-89ac-a2f7cc4f9c7c"
+name = "archledger-benchmark"
+[ledgers.archledger.mounts.data]
+storage = "project"
+
+[ledgers.archledger.mounts.indexes]
+storage = "cache"
+EOF'''],
+]
+assertions = [
+  "contains:.ledger/arch/archledger.toml:config_version = 10",
+  "contains:.ledger/arch/archledger.toml:schema_version = 4",
+  "contains:.ledger/archledger/config.toml:config_version = 12",
+  "contains-glob:.ledger/archledger/data/records/**/*.md:Migration benchmark record",
+  "contains-glob:.ledger/archledger/data/records/**/*.md:A concept created by Archledger v0.3.1 and preserved by migration.",
+  "contains-glob:.ledger/archledger/data/profiles/arc42/sections/*.md:Historical migration benchmark prose.",
+  "contains-glob:.ledger/arch/archledger/profiles/arc42/sections/*.md:Historical migration benchmark prose.",
+  "exists:.ledger/arch/archledger.toml",
+  "exists:.ledger/arch/archledger/storage.yaml",
+]
+
+[[tag_policy]]
+versions = ">=0.1,<0.3.1"
+status = "unsupported"
+format_family = "archledger:pre-v10"
+reason = "These tags produce earlier config formats; only config-v10/source-v4 is implemented."
+
+[[tag_policy]]
+versions = ">=0.3.1,<0.4"
+status = "migrate"
+recipe = "project-layout-v10-source4-0.3"
+format_family = "archledger:config-10-source-4"
+
+[[tag_policy]]
+versions = "==0.4.0"
+status = "current"
+format_family = "archledger:config-12-layout-3-source-4"
+reason = "This release initializes the canonical Ledgercore project layout."

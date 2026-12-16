@@ -107,8 +107,12 @@ After success, rerunning `recovery-plan` must report `status: current`; applying
 that no-op plan must return `already_recovered` without creating another
 snapshot or journal.
 
-Releaseledger and Archledger detection exists, but their mutating migration
-steps remain unimplemented. Never describe those providers as migration-ready.
+Archledger supports only `archledger:project-layout-v10-source-4` to
+`archledger:config-12-layout-3-source-4`, benchmarked from tags v0.3.1 and
+v0.3.2. Current doctor, strict check, and strict build passed for both. Earlier
+Archledger formats and the generic umbrella migration remain unsupported. Do not
+describe the provider as supporting all Archledger migrations.
+Releaseledger remains detection-only and has no mutating migration route.
 
 ## When working on ledgermigrate itself
 
