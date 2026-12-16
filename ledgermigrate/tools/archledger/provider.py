@@ -12,6 +12,11 @@ from ledgercore.atomic import atomic_create_text
 from ledgercore.errors import StorageBindingError
 from ledgercore.storage_binding import read_storage_binding
 
+from ...cleanup import (
+    apply_cleanup_plan,
+    build_cleanup_plan,
+    verify_cleanup,
+)
 from ...errors import ApplyError
 from ...fingerprints import fingerprint_paths
 from ...models import (
@@ -802,3 +807,63 @@ class ArchledgerProvider(ToolProvider):
                 return (receipt_path, source_fingerprint), None
             stale_receipt = receipt_path
         return None, stale_receipt
+
+    def build_cleanup_plan(
+        self,
+        *,
+        project_root: Path,
+        migration_receipt: Path,
+        inputs: Mapping[str, object],
+    ) -> Mapping[str, Any]:
+        root = project_root.resolve()
+        receipt_path = migration_receipt
+        if not receipt_path.is_absolute():
+            receipt_path = root / receipt_path
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            receipt = None
+        valid = (
+            isinstance(receipt, dict)
+            and receipt.get("schema") == RECEIPT_SCHEMA
+            and receipt.get("step_id") == EXACT_STEP_ID
+            and receipt.get("source_preserved") is True
+            and isinstance(receipt.get("legacy_config"), str)
+            and isinstance(receipt.get("legacy_data_root"), str)
+        )
+        source_paths: tuple[Path, ...]
+        target_paths: tuple[Path, ...]
+        if valid:
+            source_paths = (
+                root / receipt["legacy_config"],
+                root / receipt["legacy_data_root"],
+            )
+            context = discover_archledger_context(root)
+            target_paths = (
+                context.manifest_path,
+                context.canonical_config_path,
+                context.canonical_config_path.parent / ".ledger-project.toml",
+                context.canonical_data_root,
+            )
+        else:
+            source_paths = ()
+            target_paths = ()
+        return build_cleanup_plan(
+            self,
+            project_root=root,
+            migration_receipt=receipt_path,
+            source_paths=source_paths,
+            target_paths=target_paths,
+            inputs=inputs,
+        )
+
+    def apply_cleanup_plan(
+        self,
+        cleanup_plan: Mapping[str, Any],
+        *,
+        confirmation: str,
+    ) -> Mapping[str, Any]:
+        return apply_cleanup_plan(self, cleanup_plan, confirmation=confirmation)
+
+    def verify_cleanup(self, project_root: Path) -> Mapping[str, Any]:
+        return verify_cleanup(self, project_root)

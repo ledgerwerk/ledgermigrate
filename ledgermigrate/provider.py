@@ -113,3 +113,67 @@ class ToolProvider(ABC):
 
     def semantic_assertions(self, project_root: Path) -> Iterable[str]:
         return ()
+
+    def inspect_journals(self, project_root: Path) -> Mapping[str, Any]:
+        del project_root
+        raise PlanError(
+            f"Provider {self.name} does not support journal inspection.",
+            code="LEDGERMIGRATE_JOURNAL_RECOVERY_UNSUPPORTED",
+        )
+
+    def build_journal_recovery_plan(
+        self, *, project_root: Path, inputs: Mapping[str, object]
+    ) -> Mapping[str, Any]:
+        del project_root, inputs
+        raise PlanError(
+            f"Provider {self.name} does not support journal recovery plans.",
+            code="LEDGERMIGRATE_JOURNAL_RECOVERY_UNSUPPORTED",
+        )
+
+    def apply_journal_recovery_plan(
+        self, recovery_plan: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        del recovery_plan
+        raise PlanError(
+            f"Provider {self.name} does not support journal recovery.",
+            code="LEDGERMIGRATE_JOURNAL_RECOVERY_UNSUPPORTED",
+        )
+
+    def verify_journal_recovery(self, project_root: Path) -> Mapping[str, Any]:
+        del project_root
+        raise PlanError(
+            f"Provider {self.name} does not support journal verification.",
+            code="LEDGERMIGRATE_JOURNAL_RECOVERY_UNSUPPORTED",
+        )
+
+    def build_cleanup_plan(
+        self,
+        *,
+        project_root: Path,
+        migration_receipt: Path,
+        inputs: Mapping[str, object],
+    ) -> Mapping[str, Any]:
+        del project_root, migration_receipt, inputs
+        raise PlanError(
+            f"Provider {self.name} does not support source cleanup.",
+            code="LEDGERMIGRATE_CLEANUP_UNSUPPORTED",
+        )
+
+    def apply_cleanup_plan(
+        self,
+        cleanup_plan: Mapping[str, Any],
+        *,
+        confirmation: str,
+    ) -> Mapping[str, Any]:
+        del cleanup_plan, confirmation
+        raise PlanError(
+            f"Provider {self.name} does not support source cleanup.",
+            code="LEDGERMIGRATE_CLEANUP_UNSUPPORTED",
+        )
+
+    def verify_cleanup(self, project_root: Path) -> Mapping[str, Any]:
+        del project_root
+        raise PlanError(
+            f"Provider {self.name} does not support source cleanup.",
+            code="LEDGERMIGRATE_CLEANUP_UNSUPPORTED",
+        )

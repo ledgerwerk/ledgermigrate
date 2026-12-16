@@ -46,7 +46,8 @@ its first git commit.
 
 ## Data ownership
 
-The engine may create `.ledgermigrate/` for migration-only backups and receipts
-while the MVP evolves. Before v1, decide whether finalized receipts should be
-promoted into Ledgercore's canonical `.ledger/migrations/` receipt model. Do not
-silently mix incompatible receipt schemas.
+## Receipts and lifecycle
+
+Migration and cleanup are separate operations. Releaseledger migration copies durable legacy data into canonical config-2, Ledgercore layout-3, record-schema-2 storage, records conservation and binding evidence, and retains the old source. Failed schema-2 journal inspection and reconciliation use a provider-owned plan and receipt, without rewriting the original journal bytes. Removing retained sources requires a separate content-bound plan, current product doctor success, exact plan-ID confirmation, verified backups, and a prepared/applied cleanup receipt so interrupted cleanup can resume safely.
+
+Provider-local verification is not a substitute for the owning tool's doctor. Historical migration support is not considered release-ready until tagged producers have been benchmarked and validated by the current product.

@@ -1,4 +1,7 @@
-"""Releaseledger migration implementations.
+from .legacy_to_current import (
+    build_legacy_plan,
+    revalidate_legacy_plan,
+    apply_legacy_plan,
+)
 
-Port historical mutations here. Runtime imports from releaseledger are forbidden.
-"""
+__all__ = ["apply_legacy_plan", "build_legacy_plan", "revalidate_legacy_plan"]

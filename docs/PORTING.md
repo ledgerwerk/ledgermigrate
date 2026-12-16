@@ -134,9 +134,7 @@ storage store/health, errors, and the Ledgercore backend. Extract storage-format
 parsing and mutation behavior; do not depend on current Releaseledger services
 at ledgermigrate runtime.
 
-Current provider status: the Releaseledger detection contract exists, but its
-mutating route is unimplemented. Historical benchmark and doctor evidence are
-still required before product-side migration code can be removed.
+Current provider status: the config-v1 + `.releaseledger` route to canonical config-2, Ledgercore layout-3, record-schema-2 storage is implemented. Migration preserves the legacy source and records inventory, bindings, and journal evidence. Failed schema-2 journal reconciliation is a separate workflow, and source cleanup requires its own confirmed, backed-up plan. The historical catalog covers v0.3.0-v0.3.4 as migration producers, marks v0.1.0-v0.2.0 record-schema-1 sources explicitly unsupported, and identifies v0.4.0 onward as current-format producers. Full historical benchmarks and current-doctor validation remain outstanding.
 
 ## Archledger
 

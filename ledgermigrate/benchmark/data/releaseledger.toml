@@ -7,3 +7,41 @@ commands = [
   ["releaseledger", "entry", "add", "9.9.9", "--kind", "changed", "--summary", "Benchmark entry"],
 ]
 assertions = []
+
+
+[[recipe]]
+name = "legacy-config-v1-release-create"
+versions = ">=0.3,<0.4"
+commands = [
+  ["releaseledger", "init"],
+  ["releaseledger", "release", "create", "9.9.9", "--title", "Migration benchmark"],
+  ["releaseledger", "entry", "add", "9.9.9", "--kind", "changed", "--summary", "Historical benchmark entry"],
+]
+plan_inputs = { target_uuid = "081c7c05-2d10-42b7-9b37-3d814c2f400a" }
+assertions = [
+  "contains:.ledger/ledger.toml:081c7c05-2d10-42b7-9b37-3d814c2f400a",
+  "contains:.ledger/releaseledger/config.toml:config_version = 2",
+  "contains:.ledger/releaseledger/config.toml:ledger_ref = \"main\"",
+  "contains:.ledger/releaseledger/data/ledgers/main/releases/9.9.9/release.md:Migration benchmark",
+  "contains-glob:.ledger/releaseledger/data/ledgers/main/releases/9.9.9/entries/entry-*.md:Historical benchmark entry",
+  "contains-glob:.ledger/releaseledger/data/ledgers/main/events/events.jsonl:release.created",
+]
+
+[[tag_policy]]
+versions = ">=0.3,<0.4"
+status = "migrate"
+recipe = "legacy-config-v1-release-create"
+format_family = "releaseledger:legacy-config-v1-data"
+
+
+[[tag_policy]]
+versions = ">=0.1,<0.3"
+status = "unsupported"
+reason = "These releases produce record schema 1, which current Releaseledger schema 2 does not accept. A separate evidence-preserving record transform is required."
+format_family = "releaseledger:legacy-config-v1-record-schema-1"
+
+[[tag_policy]]
+versions = ">=0.4,<1"
+status = "current"
+reason = "Historical tags already produce canonical config-2, Ledgercore layout-3 storage."
+format_family = "releaseledger:config-2-layout-3-schema-2"

@@ -151,6 +151,46 @@ def test_ambiguous_alias_only_relationship_blocks_without_guessing(
         blocker["code"] == "ambiguous_task_alias_reference" for blocker in blockers
     )
 
+    external_blockers: list[dict[str, object]] = []
+    rewrite_task_metadata(
+        {"schema_version": 1, "object_type": "change", "task_id": "task-0042"},
+        task=source,
+        aliases=inventory.project_aliases,
+        resolver=inventory.resolver,
+        introduction_map={},
+        blockers=external_blockers,
+        is_task_record=False,
+    )
+    assert any(
+        blocker["code"] == "ambiguous_task_alias_reference"
+        and blocker["field"] == "task_id"
+        for blocker in external_blockers
+    )
+
+
+def test_ambiguous_owner_task_id_resolves_to_owning_task(tmp_path: Path) -> None:
+    namespace = _namespace(tmp_path, "main")
+    owner, other = uuid7(), uuid7()
+    owner_path = _write_task(namespace, owner, task_id="task-0042")
+    _write_task(namespace, other, task_id="task-0042")
+    inventory = scan_layout6_tasks((namespace,), _PROJECT_UUID)
+    source = next(task for task in inventory.tasks if task.task_path == owner_path)
+    blockers: list[dict[str, object]] = []
+
+    rewritten = rewrite_task_metadata(
+        {"schema_version": 1, "object_type": "change", "task_id": "task-0042"},
+        task=source,
+        aliases=inventory.project_aliases,
+        resolver=inventory.resolver,
+        introduction_map={},
+        blockers=blockers,
+        is_task_record=False,
+    )
+
+    assert blockers == []
+    assert rewritten["task_id"] == inventory.project_aliases[owner]
+    assert rewritten["task_uuid"] == str(owner)
+
 
 def test_duplicate_task_bundles_dedupe_only_when_semantically_equal(
     tmp_path: Path,

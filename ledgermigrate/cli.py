@@ -30,6 +30,14 @@ benchmark_app = typer.Typer(
     no_args_is_help=True, help="Historical release migration benchmark lab."
 )
 app.add_typer(benchmark_app, name="benchmark")
+cleanup_app = typer.Typer(
+    no_args_is_help=True, help="Reviewed cleanup of retained legacy sources."
+)
+app.add_typer(cleanup_app, name="cleanup")
+journal_app = typer.Typer(
+    no_args_is_help=True, help="Releaseledger failed-journal recovery."
+)
+app.add_typer(journal_app, name="journal")
 
 
 def _emit(value: object, as_json: bool) -> None:
@@ -308,6 +316,170 @@ def verify_command(
             _normalize_error(exc, "LEDGERMIGRATE_UNKNOWN_TOOL"),
             as_json,
         )
+        raise typer.Exit(2) from exc
+
+
+@journal_app.command("inspect")
+def journal_inspect_command(
+    tool: str = typer.Option("releaseledger", "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = get_provider(tool).inspect_journals(project)
+        _emit(dict(payload), as_json)
+        if payload.get("failed_journal_count", 0):
+            raise typer.Exit(3)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+
+
+@journal_app.command("plan")
+def journal_plan_command(
+    tool: str = typer.Option("releaseledger", "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    root_map: Path | None = typer.Option(None, "--root-map"),  # noqa: B008
+    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        inputs = {} if root_map is None else {"root_map": str(root_map.expanduser())}
+        payload = dict(
+            get_provider(tool).build_journal_recovery_plan(
+                project_root=project, inputs=inputs
+            )
+        )
+        if output is not None:
+            write_json(output, payload)
+        _emit(payload, as_json)
+        if payload.get("blockers"):
+            raise typer.Exit(3)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+
+
+@journal_app.command("apply")
+def journal_apply_command(
+    plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise LedgerMigrateError(
+                "Journal plan must be a JSON object.",
+                code="RELEASELEDGER_JOURNAL_INVALID",
+            )
+        result = get_provider(
+            str(payload.get("tool", "releaseledger"))
+        ).apply_journal_recovery_plan(payload)
+        _emit(dict(result), as_json)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        error = LedgerMigrateError(
+            f"Unable to read journal plan: {exc}", code="RELEASELEDGER_JOURNAL_INVALID"
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
+@journal_app.command("verify")
+def journal_verify_command(
+    tool: str = typer.Option("releaseledger", "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = get_provider(tool).verify_journal_recovery(project)
+        _emit(payload, as_json)
+        if not payload.get("recovery_resolved", False):
+            raise typer.Exit(3)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+
+
+@cleanup_app.command("plan")
+def cleanup_plan_command(
+    tool: str = typer.Option(..., "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    migration_receipt: Path = typer.Option(..., "--receipt"),  # noqa: B008
+    output: Path | None = typer.Option(None, "--output"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = dict(
+            get_provider(tool).build_cleanup_plan(
+                project_root=project,
+                migration_receipt=migration_receipt,
+                inputs={},
+            )
+        )
+        if output is not None:
+            write_json(output, payload)
+        _emit(payload, as_json)
+        if payload.get("blockers"):
+            raise typer.Exit(3)
+    except (LedgerMigrateError, KeyError) as exc:
+        _emit_error(_normalize_error(exc, "LEDGERMIGRATE_CLEANUP_UNSUPPORTED"), as_json)
+        raise typer.Exit(2) from exc
+
+
+@cleanup_app.command("apply")
+def cleanup_apply_command(
+    plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
+    confirmation: str = typer.Option(..., "--confirm-source-removal"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise LedgerMigrateError(
+                "Cleanup plan must be a JSON object.",
+                code="LEDGERMIGRATE_CLEANUP_RECEIPT_REQUIRED",
+            )
+        result = get_provider(str(payload.get("tool", ""))).apply_cleanup_plan(
+            payload,
+            confirmation=confirmation,
+        )
+        _emit(dict(result), as_json)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        error = LedgerMigrateError(
+            f"Unable to read cleanup plan: {exc}",
+            code="LEDGERMIGRATE_CLEANUP_RECEIPT_REQUIRED",
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+    except KeyError as exc:
+        error = LedgerMigrateError(
+            str(exc),
+            code="LEDGERMIGRATE_UNKNOWN_TOOL",
+            details={"tool": str(exc)},
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
+@cleanup_app.command("verify")
+def cleanup_verify_command(
+    tool: str = typer.Option(..., "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        payload = get_provider(tool).verify_cleanup(project)
+        _emit(payload, as_json)
+        if not payload.get("ok", False):
+            raise typer.Exit(3)
+    except (LedgerMigrateError, KeyError) as exc:
+        _emit_error(_normalize_error(exc, "LEDGERMIGRATE_CLEANUP_UNSUPPORTED"), as_json)
         raise typer.Exit(2) from exc
 
 

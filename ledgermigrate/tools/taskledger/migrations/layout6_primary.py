@@ -734,28 +734,21 @@ def rewrite_task_metadata(
             )
             stored_uuid = metadata.get(relation_uuid_field)
             stored_task_uuid = stored_uuid if isinstance(stored_uuid, str) else None
-            resolved = resolver.resolve(task.namespace.ref, stored_id, stored_task_uuid)
-            if resolved.task_uuid is not None:
-                result[key] = aliases[resolved.task_uuid]
-                if relation_uuid_field == "task_uuid":
-                    result["task_uuid"] = str(resolved.task_uuid)
-                else:
-                    result[relation_uuid_field] = str(resolved.task_uuid)
-            else:
-                if resolved.status != "resolved":
-                    from .layout6_identity_resolution import reference_blocker
-
-                    blockers.append(
-                        reference_blocker(
-                            resolved,
-                            source_scope=task.namespace.ref,
-                            path=source_path,
-                            field="task_id",
-                            task_id=value,
-                            task_uuid=stored_uuid,
-                        )
-                    )
-                result[key] = value
+            alias, relation_uuid = relation_alias(
+                task.namespace.ref,
+                stored_id,
+                stored_task_uuid,
+                resolver,
+                aliases,
+                blockers,
+                task.task_uuid,
+                source_path,
+                field=key,
+            )
+            if alias is not None:
+                result[key] = alias
+            if relation_uuid is not None:
+                result[relation_uuid_field] = relation_uuid
             continue
             result[key] = rewrite_snapshot_ref(
                 value,
