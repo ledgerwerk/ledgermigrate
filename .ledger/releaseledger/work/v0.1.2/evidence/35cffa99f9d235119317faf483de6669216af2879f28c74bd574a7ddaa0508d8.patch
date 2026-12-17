@@ -1,0 +1,16 @@
+ tests/test_releaseledger_journal_recovery.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tests/test_releaseledger_journal_recovery.py b/tests/test_releaseledger_journal_recovery.py
+index 3010770..e6379c9 100644
+--- a/tests/test_releaseledger_journal_recovery.py
++++ b/tests/test_releaseledger_journal_recovery.py
+@@ -19,7 +19,7 @@ from ledgermigrate.tools.releaseledger.journal import (
+ )
+ 
+ PROJECT_UUID = "081c7c05-2d10-42b7-9b37-3d814c2f400a"
+-HISTORICAL_ROOT = Path("/old/termux/ledgercore")
++HISTORICAL_ROOT = Path(Path.cwd().anchor) / "old" / "termux" / "ledgercore"
+ 
+ 
+ def _binding(mount: str = "data", tool: str = "releaseledger") -> StorageBinding:

@@ -1,0 +1,3151 @@
+ .../migrations/layout5_uuid_migration.py           | 376 ++++++++++++--
+ .../tools/taskledger/migrations/layout6_apply.py   | 134 ++++-
+ .../taskledger/migrations/layout6_attribution.py   | 354 ++++++++++++-
+ .../taskledger/migrations/layout6_incomplete.py    | 427 ++++++++++++++++
+ .../tools/taskledger/migrations/layout6_plan.py    | 177 ++++++-
+ .../tools/taskledger/migrations/layout6_primary.py |  15 +
+ ledgermigrate/tools/taskledger/provider.py         |  11 +-
+ ledgermigrate/tools/taskledger/recovery.py         |  96 ++++
+ tests/test_taskledger_layout5_migration.py         | 159 ++++++
+ tests/test_taskledger_layout6_attribution.py       | 246 ++++++++-
+ tests/test_taskledger_layout6_plan.py              | 554 ++++++++++++++++++++-
+ 11 files changed, 2479 insertions(+), 70 deletions(-)
+
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py b/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+index fd1c83e..bc53b7c 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+@@ -31,6 +31,14 @@ from .layout6_mount_topology import (
+ 
+ _JOURNAL_RELATIVE_PATH = Path("migrations/taskledger-layout5-to-layout6.json")
+ _UUID7_EPOCH_MS = 946_684_800_000
++_RESERVATION_SCAFFOLD_DIRS = {
++    "audit",
++    "handoffs",
++    "questions",
++    "requirements",
++    "reviews",
++}
++_RESERVATION_REASON = "unrecorded legacy allocation preserved as a reviewed reservation"
+ _UUID7_RANDOM_BITS = 74
+ _GAP_CREATED_AT = "2000-01-01T00:00:00+00:00"
+ _GAP_REASON = "unrecorded legacy allocation slot preserved during migration"
+@@ -344,16 +352,69 @@ def _rewrite_task_relations(
+     return updates
+ 
+ 
++def _empty_reservation_shape(source: Path) -> dict[str, Any] | None:
++    directories: list[str] = []
++    file_count = 0
++    for path in sorted(source.rglob("*")):
++        if path.is_symlink():
++            return None
++        relative = path.relative_to(source).as_posix()
++        if path.is_file():
++            file_count += 1
++            continue
++        if not path.is_dir():
++            return None
++        if (
++            len(Path(relative).parts) != 1
++            or path.name not in _RESERVATION_SCAFFOLD_DIRS
++        ):
++            return None
++        if any(path.iterdir()):
++            return None
++        directories.append(relative)
++    if file_count:
++        return None
++    return {"file_count": 0, "directories": directories}
++
++
++def _durable_identity_references(
++    context: TaskledgerContext, source: Path, legacy_task_id: str, task_uuid: str
++) -> list[str]:
++    references: set[str] = set()
++    source_root = source.resolve(strict=False)
++    tokens = (legacy_task_id.encode("utf-8"), task_uuid.encode("ascii"))
++    seen_paths: set[Path] = set()
++    for mount in context.mounts.values():
++        root = mount.resolve(strict=False)
++        if root in seen_paths or not root.is_dir():
++            continue
++        seen_paths.add(root)
++        for path in root.rglob("*"):
++            if path.is_symlink() or not path.is_file():
++                continue
++            resolved = path.resolve(strict=False)
++            if resolved == source_root or source_root in resolved.parents:
++                continue
++            try:
++                contents = path.read_bytes()
++            except OSError:
++                references.add(str(path))
++                continue
++            if any(token in contents for token in tokens):
++                references.add(str(path))
++    return sorted(references)
++
++
+ def _plan_task_renames(
+     context: TaskledgerContext,
+     ledger_ref: str,
+     ledger_dir: Path,
+     blockers: list[dict[str, Any]],
+-) -> tuple[list[dict[str, Any]], dict[str, str]]:
++) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
+     tasks_dir = ledger_dir / "tasks"
+     if tasks_dir.is_symlink() or (tasks_dir.exists() and not tasks_dir.is_dir()):
+         blockers.append({"code": "invalid_tasks_path", "path": str(tasks_dir)})
+-        return [], {}
++        return [], {}, []
+     entries = (
+         sorted(tasks_dir.iterdir(), key=lambda item: item.name)
+         if tasks_dir.exists()
+@@ -397,58 +458,113 @@ def _plan_task_renames(
+         )
+ 
+     task_renames: list[dict[str, Any]] = []
++    reservation_conversions: list[dict[str, Any]] = []
+     live_identities: dict[str, str] = {}
+     used_uuids: set[str] = set()
+     for source in numeric_dirs:
+         legacy_id = source.name
+         task_path = source / "task.md"
+-        created_at = "legacy-reservation"
+-        if task_path.exists():
+-            if task_path.is_symlink() or not task_path.is_file():
+-                blockers.append({"code": "invalid_task_record", "path": str(task_path)})
+-                continue
++        if task_path.is_symlink():
++            blockers.append({"code": "invalid_task_record", "path": str(task_path)})
++            continue
++        if not task_path.is_file():
+             try:
+-                metadata, _body = read_front_matter_document(task_path)
+-                if (
+-                    metadata.get("object_type") != "task"
+-                    or metadata.get("id") != legacy_id
+-                ):
+-                    raise ValueError("Task identity does not match its directory.")
+-                created_at = _timestamp(metadata.get("created_at"))
+-                task_uuid = _deterministic_legacy_task_uuid(
++                tree_digest = _tree_sha256(source)
++                reservation_uuid = _deterministic_legacy_task_uuid(
+                     project_uuid=context.project_uuid,
+                     ledger_ref=ledger_ref,
+                     legacy_task_id=legacy_id,
+-                    created_at=created_at,
++                    created_at="legacy-reservation",
+                 )
+-                tree_digest = _tree_sha256(source)
+-            except (OSError, ValueError, TypeError) as exc:
++                shape = _empty_reservation_shape(source)
++                references = _durable_identity_references(
++                    context, source, legacy_id, reservation_uuid
++                )
++            except (OSError, ValueError) as exc:
+                 blockers.append(
+                     {
+-                        "code": "invalid_task_record",
+-                        "path": str(task_path),
++                        "code": "invalid_task_directory",
++                        "path": str(source),
+                         "message": str(exc),
+                     }
+                 )
+                 continue
+-        else:
+-            task_uuid = _deterministic_legacy_task_uuid(
+-                project_uuid=context.project_uuid,
+-                ledger_ref=ledger_ref,
+-                legacy_task_id=legacy_id,
+-                created_at=created_at,
+-            )
+-            try:
+-                tree_digest = _tree_sha256(source)
+-            except (OSError, ValueError) as exc:
++            if shape is None or references:
+                 blockers.append(
+                     {
+-                        "code": "invalid_task_directory",
++                        "code": "incomplete_legacy_task_identity",
++                        "ledger_ref": ledger_ref,
++                        "legacy_task_id": legacy_id,
++                        "task_uuid": reservation_uuid,
+                         "path": str(source),
+-                        "message": str(exc),
++                        "classification": (
++                            "partial_missing_record"
++                            if shape is None
++                            else "referenced_missing_record"
++                        ),
++                        "source_tree_sha256": tree_digest,
++                        "references": references[:5],
++                        "reference_count": len(references),
++                        "review_required": True,
++                    }
++                )
++                continue
++            destination = ledger_dir / "tombstones" / f"{reservation_uuid}.toml"
++            if (
++                reservation_uuid in used_uuids
++                or destination.exists()
++                or destination.is_symlink()
++            ):
++                blockers.append(
++                    {
++                        "code": "reservation_conversion_uuid_collision",
++                        "ledger_ref": ledger_ref,
++                        "legacy_task_id": legacy_id,
++                        "task_uuid": reservation_uuid,
+                     }
+                 )
+                 continue
++            target = _tombstone_text(
++                reservation_uuid,
++                legacy_id,
++                _RESERVATION_REASON,
++                _GAP_CREATED_AT,
++            ).encode("utf-8")
++            used_uuids.add(reservation_uuid)
++            reservation_conversions.append(
++                {
++                    "old": (Path("tasks") / legacy_id).as_posix(),
++                    "new": (Path("tombstones") / f"{reservation_uuid}.toml").as_posix(),
++                    "legacy_task_id": legacy_id,
++                    "task_uuid": reservation_uuid,
++                    "source_tree_sha256": tree_digest,
++                    "source_shape": shape,
++                    "target_contents_base64": base64.b64encode(target).decode("ascii"),
++                }
++            )
++            continue
++
++        try:
++            metadata, _body = read_front_matter_document(task_path)
++            if metadata.get("object_type") != "task" or metadata.get("id") != legacy_id:
++                raise ValueError("Task identity does not match its directory.")
++            created_at = _timestamp(metadata.get("created_at"))
++            task_uuid = _deterministic_legacy_task_uuid(
++                project_uuid=context.project_uuid,
++                ledger_ref=ledger_ref,
++                legacy_task_id=legacy_id,
++                created_at=created_at,
++            )
++            tree_digest = _tree_sha256(source)
++        except (OSError, ValueError, TypeError) as exc:
++            blockers.append(
++                {
++                    "code": "invalid_task_record",
++                    "path": str(task_path),
++                    "message": str(exc),
++                }
++            )
++            continue
+         destination = tasks_dir / task_uuid
+         if legacy_id in live_identities or task_uuid in used_uuids:
+             blockers.append(
+@@ -476,7 +592,7 @@ def _plan_task_renames(
+                 "source_tree_sha256": tree_digest,
+             }
+         )
+-    return task_renames, live_identities
++    return task_renames, live_identities, reservation_conversions
+ 
+ 
+ def _plan_tombstone_renames(
+@@ -484,11 +600,12 @@ def _plan_tombstone_renames(
+     ledger_ref: str,
+     ledger_dir: Path,
+     live_identities: dict[str, str],
++    reservation_ids: set[str],
+     used_uuids: set[str],
+     blockers: list[dict[str, Any]],
+ ) -> tuple[list[dict[str, Any]], set[str]]:
+     tombstones_dir = ledger_dir / "tombstones"
+-    existing_ids = set(live_identities)
++    existing_ids = set(live_identities) | reservation_ids
+     if tombstones_dir.is_symlink() or (
+         tombstones_dir.exists() and not tombstones_dir.is_dir()
+     ):
+@@ -626,12 +743,22 @@ def _plan_ledger(
+ ) -> dict[str, Any]:
+     ledger_dir = context.mounts["data"] / ledger_relative
+     blockers.extend(_task_bundle_lock_blockers(ledger_dir, ledger_ref))
+-    task_renames, live_identities = _plan_task_renames(
++    task_renames, live_identities, reservation_conversions = _plan_task_renames(
+         context, ledger_ref, ledger_dir, blockers
+     )
+-    used_uuids = set(live_identities.values())
++    reservation_ids = {item["legacy_task_id"] for item in reservation_conversions}
++    used_uuids = {
++        *live_identities.values(),
++        *(item["task_uuid"] for item in reservation_conversions),
++    }
+     tombstone_renames, existing_ids = _plan_tombstone_renames(
+-        context, ledger_ref, ledger_dir, live_identities, used_uuids, blockers
++        context,
++        ledger_ref,
++        ledger_dir,
++        live_identities,
++        reservation_ids,
++        used_uuids,
++        blockers,
+     )
+     reservations = _plan_gap_reservations(
+         context, ledger_ref, ledger_dir, existing_ids, used_uuids, blockers
+@@ -655,6 +782,7 @@ def _plan_ledger(
+         "task_renames": task_renames,
+         "tombstone_renames": tombstone_renames,
+         "reservation_creates": reservations,
++        "reservation_conversions": reservation_conversions,
+         "relation_updates": relation_updates,
+     }
+ 
+@@ -1140,6 +1268,157 @@ def _apply_tombstone_rename(ledger_dir: Path, item: dict[str, Any]) -> None:
+         )
+ 
+ 
++def _validate_reservation_conversion(ledger_dir: Path, item: dict[str, Any]) -> None:
++    source = _safe_ledger_path(ledger_dir, item.get("old"))
++    destination = _safe_ledger_path(ledger_dir, item.get("new"))
++    target = _decode_base64(
++        item.get("target_contents_base64"), "reservation conversion target"
++    )
++    expected_digest = item.get("source_tree_sha256")
++    expected_shape = item.get("source_shape")
++    if not isinstance(expected_digest, str) or not isinstance(expected_shape, dict):
++        raise ApplyError(
++            "Taskledger reservation conversion evidence is invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    destination_exists = destination.exists() or destination.is_symlink()
++    if destination_exists and (
++        destination.is_symlink()
++        or not destination.is_file()
++        or destination.read_bytes() != target
++    ):
++        raise ApplyError(
++            f"Taskledger reservation tombstone conflicts with {destination}.",
++            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
++        )
++    if source.is_symlink():
++        raise ApplyError(
++            f"Taskledger reservation source is unsafe: {source}.",
++            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
++        )
++    if not source.exists():
++        if destination_exists:
++            return
++        raise ApplyError(
++            f"Taskledger reservation source is missing: {source}.",
++            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
++        )
++    if not source.is_dir():
++        raise ApplyError(
++            f"Taskledger reservation source is not a directory: {source}.",
++            code="TASKLEDGER_LAYOUT5_PATH_CONFLICT",
++        )
++    actual_shape = _empty_reservation_shape(source)
++    if actual_shape is None:
++        raise ApplyError(
++            f"Taskledger reservation source contains unexpected content: {source}.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    expected_directories = expected_shape.get("directories")
++    actual_directories = actual_shape.get("directories")
++    if not isinstance(expected_directories, list) or not all(
++        isinstance(path, str) for path in expected_directories
++    ):
++        raise ApplyError(
++            "Taskledger reservation conversion shape is invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    if not isinstance(actual_directories, list) or not all(
++        isinstance(path, str) for path in actual_directories
++    ):
++        raise ApplyError(
++            f"Taskledger reservation source shape changed: {source}.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    if (
++        set(expected_shape) != {"file_count", "directories"}
++        or expected_shape.get("file_count") != 0
++        or expected_directories != sorted(set(expected_directories))
++        or not set(expected_directories).issubset(_RESERVATION_SCAFFOLD_DIRS)
++        or len(expected_digest) != 64
++        or any(character not in "0123456789abcdef" for character in expected_digest)
++    ):
++        raise ApplyError(
++            "Taskledger reservation conversion shape or digest is invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    if destination_exists:
++        if not set(actual_directories).issubset(expected_directories):
++            raise ApplyError(
++                f"Taskledger reservation source shape changed: {source}.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++            )
++    elif _tree_sha256(source) != expected_digest or actual_shape != expected_shape:
++        raise ApplyError(
++            f"Taskledger reservation source changed after planning: {source}.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++
++
++def _apply_reservation_conversion(
++    context: TaskledgerContext,
++    ledger_dir: Path,
++    item: dict[str, Any],
++    journal: dict[str, Any],
++    ledger_ref: object,
++    index: int,
++) -> None:
++    _validate_reservation_conversion(ledger_dir, item)
++    source = _safe_ledger_path(ledger_dir, item.get("old"))
++    destination = _safe_ledger_path(ledger_dir, item.get("new"))
++    target = _decode_base64(
++        item.get("target_contents_base64"), "reservation conversion target"
++    )
++
++    def record_phase(phase: str) -> None:
++        history = journal.setdefault("operation_history", [])
++        if not isinstance(history, list):
++            raise ApplyError(
++                "Taskledger migration journal operation history is invalid.",
++                code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
++            )
++        history.append(
++            {
++                "ledger_ref": ledger_ref,
++                "kind": "reservation_conversions",
++                "index": index,
++                "phase": phase,
++            }
++        )
++        journal["last_operation"] = {
++            "ledger_ref": ledger_ref,
++            "kind": "reservation_conversions",
++            "index": index,
++            "phase": phase,
++        }
++        _write_journal(context, journal)
++
++    if not destination.exists():
++        destination.parent.mkdir(parents=True, exist_ok=True)
++        atomic_write_text(destination, target.decode("utf-8"))
++        record_phase("tombstone_published")
++    if source.exists():
++        actual_shape = _empty_reservation_shape(source)
++        if actual_shape is None:
++            raise ApplyError(
++                f"Taskledger reservation source changed during cleanup: {source}.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++            )
++        expected_shape = item.get("source_shape")
++        if not isinstance(expected_shape, dict):
++            raise ApplyError(
++                "Taskledger reservation conversion shape is invalid.",
++                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++            )
++        for relative in expected_shape.get("directories", []):
++            child = source / relative
++            if child.exists():
++                child.rmdir()
++                record_phase(f"scaffold_removed:{relative}")
++        source.rmdir()
++        record_phase("source_removed")
++
++
+ def _apply_reservation(ledger_dir: Path, item: dict[str, Any]) -> None:
+     destination = _safe_ledger_path(ledger_dir, item.get("new"))
+     target = _decode_base64(item.get("target_contents_base64"), "reservation target")
+@@ -1220,6 +1499,7 @@ def _apply_plan_operations(
+             ("task_renames", _apply_rename),
+             ("tombstone_renames", _apply_tombstone_rename),
+             ("reservation_creates", _apply_reservation),
++            ("reservation_conversions", None),
+             ("relation_updates", _apply_relation_update),
+         ):
+             entries = ledger.get(key)
+@@ -1235,7 +1515,18 @@ def _apply_plan_operations(
+                         f"{key}[{index}] is invalid.",
+                         code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+                     )
+-                operation(ledger_dir, item)
++                if key == "reservation_conversions":
++                    _apply_reservation_conversion(
++                        context,
++                        ledger_dir,
++                        item,
++                        journal,
++                        ledger.get("ledger_ref"),
++                        index,
++                    )
++                else:
++                    assert operation is not None
++                    operation(ledger_dir, item)
+                 journal["last_operation"] = {
+                     "ledger_ref": ledger.get("ledger_ref"),
+                     "kind": key,
+@@ -1368,6 +1659,13 @@ def _validate_reservations(
+                 )
+ 
+ 
++def _validate_reservation_conversions(
++    ledger_dir: Path, conversions: list[dict[str, Any]]
++) -> None:
++    for item in conversions:
++        _validate_reservation_conversion(ledger_dir, item)
++
++
+ def _validate_relation_updates(
+     ledger_dir: Path, relations: list[dict[str, Any]]
+ ) -> None:
+@@ -1422,10 +1720,12 @@ def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) ->
+         renames = _migration_entries(ledger, "task_renames")
+         tombstones = _migration_entries(ledger, "tombstone_renames")
+         reservations = _migration_entries(ledger, "reservation_creates")
++        conversions = _migration_entries(ledger, "reservation_conversions")
+         relations = _migration_entries(ledger, "relation_updates")
+         _validate_task_renames(ledger_dir, renames, relations)
+         _validate_tombstone_renames(ledger_dir, tombstones)
+         _validate_reservations(ledger_dir, reservations)
++        _validate_reservation_conversions(ledger_dir, conversions)
+         _validate_relation_updates(ledger_dir, relations)
+     _validate_storage_state(context, plan)
+ 
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+index 242ba54..cfc5dec 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+@@ -37,10 +37,15 @@ from .layout6_attribution import (
+     ReviewedLayout6Attributions,
+     ReviewedLayout6TaskIdentityGroup,
+     load_layout6_attribution_map_bytes,
++    load_layout6_incomplete_task_identities_bytes,
+     load_layout6_task_identity_groups_bytes,
+ )
+ from .layout6_branch_layout import Layout6Namespace, discover_layout6_source
+ from .layout6_identity_resolution import Layout6IdentityResolver
++from .layout6_incomplete import (
++    incomplete_identity_candidates,
++    resolve_incomplete_task_identities,
++)
+ from .layout6_mixed_recovery import (
+     _git_conflict_blockers,
+     plan_completed_receipt_recovery,
+@@ -291,6 +296,18 @@ def _migration_sources(
+         namespaces, context.project_uuid, reallocated_task_uuids
+     )
+     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
++    incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
++    reviewed_incomplete_task_identities = (
++        load_layout6_incomplete_task_identities_bytes(
++            content,
++            source_label="embedded reviewed layout-6 attribution map",
++            source_fingerprint=plan.source_fingerprint,
++            incomplete_task_candidates=incomplete_task_candidates,
++            managed_mounts=tuple(context.mounts.values()),
++        )
++        if content is not None
++        else ()
++    )
+     reviewed_task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...] = ()
+     inventory = initial_inventory
+     canonical_task_bundle_paths: dict[UUID, Path] = {}
+@@ -316,6 +333,39 @@ def _migration_sources(
+                 {**reallocated_task_uuids, **identity_reallocations},
+                 uuid_alias_mappings,
+             )
++    inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
++        inventory,
++        incomplete_task_candidates,
++        reviewed_incomplete_task_identities,
++    )
++    stored_plan_data = plan.provider_data.get("migration_plan")
++    stored_source = (
++        stored_plan_data.get("source") if isinstance(stored_plan_data, dict) else None
++    )
++    if not isinstance(stored_source, dict):
++        raise ApplyError(
++            "Taskledger migration source evidence is invalid.",
++            code="LEDGERMIGRATE_INVALID_PLAN",
++        )
++    planned_incomplete_decisions = stored_source.get(
++        "incomplete_task_identity_decisions", []
++    )
++    current_incomplete_decisions = [
++        item.to_dict(include_bytes=True)
++        for item in reviewed_incomplete_task_identities
++        if item.decision is not None
++    ]
++    if planned_incomplete_decisions != current_incomplete_decisions:
++        raise ApplyError(
++            "Reviewed incomplete task identity evidence changed during staging.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    if unresolved_incomplete_identities:
++        raise ApplyError(
++            "Incomplete Taskledger identities remain unresolved during staging.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={"identities": unresolved_incomplete_identities},
++        )
+     introductions = collect_introductions(namespaces)
+     (
+         task_blockers,
+@@ -403,12 +453,19 @@ def _migration_sources(
+             unresolved_events=event_assessment.unresolved_events,
+             unresolved_snapshots=snapshot_assessment.blockers,
+             task_identity_candidates=task_identity_candidates,
++            incomplete_task_candidates=incomplete_task_candidates,
++            managed_mounts=tuple(context.mounts.values()),
+         )
+         if reviewed.task_identity_groups != reviewed_task_identity_groups:
+             raise ApplyError(
+                 "Reviewed task identity decisions changed during staging.",
+                 code="LEDGERMIGRATE_STALE_PLAN",
+             )
++        if reviewed.incomplete_task_identities != reviewed_incomplete_task_identities:
++            raise ApplyError(
++                "Reviewed incomplete task identity decisions changed during staging.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++            )
+         event_assessment = assess_events(
+             namespaces, inventory.resolver, aliases, event_history, reviewed
+         )
+@@ -541,6 +598,21 @@ def _write_task_bundle(
+     blockers: list[dict[str, object]],
+     relationship_rows: dict[tuple[str, str, str], dict[str, object]] | None = None,
+ ) -> None:
++    if task.recovered_task_record is not None:
++        rewritten = rewrite_task_metadata(
++            task.metadata,
++            task=task,
++            aliases=aliases,
++            resolver=resolver,
++            introduction_map=introduction_map,
++            blockers=blockers,
++            path=task.task_path,
++            is_task_record=True,
++        )
++        atomic_write_text(
++            destination / "task.md",
++            render_front_matter_text(rewritten, task.body),
++        )
+     for path in sorted(task.path.rglob("*")):
+         relative = path.relative_to(task.path)
+         target = destination / relative
+@@ -734,6 +806,7 @@ def _write_tombstones(
+ def _write_active_task(
+     selected: object,
+     aliases: dict[UUID, str],
++    live_task_uuids: set[UUID],
+     runtime_stage: Path,
+ ) -> None:
+     if not isinstance(selected, dict):
+@@ -751,7 +824,7 @@ def _write_active_task(
+             "Taskledger active-task decision has an invalid UUID.",
+             code="TASKLEDGER_INVALID_PLAN",
+         ) from exc
+-    if task_uuid not in aliases:
++    if task_uuid not in live_task_uuids or task_uuid not in aliases:
+         raise ApplyError(
+             "Taskledger active-task decision references an unknown task.",
+             code="LEDGERMIGRATE_STALE_PLAN",
+@@ -1362,6 +1435,57 @@ def _verify_layout7_storage_bindings(context: TaskledgerContext) -> list[str]:
+     return errors
+ 
+ 
++def _verify_layout7_active_task(context: TaskledgerContext) -> list[str]:
++    path = context.mounts["runtime"] / "active-task.yaml"
++    if path.is_symlink():
++        return [f"active-task pointer is a symlink: {path}"]
++    if not path.exists():
++        return []
++    try:
++        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
++        if not isinstance(payload, dict):
++            raise TypeError("active-task pointer must be a mapping")
++        if (
++            payload.get("schema_version") != 1
++            or payload.get("object_type") != "active_task"
++            or payload.get("file_version") != "v2"
++        ):
++            raise ValueError("active-task pointer has an invalid schema")
++        task_id = payload.get("task_id")
++        task_uuid_value = payload.get("task_uuid")
++        if not isinstance(task_id, str) or not task_id:
++            raise ValueError("active-task pointer task_id is invalid")
++        task_number = re.fullmatch(r"task-(\d{4,})", task_id)
++        if (
++            task_number is None
++            or int(task_number.group(1)) == 0
++            or task_id != f"task-{int(task_number.group(1)):04d}"
++        ):
++            raise ValueError("active-task pointer task_id is not canonical")
++        if not isinstance(task_uuid_value, str):
++            raise TypeError("active-task pointer task_uuid is invalid")
++        task_uuid = parse_uuid7(task_uuid_value)
++        if str(task_uuid) != task_uuid_value:
++            raise ValueError("active-task pointer task_uuid is not canonical")
++        task_path = context.mounts["data"] / "tasks" / str(task_uuid) / "task.md"
++        if task_path.is_symlink() or not task_path.is_file():
++            raise ValueError(
++                "active-task pointer does not reference a live task record"
++            )
++        metadata, _body = read_front_matter_document(task_path)
++        if (
++            metadata.get("object_type") != "task"
++            or metadata.get("id") != task_id
++            or metadata.get("task_uuid") != str(task_uuid)
++        ):
++            raise ValueError(
++                "active-task pointer identity does not match its live task"
++            )
++    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
++        return [f"invalid active-task pointer {path}: {exc}"]
++    return []
++
++
+ def _verify_layout7(
+     context: TaskledgerContext, expected_plan_id: str | None = None
+ ) -> list[str]:
+@@ -1370,6 +1494,7 @@ def _verify_layout7(
+     errors.extend(_verify_layout7_directories(context))
+     task_errors, tasks_dir = _verify_layout7_tasks(context)
+     errors.extend(task_errors)
++    errors.extend(_verify_layout7_active_task(context))
+     errors.extend(_verify_layout7_indexes(context, tasks_dir))
+     errors.extend(_verify_layout7_events(context))
+     if expected_plan_id is not None:
+@@ -1655,7 +1780,12 @@ def _populate_layout7_stage(
+     _write_events(event_assessment, stage_roots["logs"])
+     _write_snapshots(snapshot_assessment, stage_roots["runtime"])
+     _merge_agent_logs(namespaces, stage_roots["logs"])
+-    _write_active_task(selected_active, aliases, stage_roots["runtime"])
++    _write_active_task(
++        selected_active,
++        aliases,
++        {task.task_uuid for task in inventory.tasks},
++        stage_roots["runtime"],
++    )
+     _write_runtime_controls(source_summary, stage_roots["runtime"])
+     if repo_content is not None:
+         (stage_roots["data"] / "repos.json").write_bytes(repo_content)
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py b/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+index cb1ea1f..6ca79c2 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+@@ -1,7 +1,9 @@
+ from __future__ import annotations
+ 
++import base64
+ import hashlib
+ import json
++import re
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from pathlib import Path, PurePosixPath, PureWindowsPath
+@@ -55,7 +57,7 @@ def _load_yaml_object_bytes(
+     return data
+ 
+ 
+-_SCHEMA_VERSION = 3
++_SCHEMA_VERSION = 4
+ _KIND = "taskledger_layout6_to_layout7_attribution"
+ _TOP_LEVEL_KEYS_V1 = {
+     "schema_version",
+@@ -67,6 +69,7 @@ _TOP_LEVEL_KEYS_V1 = {
+ _TOP_LEVEL_KEYS_V2 = _TOP_LEVEL_KEYS_V1 | {"task_identity_groups"}
+ _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS = _TOP_LEVEL_KEYS_V2 | {"event_groups"}
+ _TOP_LEVEL_KEYS_V3 = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
++_TOP_LEVEL_KEYS_V4 = _TOP_LEVEL_KEYS_V3 | {"incomplete_task_identities"}
+ _EVENT_KEYS = {
+     "source_ledger_ref",
+     "relative_path",
+@@ -191,6 +194,40 @@ class ReviewedLayout6TaskIdentityGroup:
+         }
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class ReviewedLayout6IncompleteTaskIdentity:
++    source_ledger_ref: str
++    task_uuid: UUID
++    legacy_task_id: str
++    source_tree_sha256: str
++    decision: str | None
++    reason: str | None = None
++    task_record_source_path: str | None = None
++    task_record_source_sha256: str | None = None
++    task_record_bytes: bytes | None = None
++    task_record_metadata: dict[str, object] | None = None
++    task_record_body: str | None = None
++
++    def to_dict(self, *, include_bytes: bool = False) -> dict[str, object]:
++        result: dict[str, object] = {
++            "source_ledger_ref": self.source_ledger_ref,
++            "task_uuid": str(self.task_uuid),
++            "legacy_task_id": self.legacy_task_id,
++            "source_tree_sha256": self.source_tree_sha256,
++            "decision": self.decision or "",
++        }
++        if self.reason is not None:
++            result["reason"] = self.reason
++        if self.task_record_source_path is not None:
++            result["task_record_source_path"] = self.task_record_source_path
++            result["task_record_source_sha256"] = self.task_record_source_sha256
++        if include_bytes and self.task_record_bytes is not None:
++            result["task_record_bytes_base64"] = base64.b64encode(
++                self.task_record_bytes
++            ).decode("ascii")
++        return result
++
++
+ @dataclass(frozen=True, slots=True)
+ class ReviewedLayout6Attributions:
+     schema_version: int
+@@ -200,6 +237,7 @@ class ReviewedLayout6Attributions:
+     workspace_snapshots: tuple[ReviewedLayout6SnapshotAttribution, ...]
+     task_identity_groups: tuple[ReviewedLayout6TaskIdentityGroup, ...]
+     event_groups: tuple[ReviewedLayout6EventGroupAttribution, ...] = ()
++    incomplete_task_identities: tuple[ReviewedLayout6IncompleteTaskIdentity, ...] = ()
+ 
+     def summary(self) -> dict[str, object]:
+         return {
+@@ -210,6 +248,9 @@ class ReviewedLayout6Attributions:
+             "snapshot_decision_count": len(self.workspace_snapshots),
+             "task_identity_decision_count": len(self.task_identity_groups),
+             "event_group_decision_count": len(self.event_groups),
++            "incomplete_task_identity_decision_count": sum(
++                item.decision is not None for item in self.incomplete_task_identities
++            ),
+             "events": [item.to_dict() for item in self.events],
+             "workspace_snapshots": [
+                 item.to_dict() for item in self.workspace_snapshots
+@@ -218,6 +259,9 @@ class ReviewedLayout6Attributions:
+                 item.to_dict() for item in self.task_identity_groups
+             ],
+             "event_groups": [item.to_dict() for item in self.event_groups],
++            "incomplete_task_identities": [
++                item.to_dict() for item in self.incomplete_task_identities
++            ],
+         }
+ 
+ 
+@@ -894,7 +938,7 @@ def _load_attribution_payload(
+     if (
+         not isinstance(version, int)
+         or isinstance(version, bool)
+-        or version not in {1, 2, 3}
++        or version not in {1, 2, 3, 4}
+     ):
+         raise layout_attribution_error(
+             "Reviewed layout-6 attribution map schema_version is unsupported."
+@@ -906,8 +950,10 @@ def _load_attribution_payload(
+         expected_keys = _TOP_LEVEL_KEYS_V2
+         if actual_keys == _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS:
+             expected_keys = _TOP_LEVEL_KEYS_V2_WITH_EVENT_GROUPS
+-    else:
++    elif version == 3:
+         expected_keys = _TOP_LEVEL_KEYS_V3
++    else:
++        expected_keys = _TOP_LEVEL_KEYS_V4
+     if set(payload) != expected_keys:
+         raise layout_attribution_error(
+             "Reviewed layout-6 attribution map fields do not match its schema."
+@@ -935,6 +981,229 @@ def _load_attribution_payload(
+     return payload, version
+ 
+ 
++def _parse_reviewed_task_record(
++    contents: bytes, *, expected_task_uuid: UUID, expected_legacy_task_id: str
++) -> tuple[dict[str, object], str]:
++    try:
++        text = contents.decode("utf-8")
++    except UnicodeDecodeError as exc:
++        raise layout_attribution_error("Reviewed task record must be UTF-8.") from exc
++    match = re.match(
++        r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z",
++        text,
++        re.DOTALL,
++    )
++    if match is None:
++        raise layout_attribution_error("Reviewed task record has invalid front matter.")
++    try:
++        metadata = yaml.safe_load(match.group(1))
++    except yaml.YAMLError as exc:
++        raise layout_attribution_error(
++            "Reviewed task record front matter is invalid."
++        ) from exc
++    if not isinstance(metadata, dict):
++        raise layout_attribution_error(
++            "Reviewed task record metadata must be a mapping."
++        )
++    task_id = metadata.get("id")
++    legacy_id = metadata.get("legacy_task_id")
++    if (
++        metadata.get("object_type") != "task"
++        or not isinstance(task_id, str)
++        or (task_id != expected_legacy_task_id and legacy_id != expected_legacy_task_id)
++    ):
++        raise layout_attribution_error(
++            "Reviewed task record identity does not match the incomplete task."
++        )
++    stored_uuid = metadata.get("task_uuid")
++    if stored_uuid is not None:
++        try:
++            parsed_uuid = parse_uuid7(stored_uuid)
++        except (TypeError, ValueError) as exc:
++            raise layout_attribution_error(
++                "Reviewed task record task_uuid is invalid."
++            ) from exc
++        if parsed_uuid != expected_task_uuid or str(parsed_uuid) != stored_uuid:
++            raise layout_attribution_error(
++                "Reviewed task record task_uuid does not match the incomplete task."
++            )
++    return dict(metadata), match.group(2)
++
++
++def _load_incomplete_task_identity_decisions(
++    raw_rows: object,
++    candidates: Sequence[dict[str, object]],
++    *,
++    managed_mounts: Sequence[Path],
++) -> tuple[ReviewedLayout6IncompleteTaskIdentity, ...]:
++    if not isinstance(raw_rows, list):
++        raise layout_attribution_error(
++            "Attribution incomplete_task_identities must be a list."
++        )
++    current = {
++        (row.get("source_ledger_ref"), row.get("task_uuid")): row for row in candidates
++    }
++    seen: set[tuple[str, UUID]] = set()
++    decisions: list[ReviewedLayout6IncompleteTaskIdentity] = []
++    common_keys = {
++        "source_ledger_ref",
++        "task_uuid",
++        "legacy_task_id",
++        "source_tree_sha256",
++        "decision",
++    }
++    for row in raw_rows:
++        if not isinstance(row, dict):
++            raise layout_attribution_error(
++                "Each incomplete task identity decision must be a mapping."
++            )
++        source_ref = _require_source_ref(row.get("source_ledger_ref"))
++        task_uuid = _parse_uuid7(row.get("task_uuid"), "task_uuid")
++        if str(task_uuid) != row.get("task_uuid"):
++            raise layout_attribution_error("Attribution task_uuid must be canonical.")
++        key = (source_ref, task_uuid)
++        if key in seen:
++            raise layout_attribution_error(
++                "Attribution repeats an incomplete task identity decision."
++            )
++        seen.add(key)
++        candidate = current.get((source_ref, str(task_uuid)))
++        if candidate is None:
++            raise layout_attribution_error(
++                "Incomplete task identity decision does not match a current identity."
++            )
++        legacy_task_id = row.get("legacy_task_id")
++        if legacy_task_id != candidate.get("legacy_task_id"):
++            raise layout_attribution_error(
++                "Incomplete task identity legacy alias does not match current evidence."
++            )
++        tree_sha256 = _require_sha256(
++            row.get("source_tree_sha256"), "source_tree_sha256"
++        )
++        if tree_sha256 != candidate.get("source_tree_sha256"):
++            raise layout_attribution_error(
++                "Incomplete task identity source tree digest is stale."
++            )
++        decision = row.get("decision")
++        if decision in (None, ""):
++            if set(row) != common_keys:
++                raise layout_attribution_error(
++                    "An undecided incomplete identity may contain only common fields."
++                )
++            decisions.append(
++                ReviewedLayout6IncompleteTaskIdentity(
++                    source_ref, task_uuid, str(legacy_task_id), tree_sha256, None
++                )
++            )
++            continue
++        if decision == "preserve_nonlive":
++            if set(row) != common_keys | {"reason"}:
++                raise layout_attribution_error(
++                    "preserve_nonlive decision fields do not match attribution schema."
++                )
++            reason = row.get("reason")
++            if not isinstance(reason, str) or not reason.strip():
++                raise layout_attribution_error(
++                    "preserve_nonlive requires a non-empty reviewed reason."
++                )
++            decisions.append(
++                ReviewedLayout6IncompleteTaskIdentity(
++                    source_ref,
++                    task_uuid,
++                    str(legacy_task_id),
++                    tree_sha256,
++                    "preserve_nonlive",
++                    reason=reason,
++                )
++            )
++            continue
++        restore_keys = common_keys | {
++            "task_record_source_path",
++            "task_record_source_sha256",
++        }
++        if decision != "restore_live" or set(row) != restore_keys:
++            raise layout_attribution_error(
++                "Incomplete task identity decision is "
++                "unsupported or has invalid fields."
++            )
++        raw_path = row.get("task_record_source_path")
++        if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
++            raise layout_attribution_error(
++                "Reviewed task record source path must be absolute."
++            )
++        path = Path(raw_path).expanduser()
++        if path.is_symlink() or not path.is_file():
++            raise layout_attribution_error(
++                "Reviewed task record source must be a regular non-symlink file."
++            )
++        resolved = path.resolve(strict=True)
++        if any(
++            resolved == mount.resolve(strict=False)
++            or resolved.is_relative_to(mount.resolve(strict=False))
++            for mount in managed_mounts
++        ):
++            raise layout_attribution_error(
++                "Reviewed task record source must be outside managed Taskledger mounts."
++            )
++        try:
++            record_bytes = path.read_bytes()
++        except OSError as exc:
++            raise layout_attribution_error(
++                "Reviewed task record source cannot be read."
++            ) from exc
++        record_sha256 = _require_sha256(
++            row.get("task_record_source_sha256"), "task_record_source_sha256"
++        )
++        if hashlib.sha256(record_bytes).hexdigest() != record_sha256:
++            raise layout_attribution_error(
++                "Reviewed task record source digest is stale."
++            )
++        metadata, body = _parse_reviewed_task_record(
++            record_bytes,
++            expected_task_uuid=task_uuid,
++            expected_legacy_task_id=str(legacy_task_id),
++        )
++        decisions.append(
++            ReviewedLayout6IncompleteTaskIdentity(
++                source_ref,
++                task_uuid,
++                str(legacy_task_id),
++                tree_sha256,
++                "restore_live",
++                task_record_source_path=str(resolved),
++                task_record_source_sha256=record_sha256,
++                task_record_bytes=record_bytes,
++                task_record_metadata=metadata,
++                task_record_body=body,
++            )
++        )
++    return tuple(
++        sorted(decisions, key=lambda item: (item.source_ledger_ref, item.task_uuid.int))
++    )
++
++
++def load_layout6_incomplete_task_identities_bytes(
++    contents: bytes,
++    *,
++    source_label: str,
++    source_fingerprint: str,
++    incomplete_task_candidates: Sequence[dict[str, object]],
++    managed_mounts: Sequence[Path],
++) -> tuple[ReviewedLayout6IncompleteTaskIdentity, ...]:
++    payload, version = _load_attribution_payload(
++        contents,
++        source_label=source_label,
++        source_fingerprint=source_fingerprint,
++    )
++    if version != 4:
++        return ()
++    return _load_incomplete_task_identity_decisions(
++        payload.get("incomplete_task_identities"),
++        incomplete_task_candidates,
++        managed_mounts=managed_mounts,
++    )
++
++
+ def load_layout6_task_identity_groups_bytes(
+     contents: bytes,
+     *,
+@@ -994,6 +1263,8 @@ def load_layout6_attribution_map_bytes(
+     unresolved_events: Sequence[dict[str, object]],
+     unresolved_snapshots: Sequence[dict[str, object]],
+     task_identity_candidates: Sequence[dict[str, object]] = (),
++    incomplete_task_candidates: Sequence[dict[str, object]] = (),
++    managed_mounts: Sequence[Path] = (),
+ ) -> ReviewedLayout6Attributions:
+     payload, version = _load_attribution_payload(
+         contents,
+@@ -1030,9 +1301,18 @@ def load_layout6_attribution_map_bytes(
+             task_identity_candidates,
+             schema_version=version,
+         )
+-        if version in {2, 3}
++        if version in {2, 3, 4}
+         else []
+     )
++    incomplete_task_identities = (
++        _load_incomplete_task_identity_decisions(
++            payload.get("incomplete_task_identities"),
++            incomplete_task_candidates,
++            managed_mounts=managed_mounts,
++        )
++        if version == 4
++        else ()
++    )
+     return ReviewedLayout6Attributions(
+         schema_version=version,
+         source_fingerprint=source_fingerprint,
+@@ -1060,6 +1340,7 @@ def load_layout6_attribution_map_bytes(
+         ),
+         task_identity_groups=tuple(task_identity_groups),
+         event_groups=tuple(event_groups),
++        incomplete_task_identities=tuple(incomplete_task_identities),
+     )
+ 
+ 
+@@ -1167,11 +1448,17 @@ def _render_event_groups(
+     return lines
+ 
+ 
++def _has_incomplete_identity_references(row: dict[str, object]) -> bool:
++    references = row.get("reference_summary")
++    return isinstance(references, dict) and any(references.values())
++
++
+ def render_layout6_attribution_template(
+     source_fingerprint: str,
+     unresolved_events: Sequence[dict[str, object]],
+     unresolved_snapshots: Sequence[dict[str, object]],
+     task_identity_candidates: Sequence[dict[str, object]] = (),
++    incomplete_task_candidates: Sequence[dict[str, object]] = (),
+ ) -> str:
+     if not _is_source_fingerprint(source_fingerprint):
+         raise layout_attribution_error("Source fingerprint is invalid.")
+@@ -1282,6 +1569,65 @@ def render_layout6_attribution_template(
+                     f"{_comment(candidate.get('claim_strengths'))}; source_paths: "
+                     f"{_comment(candidate.get('source_paths'))}"
+                 )
++    lines.append("incomplete_task_identities:")
++    incomplete = sorted(
++        (
++            row
++            for row in incomplete_task_candidates
++            if row.get("identity_state") != "reserved"
++            or row.get("classification") != "proven_unused_reservation"
++            or _has_incomplete_identity_references(row)
++        ),
++        key=lambda row: (
++            _comment(row.get("source_ledger_ref")),
++            _comment(row.get("task_uuid")),
++        ),
++    )
++    if not incomplete:
++        lines.append("  []")
++    for row in incomplete:
++        references = row.get("reference_summary", {})
++        reference_counts = references if isinstance(references, dict) else {}
++        reference_examples = row.get("reference_examples", {})
++        examples = reference_examples if isinstance(reference_examples, dict) else {}
++        lines.extend(
++            [
++                "  - source_ledger_ref: "
++                + _yaml_string(row.get("source_ledger_ref", "")),
++                f"    task_uuid: {_yaml_string(row.get('task_uuid', ''))}",
++                f"    legacy_task_id: {_yaml_string(row.get('legacy_task_id', ''))}",
++                "    source_tree_sha256: "
++                + _yaml_string(row.get("source_tree_sha256", "")),
++                '    decision: ""',
++                f"    # source_path: {_comment(row.get('path'))}",
++                f"    # classification: {_comment(row.get('classification'))}",
++                f"    # source_shape: {_comment(row.get('source_shape'))}",
++                "    # reference_evidence_sha256: "
++                + _comment(row.get("reference_evidence_sha256")),
++                "    # active_task_count: "
++                + _comment(reference_counts.get("active_task_count", 0)),
++                "    # event_count: "
++                + _comment(reference_counts.get("event_count", 0)),
++                "    # workspace_snapshot_count: "
++                + _comment(reference_counts.get("workspace_snapshot_count", 0)),
++                "    # relationship_count: "
++                + _comment(reference_counts.get("relationship_count", 0)),
++                "    # release_count: "
++                + _comment(reference_counts.get("release_count", 0)),
++                "    # active_task_references: "
++                + _comment(examples.get("active_task", [])),
++                "    # event_references: " + _comment(examples.get("events", [])),
++                "    # workspace_snapshot_references: "
++                + _comment(examples.get("workspace_snapshots", [])),
++                "    # relationship_references: "
++                + _comment(examples.get("relationships", [])),
++                "    # release_references: " + _comment(examples.get("releases", [])),
++                "    # allowed decisions: restore_live, preserve_nonlive",
++                "    # restore_live requires "
++                + "task_record_source_path and task_record_source_sha256",
++                "    # preserve_nonlive requires a reviewed reason",
++            ]
++        )
+     return "\n".join(lines) + "\n"
+ 
+ 
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_incomplete.py b/ledgermigrate/tools/taskledger/migrations/layout6_incomplete.py
+new file mode 100644
+index 0000000..231e6c9
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_incomplete.py
+@@ -0,0 +1,427 @@
++from __future__ import annotations
++
++import hashlib
++from collections.abc import Sequence
++from dataclasses import replace
++from pathlib import Path
++from typing import Any
++
++import yaml
++from ledgercore.frontmatter import read_front_matter_document
++
++from ....errors import PlanError
++from .layout6_attribution import ReviewedLayout6IncompleteTaskIdentity
++from .layout6_identity_resolution import AliasClaim, Layout6IdentityResolver
++from .layout6_primary import (
++    Layout6IdentitySource,
++    Layout6PrimaryInventory,
++    Layout6TaskSource,
++    _json_hash,
++    _validate_task_record,
++)
++
++_ALLOWED_EMPTY_SCAFFOLD_DIRS = {
++    "audit",
++    "handoffs",
++    "questions",
++    "requirements",
++    "reviews",
++}
++
++
++def incomplete_identity_candidates(
++    inventory: Layout6PrimaryInventory,
++) -> list[dict[str, object]]:
++    candidates: list[dict[str, object]] = []
++    for identity in inventory.identities:
++        if identity.state not in {"incomplete", "reserved"}:
++            continue
++        digest = hashlib.sha256()
++        directories: list[str] = []
++        file_count = 0
++        unexpected_entries: list[str] = []
++        for path in (identity.path, *sorted(identity.path.rglob("*"))):
++            if path.is_symlink():
++                raise PlanError(
++                    f"Incomplete task bundle contains a symlink: {path}.",
++                    code="TASKLEDGER_LAYOUT7_SOURCE_UNSAFE",
++                )
++            relative = (
++                "."
++                if path == identity.path
++                else path.relative_to(identity.path).as_posix()
++            )
++            digest.update(relative.encode("utf-8"))
++            digest.update(b"\0")
++            if path.is_dir():
++                digest.update(b"DIR\0")
++                if path != identity.path:
++                    directories.append(relative)
++                    if (
++                        len(Path(relative).parts) != 1
++                        or path.name not in _ALLOWED_EMPTY_SCAFFOLD_DIRS
++                    ):
++                        unexpected_entries.append(relative)
++            elif path.is_file():
++                digest.update(b"FILE\0")
++                digest.update(path.read_bytes())
++                file_count += 1
++            else:
++                raise PlanError(
++                    f"Incomplete task bundle contains an unsupported entry: {path}.",
++                    code="TASKLEDGER_LAYOUT7_SOURCE_UNSAFE",
++                )
++        legacy_task_id = inventory.project_aliases.get(identity.task_uuid)
++        candidates.append(
++            {
++                "source_ledger_ref": identity.namespace.ref,
++                "task_uuid": str(identity.task_uuid),
++                "legacy_task_id": legacy_task_id,
++                "path": str(identity.path),
++                "source_tree_sha256": digest.hexdigest(),
++                "source_shape": {
++                    "file_count": file_count,
++                    "directories": sorted(directories),
++                    "unexpected_entries": sorted(unexpected_entries),
++                },
++                "identity_state": identity.state,
++                "classification": (
++                    "partial_missing_record"
++                    if file_count or unexpected_entries
++                    else "proven_unused_reservation"
++                    if identity.state == "reserved"
++                    else "ambiguous_missing_record"
++                ),
++            }
++        )
++    return candidates
++
++
++def resolve_incomplete_task_identities(
++    inventory: Layout6PrimaryInventory,
++    candidates: Sequence[dict[str, object]],
++    decisions: Sequence[ReviewedLayout6IncompleteTaskIdentity],
++) -> tuple[Layout6PrimaryInventory, list[dict[str, object]]]:
++    candidate_by_key = {
++        (row.get("source_ledger_ref"), row.get("task_uuid")): row for row in candidates
++    }
++    decision_by_key = {
++        (item.source_ledger_ref, str(item.task_uuid)): item for item in decisions
++    }
++    identities: list[Layout6IdentitySource] = []
++    recovered_tasks: list[Layout6TaskSource] = []
++    unresolved: list[dict[str, object]] = []
++    reviewed_claims: list[AliasClaim] = []
++    for identity in inventory.identities:
++        key = (identity.namespace.ref, str(identity.task_uuid))
++        if (
++            identity.state not in {"incomplete", "reserved"}
++            or key not in candidate_by_key
++        ):
++            identities.append(identity)
++            continue
++        evidence = candidate_by_key[key]
++        decision = decision_by_key.get(key)
++        if decision is None or decision.decision is None:
++            if identity.state == "incomplete":
++                unresolved.append(evidence)
++            identities.append(identity)
++            continue
++        if decision.source_tree_sha256 != evidence.get("source_tree_sha256"):
++            raise PlanError(
++                "Incomplete task identity source tree changed after review.",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            )
++        reviewed_claims.append(
++            AliasClaim(
++                identity.namespace.ref,
++                decision.legacy_task_id,
++                identity.task_uuid,
++                "authoritative_legacy",
++                identity.path,
++            )
++        )
++        if decision.decision == "preserve_nonlive":
++            identities.append(
++                replace(
++                    identity,
++                    state="tombstone",
++                    legacy_task_id=decision.legacy_task_id,
++                    tombstone={
++                        "reason": decision.reason,
++                        "created_at": "2000-01-01T00:00:00+00:00",
++                    },
++                )
++            )
++            continue
++        if decision.decision != "restore_live":
++            raise PlanError(
++                "Incomplete task identity decision is unsupported.",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            )
++        metadata = decision.task_record_metadata
++        body = decision.task_record_body
++        record_bytes = decision.task_record_bytes
++        if metadata is None or body is None or record_bytes is None:
++            raise PlanError(
++                "Reviewed task record bytes are missing from the attribution decision.",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            )
++        try:
++            task_id, legacy_task_id = _validate_task_record(
++                metadata, identity.task_uuid
++            )
++        except (TypeError, ValueError) as exc:
++            raise PlanError(
++                f"Reviewed task record is invalid: {exc}",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            ) from exc
++        if (
++            task_id != decision.legacy_task_id
++            and legacy_task_id != decision.legacy_task_id
++        ):
++            raise PlanError(
++                "Reviewed task record does not match the reviewed legacy alias.",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            )
++        if task_id != decision.legacy_task_id:
++            reviewed_claims.append(
++                AliasClaim(
++                    identity.namespace.ref,
++                    task_id,
++                    identity.task_uuid,
++                    "display_alias",
++                    identity.path,
++                )
++            )
++        identities.append(
++            replace(identity, state="live", legacy_task_id=decision.legacy_task_id)
++        )
++        recovered_tasks.append(
++            Layout6TaskSource(
++                identity.namespace,
++                identity.task_uuid,
++                task_id,
++                identity.path,
++                identity.path / "task.md",
++                metadata,
++                body,
++                decision.legacy_task_id,
++                record_bytes,
++            )
++        )
++    resolver = Layout6IdentityResolver(
++        (*inventory.resolver.claims, *reviewed_claims),
++        inventory.resolver.uuid_alias_mappings,
++    )
++    blockers = list(inventory.blockers)
++    blockers.extend(
++        {"code": "authoritative_identity_collision", **collision}
++        for collision in resolver.collisions()
++        if collision["blocking"]
++    )
++    return (
++        replace(
++            inventory,
++            identities=tuple(identities),
++            tasks=(*inventory.tasks, *recovered_tasks),
++            resolver=resolver,
++            blockers=tuple(blockers),
++        ),
++        unresolved,
++    )
++
++
++_ReferenceEvidence = dict[tuple[object, object], dict[str, list[dict[str, object]]]]
++_REFERENCE_KINDS = (
++    "active_task",
++    "events",
++    "workspace_snapshots",
++    "relationships",
++    "releases",
++)
++
++
++def _reference_evidence(candidates: Sequence[dict[str, object]]) -> _ReferenceEvidence:
++    return {
++        (candidate.get("source_ledger_ref"), candidate.get("task_uuid")): {
++            name: [] for name in _REFERENCE_KINDS
++        }
++        for candidate in candidates
++    }
++
++
++def _add_active_task_references(
++    evidence: _ReferenceEvidence,
++    candidates: Sequence[dict[str, object]],
++    active_task_candidates: Sequence[dict[str, object]],
++) -> None:
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        for row in active_task_candidates:
++            if row.get("task_uuid") == key[1]:
++                evidence[key]["active_task"].append(
++                    {
++                        "source_ledger_ref": row.get("source_ledger_ref"),
++                        "path": row.get("path"),
++                        "task_id": row.get("task_id"),
++                    }
++                )
++
++
++def _add_event_references(
++    evidence: _ReferenceEvidence,
++    candidates: Sequence[dict[str, object]],
++    event_assessment: Any,
++) -> None:
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        for resolved in getattr(event_assessment, "resolved_events", ()):
++            if str(getattr(resolved, "task_uuid", None)) != key[1]:
++                continue
++            source = getattr(resolved, "source", None)
++            if source is None:
++                continue
++            event = getattr(source, "event", None)
++            evidence[key]["events"].append(
++                {
++                    "source_ledger_ref": getattr(source, "source_ledger_ref", None),
++                    "path": getattr(source, "relative_path", None),
++                    "line_number": getattr(source, "line_number", None),
++                    "event_id": getattr(event, "event_id", None),
++                }
++            )
++
++
++def _add_snapshot_references(
++    evidence: _ReferenceEvidence,
++    candidates: Sequence[dict[str, object]],
++    snapshot_assessment: Any,
++) -> None:
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        for resolved in getattr(snapshot_assessment, "resolved_snapshots", ()):
++            if str(getattr(resolved, "task_uuid", None)) != key[1]:
++                continue
++            source = getattr(resolved, "source", None)
++            if source is None:
++                continue
++            evidence[key]["workspace_snapshots"].append(
++                {
++                    "source_ledger_ref": getattr(source, "source_ledger_ref", None),
++                    "path": getattr(source, "relative_path", None),
++                    "source_sha256": getattr(source, "source_sha256", None),
++                }
++            )
++
++
++def _add_relationship_references(
++    evidence: _ReferenceEvidence,
++    candidates: Sequence[dict[str, object]],
++    inventory: Layout6PrimaryInventory,
++) -> None:
++    relation_fields = (
++        "parent_task_id",
++        "boundary_task_id",
++        "required_task_id",
++        "previous_task_id",
++        "related_task_id",
++    )
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        for task in inventory.tasks:
++            if task.path.is_symlink() or not task.path.is_dir():
++                continue
++            for path in sorted(task.path.rglob("*.md")):
++                if path.is_symlink() or not path.is_file():
++                    continue
++                try:
++                    metadata, _body = read_front_matter_document(path)
++                except (OSError, ValueError, TypeError, UnicodeError, yaml.YAMLError):
++                    continue
++                for field in relation_fields:
++                    uuid_field = field.removesuffix("_id") + "_uuid"
++                    target_id = metadata.get(field)
++                    target_uuid = metadata.get(uuid_field)
++                    alias_match = task.namespace.ref == key[
++                        0
++                    ] and target_id == candidate.get("legacy_task_id")
++                    if not alias_match and target_uuid != key[1]:
++                        continue
++                    evidence[key]["relationships"].append(
++                        {
++                            "source_ledger_ref": task.namespace.ref,
++                            "path": str(path),
++                            "field": field,
++                            "task_id": target_id,
++                            "task_uuid": target_uuid,
++                        }
++                    )
++
++
++def _add_release_references(
++    evidence: _ReferenceEvidence,
++    candidates: Sequence[dict[str, object]],
++    releases: Any,
++) -> None:
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        for release in getattr(releases, "summaries", ()):
++            if release.get("boundary_task_uuid") == key[1]:
++                evidence[key]["releases"].append(
++                    {
++                        "source_ledger_ref": release.get("source_ledger_ref"),
++                        "path": release.get("path"),
++                        "version": release.get("version"),
++                    }
++                )
++
++
++def incomplete_identity_reference_summary(
++    candidates: Sequence[dict[str, object]],
++    *,
++    active_task_candidates: Sequence[dict[str, object]],
++    event_assessment: Any,
++    snapshot_assessment: Any,
++    inventory: Layout6PrimaryInventory,
++    releases: Any,
++) -> list[dict[str, object]]:
++    evidence = _reference_evidence(candidates)
++    _add_active_task_references(evidence, candidates, active_task_candidates)
++    _add_event_references(evidence, candidates, event_assessment)
++    _add_snapshot_references(evidence, candidates, snapshot_assessment)
++    _add_relationship_references(evidence, candidates, inventory)
++    _add_release_references(evidence, candidates, releases)
++    rows: list[dict[str, object]] = []
++
++    for candidate in candidates:
++        key = (candidate.get("source_ledger_ref"), candidate.get("task_uuid"))
++        references = evidence[key]
++        reference_summary = {
++            "active_task_count": len(references["active_task"]),
++            "event_count": len(references["events"]),
++            "workspace_snapshot_count": len(references["workspace_snapshots"]),
++            "relationship_count": len(references["relationships"]),
++            "release_count": len(references["releases"]),
++        }
++        has_references = any(reference_summary.values())
++        source_shape = candidate.get("source_shape")
++        shape = source_shape if isinstance(source_shape, dict) else {}
++        classification = candidate.get("classification")
++        if has_references:
++            classification = "referenced_missing_record"
++        elif shape.get("file_count") or shape.get("unexpected_entries"):
++            classification = "partial_missing_record"
++        elif classification != "partial_missing_record":
++            classification = "proven_unused_reservation"
++        examples = {name: items[:5] for name, items in references.items()}
++        rows.append(
++            {
++                **candidate,
++                "classification": classification,
++                "reference_summary": reference_summary,
++                "reference_evidence_sha256": _json_hash(references),
++                "reference_examples": examples,
++            }
++        )
++    return rows
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+index 4bb8f13..37b759b 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+@@ -29,7 +29,9 @@ from ....models import ProviderPlanResult
+ from ..context import TaskledgerContext
+ from .layout6_attribution import (
+     ReviewedLayout6Attributions,
++    ReviewedLayout6IncompleteTaskIdentity,
+     load_layout6_attribution_map_bytes,
++    load_layout6_incomplete_task_identities_bytes,
+     load_layout6_task_identity_groups_bytes,
+     render_layout6_attribution_template,
+     write_layout6_attribution_template,
+@@ -40,6 +42,11 @@ from .layout6_identity_resolution import (
+     Layout6IdentityResolver,
+     reference_blocker,
+ )
++from .layout6_incomplete import (
++    incomplete_identity_candidates,
++    incomplete_identity_reference_summary,
++    resolve_incomplete_task_identities,
++)
+ from .layout6_mixed_recovery import plan_completed_receipt_recovery
+ from .layout6_mount_topology import (
+     PhysicalMountGroup,
+@@ -634,8 +641,10 @@ def _select_active_task(
+     candidates: list[dict[str, object]],
+     blockers: list[dict[str, object]],
+     aliases: dict[UUID, str],
++    live_task_uuids: set[UUID],
+     override: str | None,
+ ) -> dict[str, object] | None:
++    selected: dict[str, object] | None = None
+     if override == "clear":
+         return None
+     if override is not None:
+@@ -649,6 +658,16 @@ def _select_active_task(
+                 {"code": "unknown_active_task_override", "task_uuid": override}
+             )
+             return None
++        if task_uuid not in live_task_uuids:
++            blockers.append(
++                {
++                    "code": "active_task_targets_nonlive_identity",
++                    "task_uuid": str(task_uuid),
++                    "task_id": aliases[task_uuid],
++                    "required_input": "active_task=clear or active_task=<live UUID>",
++                }
++            )
++            return None
+         return {
+             "task_uuid": str(task_uuid),
+             "task_id": aliases[task_uuid],
+@@ -657,17 +676,34 @@ def _select_active_task(
+ 
+     selected_candidates = [item for item in candidates if item["selected"] is True]
+     if selected_candidates:
+-        return {**selected_candidates[0], "selected_by": "selected_ledger_ref"}
+-    if len(candidates) == 1:
+-        return {**candidates[0], "selected_by": "sole_candidate"}
+-    if len(candidates) > 1:
+-        blockers.append(
+-            {
+-                "code": "ambiguous_active_task",
+-                "candidates": candidates,
+-            }
+-        )
+-    return None
++        selected = {**selected_candidates[0], "selected_by": "selected_ledger_ref"}
++    elif len(candidates) == 1:
++        selected = {**candidates[0], "selected_by": "sole_candidate"}
++    elif len(candidates) > 1:
++        blockers.append({"code": "ambiguous_active_task", "candidates": candidates})
++    if selected is not None:
++        task_uuid_value = selected.get("task_uuid")
++        if isinstance(task_uuid_value, str):
++            selected_task_uuid: UUID | None
++            try:
++                selected_task_uuid = parse_uuid7(task_uuid_value)
++            except ValueError:
++                selected_task_uuid = None
++            if (
++                selected_task_uuid is not None
++                and selected_task_uuid not in live_task_uuids
++            ):
++                blockers.append(
++                    {
++                        "code": "active_task_targets_nonlive_identity",
++                        "task_uuid": task_uuid_value,
++                        "task_id": selected.get("task_id"),
++                        "path": selected.get("path"),
++                        "required_input": "active_task=clear or "
++                        + "active_task=<live UUID>",
++                    }
++                )
++    return selected
+ 
+ 
+ def _read_layout6_lock_status(path: Path, now: datetime) -> str:
+@@ -1376,9 +1412,22 @@ def build_layout6_provider_plan(
+         namespaces, context.project_uuid, reallocated_task_uuids
+     )
+     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
++    incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
++    reviewed_incomplete_task_identities: tuple[
++        ReviewedLayout6IncompleteTaskIdentity, ...
++    ] = ()
+     inventory = initial_inventory
+     canonical_task_bundle_paths: dict[UUID, Path] = {}
+     if attribution_map_content is not None:
++        reviewed_incomplete_task_identities = (
++            load_layout6_incomplete_task_identities_bytes(
++                attribution_map_content,
++                source_label="embedded reviewed layout-6 attribution map",
++                source_fingerprint=source_fingerprint,
++                incomplete_task_candidates=incomplete_task_candidates,
++                managed_mounts=tuple(context.mounts.values()),
++            )
++        )
+         reviewed_task_identity_groups = load_layout6_task_identity_groups_bytes(
+             attribution_map_content,
+             source_label="embedded reviewed layout-6 attribution map",
+@@ -1400,17 +1449,12 @@ def build_layout6_provider_plan(
+                 {**reallocated_task_uuids, **identity_reallocations},
+                 uuid_alias_mappings,
+             )
+-    blockers.extend(inventory.blockers)
+-    blockers.extend(
+-        {
+-            "code": "incomplete_task_bundle",
+-            "source_ledger_ref": item.namespace.ref,
+-            "path": str(item.path),
+-            "task_uuid": str(item.task_uuid),
+-        }
+-        for item in inventory.identities
+-        if item.state == "incomplete"
++    inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
++        inventory,
++        incomplete_task_candidates,
++        reviewed_incomplete_task_identities,
+     )
++    blockers.extend(inventory.blockers)
+     introductions = collect_introductions(namespaces)
+     blockers.extend(introductions.blockers)
+     (
+@@ -1497,7 +1541,11 @@ def build_layout6_provider_plan(
+     )
+     blockers.extend(active_blockers)
+     selected_active = _select_active_task(
+-        candidates, blockers, inventory.project_aliases, active_task
++        candidates,
++        blockers,
++        inventory.project_aliases,
++        {task.task_uuid for task in inventory.tasks},
++        active_task,
+     )
+     if selected_active is not None and reviewed_active_pointer_resolution:
+         preferred = next(
+@@ -1541,7 +1589,17 @@ def build_layout6_provider_plan(
+             unresolved_events=event_assessment.unresolved_events,
+             unresolved_snapshots=snapshot_assessment.blockers,
+             task_identity_candidates=task_identity_candidates,
++            incomplete_task_candidates=incomplete_task_candidates,
++            managed_mounts=tuple(context.mounts.values()),
+         )
++        if (
++            attribution_data.incomplete_task_identities
++            != reviewed_incomplete_task_identities
++        ):
++            raise PlanError(
++                "Reviewed incomplete task identity decisions changed during planning.",
++                code="TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++            )
+         secondary = _inspect_secondary_state(
+             namespaces,
+             inventory.tasks,
+@@ -1562,6 +1620,61 @@ def build_layout6_provider_plan(
+             event_assessment,
+             snapshot_assessment,
+         ) = secondary
++    incomplete_identity_evidence = incomplete_identity_reference_summary(
++        incomplete_task_candidates,
++        active_task_candidates=candidates,
++        event_assessment=event_assessment,
++        snapshot_assessment=snapshot_assessment,
++        inventory=inventory,
++        releases=releases,
++    )
++    unresolved_keys = {
++        (row.get("source_ledger_ref"), row.get("task_uuid"))
++        for row in unresolved_incomplete_identities
++    }
++    reviewed_incomplete_keys = {
++        (item.source_ledger_ref, str(item.task_uuid))
++        for item in reviewed_incomplete_task_identities
++        if item.decision is not None
++    }
++    for row in incomplete_identity_evidence:
++        key = (row.get("source_ledger_ref"), row.get("task_uuid"))
++        is_referenced_reserved = (
++            row.get("identity_state") == "reserved"
++            and row.get("classification") == "referenced_missing_record"
++            and key not in reviewed_incomplete_keys
++        )
++        if key not in unresolved_keys and not is_referenced_reserved:
++            continue
++        reference_summary = row.get("reference_summary", {})
++        reference_summary = (
++            reference_summary if isinstance(reference_summary, dict) else {}
++        )
++        blockers.append(
++            {
++                "code": "incomplete_task_bundle",
++                "source_ledger_ref": row.get("source_ledger_ref"),
++                "path": row.get("path"),
++                "task_uuid": row.get("task_uuid"),
++                "legacy_task_id": row.get("legacy_task_id"),
++                "classification": row.get("classification"),
++                "source_tree_sha256": row.get("source_tree_sha256"),
++                "reference_evidence_sha256": row.get("reference_evidence_sha256"),
++                "source_shape": row.get("source_shape"),
++                "reference_summary": reference_summary,
++                "reference_examples": row.get("reference_examples"),
++                "required_decisions": ["restore_live", "preserve_nonlive"],
++                "active_task_resolution_required": bool(
++                    reference_summary.get("active_task_count", 0)
++                ),
++                "required_input": (
++                    "review incomplete identity; if preserving a selected active "
++                    "identity, also set active_task=clear or rebind to a live UUID"
++                ),
++                "review_required": True,
++                "remediation_kind": "incomplete_task_identity",
++            }
++        )
+     blockers.extend(secondary_blockers)
+ 
+     control_choices, control_warnings, control_blockers = runtime_control_choices(
+@@ -1605,6 +1718,20 @@ def build_layout6_provider_plan(
+         control_choices=control_choices,
+         control_warnings=control_warnings,
+     )
++    source_summary["incomplete_task_identity_evidence"] = incomplete_identity_evidence
++    source_summary["incomplete_task_identity_decisions"] = [
++        item.to_dict(include_bytes=True)
++        for item in reviewed_incomplete_task_identities
++        if item.decision is not None
++    ]
++    source_summary["incomplete_task_identity_review_required"] = bool(
++        unresolved_incomplete_identities
++    )
++    if incomplete_identity_evidence:
++        source_summary["incomplete_task_identity_template_command"] = (
++            "ledgermigrate attribution-template --tool taskledger "
++            "--project PROJECT --output PATH"
++        )
+     source_summary["completed_receipt_relationship_backfills"] = (
+         completed_receipt_relationships
+     )
+@@ -1744,6 +1871,9 @@ def write_layout6_attribution_template_for_context(
+     unresolved_events = source_data.get("unresolved_events", [])
+     unresolved_snapshots = source_data.get("unresolved_workspace_snapshots", [])
+     task_identity_candidates = source_data.get("reviewable_task_identity_groups", [])
++    incomplete_task_candidates = source_data.get(
++        "incomplete_task_identity_evidence", []
++    )
+     output_path = output.expanduser().resolve(strict=False)
+     if not isinstance(source_fingerprint, str):
+         raise PlanError("Taskledger source fingerprint is missing.")
+@@ -1751,6 +1881,7 @@ def write_layout6_attribution_template_for_context(
+         not isinstance(unresolved_events, list)
+         or not isinstance(unresolved_snapshots, list)
+         or not isinstance(task_identity_candidates, list)
++        or not isinstance(incomplete_task_candidates, list)
+     ):
+         raise PlanError("Taskledger attribution evidence is invalid.")
+     raw_output = output.expanduser()
+@@ -1773,6 +1904,7 @@ def write_layout6_attribution_template_for_context(
+         unresolved_events,
+         unresolved_snapshots,
+         task_identity_candidates,
++        incomplete_task_candidates,
+     )
+     write_layout6_attribution_template(output_path, template)
+     return {
+@@ -1788,5 +1920,6 @@ def write_layout6_attribution_template_for_context(
+             for row in unresolved_snapshots
+             if isinstance(row, dict)
+         ),
++        "incomplete_task_identity_count": len(incomplete_task_candidates),
+         "task_identity_group_count": len(task_identity_candidates),
+     }
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+index 983d5fa..79143f2 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+@@ -60,6 +60,7 @@ class Layout6TaskSource:
+     metadata: dict[str, object]
+     body: str
+     legacy_task_id: str | None
++    recovered_task_record: bytes | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -811,6 +812,18 @@ def task_bundle_fingerprint(
+             files[relative] = _json_hash({"metadata": rewritten, "body": body})
+         else:
+             files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
++    if task.recovered_task_record is not None:
++        rewritten = rewrite_task_metadata(
++            task.metadata,
++            task=task,
++            aliases=aliases,
++            resolver=resolver,
++            introduction_map=introduction_map,
++            blockers=blockers,
++            path=task.task_path,
++            is_task_record=True,
++        )
++        files["task.md"] = _json_hash({"metadata": rewritten, "body": task.body})
+     return files, blockers
+ 
+ 
+@@ -822,6 +835,8 @@ def _raw_task_bundle_fingerprints(task: Layout6TaskSource) -> dict[str, str]:
+             fingerprints[relative] = "symlink"
+         elif path.is_file():
+             fingerprints[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
++    if task.recovered_task_record is not None:
++        fingerprints["task.md"] = hashlib.sha256(task.recovered_task_record).hexdigest()
+     return fingerprints
+ 
+ 
+diff --git a/ledgermigrate/tools/taskledger/provider.py b/ledgermigrate/tools/taskledger/provider.py
+index c2b3ef4..a7205d5 100644
+--- a/ledgermigrate/tools/taskledger/provider.py
++++ b/ledgermigrate/tools/taskledger/provider.py
+@@ -856,9 +856,18 @@ class TaskledgerProvider(ToolProvider):
+         )
+ 
+     def build_recovery_plan(self, migration_plan: MigrationPlan) -> Mapping[str, Any]:
+-        from .recovery import build_layout7_recovery_plan
++        from .recovery import (
++            build_layout6_preflight_recovery_plan,
++            build_layout7_recovery_plan,
++        )
+ 
+         context = _context_for_plan(Path(migration_plan.project_root))
++        if (
++            context.layout_version == 6
++            and migration_plan.source_format == "taskledger:layout-6"
++            and migration_plan.target_format == "taskledger:layout-7"
++        ):
++            return build_layout6_preflight_recovery_plan(context, migration_plan)
+         return build_layout7_recovery_plan(context, migration_plan)
+ 
+     def apply_recovery_plan(
+diff --git a/ledgermigrate/tools/taskledger/recovery.py b/ledgermigrate/tools/taskledger/recovery.py
+index 9a46d75..c1b0746 100644
+--- a/ledgermigrate/tools/taskledger/recovery.py
++++ b/ledgermigrate/tools/taskledger/recovery.py
+@@ -264,6 +264,7 @@ def build_layout7_recovery_plan(
+             "Taskledger layout.",
+             code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
+         )
++
+     provider_receipt = matching_layout7_receipt(context, migration_plan)
+     if provider_receipt is None:
+         raise PlanError(
+@@ -390,6 +391,87 @@ def build_layout7_recovery_plan(
+     return {**unsigned, "plan_id": _canonical_digest(unsigned)}
+ 
+ 
++def build_layout6_preflight_recovery_plan(
++    context: TaskledgerContext, migration_plan: MigrationPlan
++) -> dict[str, Any]:
++    _validate_original_plan(migration_plan)
++    if context.layout_version != 6:
++        raise PlanError(
++            "Pre-layout-7 remediation requires the current Taskledger layout 6.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    matching_steps = [
++        step
++        for step in migration_plan.steps
++        if step.source_format == "taskledger:layout-6"
++        and step.target_format == "taskledger:layout-7"
++    ]
++    if len(matching_steps) != 1:
++        raise PlanError(
++            "Pre-layout-7 remediation requires an exact layout-6 to layout-7 plan.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++        )
++    from .provider import TaskledgerProvider
++
++    provider = TaskledgerProvider()
++    detection = provider.detect(context.project_root)
++    if detection.format_id != "taskledger:layout-6":
++        raise PlanError(
++            "The layout-6 source changed; create a fresh migration plan.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={"detected_format": detection.format_id},
++        )
++    current = provider.revalidate_step_plan(
++        project_root=context.project_root,
++        detection=detection,
++        route=(matching_steps[0],),
++        provider_data=migration_plan.provider_data,
++    )
++    if current.source_fingerprint != migration_plan.source_fingerprint:
++        raise PlanError(
++            "The layout-6 source changed; create a fresh migration plan.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={
++                "expected_source_fingerprint": migration_plan.source_fingerprint,
++                "current_source_fingerprint": current.source_fingerprint,
++            },
++        )
++    blockers = [dict(item) for item in current.blockers]
++    reviewable = [
++        item
++        for item in blockers
++        if item.get("code") == "incomplete_task_bundle"
++        and item.get("review_required") is True
++    ]
++    if not reviewable:
++        raise PlanError(
++            "This blocked migration has no reviewable incomplete identity for "
++            "pre-layout-7 remediation.",
++            code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
++            details={"blockers": blockers},
++        )
++    plan: dict[str, Any] = {
++        "kind": "taskledger_layout6_preflight_recovery",
++        "status": "review_required",
++        "migration_plan_id": migration_plan.plan_id,
++        "source_fingerprint": migration_plan.source_fingerprint,
++        "blockers": blockers,
++        "reviewable_incomplete_identity_count": len(reviewable),
++        "next_commands": [
++            (
++                "ledgermigrate attribution-template --tool taskledger "
++                + "--project PROJECT --output PATH"
++            ),
++            (
++                "ledgermigrate plan --tool taskledger --project PROJECT "
++                + "--input-file attribution_map=PATH"
++            ),
++        ],
++    }
++    plan["plan_id"] = _plan_id(plan)
++    return plan
++
++
+ def _read_recovery_journal(path: Path, plan: dict[str, Any]) -> dict[str, Any] | None:
+     if not path.exists():
+         return None
+@@ -859,6 +941,20 @@ def apply_layout7_recovery_plan(
+     *,
+     accept_backup_drift: bool = False,
+ ) -> dict[str, Any]:
++    if recovery_plan.get("kind") == "taskledger_layout6_preflight_recovery":
++        raise ApplyError(
++            "Pre-layout-7 remediation does not edit layout 6. "
++            "Create a fresh migration plan with reviewed attribution, "
++            "then use normal apply.",
++            code="TASKLEDGER_LAYOUT6_RECOVERY_REQUIRES_NEW_MIGRATION_PLAN",
++            details={
++                "migration_plan_id": migration_plan.plan_id,
++                "expected_command": (
++                    "ledgermigrate plan --tool taskledger --input-file "
++                    "attribution_map=PATH"
++                ),
++            },
++        )
+     journal_path, drifted_backups = _validate_recovery_request(
+         context,
+         recovery_plan,
+diff --git a/tests/test_taskledger_layout5_migration.py b/tests/test_taskledger_layout5_migration.py
+index aa5bfae..1fcd6a0 100644
+--- a/tests/test_taskledger_layout5_migration.py
++++ b/tests/test_taskledger_layout5_migration.py
+@@ -747,3 +747,162 @@ def test_layout5_apply_rejects_git_conflict_added_after_planning(
+             f"{context.mounts['data'].name}.layout6-backup-*"
+         )
+     )
++
++
++def _write_empty_legacy_reservation(context: TaskledgerContext) -> Path:
++    source = context.mounts["data"] / "ledgers" / "main" / "tasks" / "task-0002"
++    for name in ("audit", "handoffs", "questions", "requirements", "reviews"):
++        (source / name).mkdir(parents=True, exist_ok=True)
++    return source
++
++
++def test_layout5_converts_proven_empty_existing_reservation(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    context = _context(tmp_path)
++    _sample_source(context)
++    source = _write_empty_legacy_reservation(context)
++    source_shape = migration._empty_reservation_shape(source)
++    assert source_shape is not None
++    source_digest = migration._tree_sha256(source)
++    before = fingerprint_mounts(context.mounts)
++
++    provider_plan = migration.build_layout5_provider_plan(context)
++    assert provider_plan.blockers == ()
++    assert fingerprint_mounts(context.mounts) == before
++    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
++    assert [item["legacy_task_id"] for item in ledger_plan["task_renames"]] == [
++        "task-0001",
++        "task-0003",
++    ]
++    conversion = ledger_plan["reservation_conversions"][0]
++    assert conversion["legacy_task_id"] == "task-0002"
++    assert conversion["source_tree_sha256"] == source_digest
++    assert conversion["source_shape"] == source_shape
++    assert conversion["old"] == "tasks/task-0002"
++    assert conversion["new"] == f"tombstones/{conversion['task_uuid']}.toml"
++
++    monkeypatch.setattr(migration, "load_taskledger_context", lambda _root: context)
++    result = migration.apply_layout5_to_layout6(
++        _migration_context(context, provider_plan)
++    )
++    assert result.status == "applied"
++    assert not source.exists()
++    assert not (
++        context.mounts["data"] / "ledgers" / "main" / "tasks" / conversion["task_uuid"]
++    ).exists()
++    tombstone = context.mounts["data"] / "ledgers" / "main" / conversion["new"]
++    payload = tomllib.loads(tombstone.read_text(encoding="utf-8"))
++    assert payload["task_uuid"] == conversion["task_uuid"]
++    assert payload["legacy_task_id"] == "task-0002"
++
++    journal_path = Path(result.provider_receipt_path or "")
++    journal = json.loads(journal_path.read_text(encoding="utf-8"))
++    phases = [
++        item["phase"]
++        for item in journal["operation_history"]
++        if item["kind"] == "reservation_conversions"
++    ]
++    assert "tombstone_published" in phases
++    assert "source_removed" in phases
++    backup_source = (
++        Path(journal["backup_paths"]["data"])
++        / "ledgers"
++        / "main"
++        / "tasks"
++        / "task-0002"
++    )
++    assert sorted(path.name for path in backup_source.iterdir()) == sorted(
++        source_shape["directories"]
++    )
++    assert not [path for path in backup_source.rglob("*") if path.is_file()]
++
++
++@pytest.mark.parametrize("reference_kind", ["active", "event", "snapshot"])
++def test_layout5_blocks_referenced_missing_record_directory(
++    tmp_path: Path, reference_kind: str
++) -> None:
++    context = _context(tmp_path)
++    _write_task(context, "task-0001")
++    _write_task(context, "task-0003")
++    source = _write_empty_legacy_reservation(context)
++    task_uuid = migration._deterministic_legacy_task_uuid(
++        project_uuid=context.project_uuid,
++        ledger_ref="main",
++        legacy_task_id="task-0002",
++        created_at="legacy-reservation",
++    )
++    if reference_kind == "active":
++        reference = context.mounts["runtime"] / "ledgers" / "main" / "active-task.yaml"
++        reference.parent.mkdir(parents=True)
++        reference.write_text(
++            f"task_id: task-0002\ntask_uuid: {task_uuid}\n", encoding="utf-8"
++        )
++    elif reference_kind == "event":
++        reference = context.mounts["logs"] / "ledgers" / "main" / "events.ndjson"
++        reference.parent.mkdir(parents=True)
++        reference.write_text(
++            json.dumps({"task_id": "task-0002", "task_uuid": task_uuid}) + "\n",
++            encoding="utf-8",
++        )
++    else:
++        reference = (
++            context.mounts["runtime"]
++            / "ledgers"
++            / "main"
++            / "workspace-snapshots"
++            / "task-0002"
++            / "run-0001.workspace-snapshot.json"
++        )
++        reference.parent.mkdir(parents=True)
++        reference.write_text(
++            json.dumps({"task_id": "task-0002", "task_uuid": task_uuid}),
++            encoding="utf-8",
++        )
++    before = fingerprint_mounts(context.mounts)
++
++    provider_plan = migration.build_layout5_provider_plan(context)
++    blockers = [
++        item
++        for item in provider_plan.blockers
++        if item.get("code") == "incomplete_legacy_task_identity"
++    ]
++    assert len(blockers) == 1
++    assert blockers[0]["classification"] == "referenced_missing_record"
++    assert str(reference) in blockers[0]["references"]
++    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
++    assert ledger_plan["reservation_conversions"] == []
++    assert all(
++        item["legacy_task_id"] != "task-0002" for item in ledger_plan["task_renames"]
++    )
++    assert source.is_dir()
++    assert fingerprint_mounts(context.mounts) == before
++
++
++@pytest.mark.parametrize("partial_shape", ["file", "unexpected_directory"])
++def test_layout5_blocks_partial_missing_record_directory(
++    tmp_path: Path, partial_shape: str
++) -> None:
++    context = _context(tmp_path)
++    _write_task(context, "task-0001")
++    _write_task(context, "task-0003")
++    source = _write_empty_legacy_reservation(context)
++    if partial_shape == "file":
++        (source / "notes.txt").write_text("preserve me\n", encoding="utf-8")
++    else:
++        (source / "unexpected" / "nested").mkdir(parents=True)
++
++    provider_plan = migration.build_layout5_provider_plan(context)
++    blockers = [
++        item
++        for item in provider_plan.blockers
++        if item.get("code") == "incomplete_legacy_task_identity"
++    ]
++    assert len(blockers) == 1
++    assert blockers[0]["classification"] == "partial_missing_record"
++    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
++    assert ledger_plan["reservation_conversions"] == []
++    assert all(
++        item["legacy_task_id"] != "task-0002" for item in ledger_plan["task_renames"]
++    )
++    assert source.exists()
+diff --git a/tests/test_taskledger_layout6_attribution.py b/tests/test_taskledger_layout6_attribution.py
+index 142d4b7..d0e0f66 100644
+--- a/tests/test_taskledger_layout6_attribution.py
++++ b/tests/test_taskledger_layout6_attribution.py
+@@ -15,6 +15,7 @@ from ledgermigrate.tools.taskledger.migrations.layout6_attribution import (
+     ReviewedLayout6Attributions,
+     load_layout6_attribution_map,
+     load_layout6_attribution_map_bytes,
++    load_layout6_incomplete_task_identities_bytes,
+     load_layout6_task_identity_groups_bytes,
+     render_layout6_attribution_template,
+     write_layout6_attribution_template,
+@@ -305,7 +306,7 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
+         "evt-ambiguous-2",
+     ]
+     assert all(row["task_uuid"] == "" for row in payload["events"])
+-    assert payload["schema_version"] == 3
++    assert payload["schema_version"] == 4
+     assert payload["task_identity_groups"] == []
+     assert len(payload["workspace_snapshots"]) == 1
+     assert payload["workspace_snapshots"][0]["task_uuid"] == ""
+@@ -349,7 +350,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+         candidates,
+     )
+     payload = yaml.safe_load(rendered)
+-    assert payload["schema_version"] == 3
++    assert payload["schema_version"] == 4
+     assert payload["task_identity_groups"][0]["canonical_task_uuid"] == ""
+     assert payload["task_identity_groups"][0]["canonical_source_ledger_ref"] == ""
+ 
+@@ -411,6 +412,7 @@ def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
+ 
+     legacy_v2 = copy.deepcopy(payload)
+     legacy_v2["schema_version"] = 2
++    legacy_v2.pop("incomplete_task_identities")
+     legacy_v2["task_identity_groups"][0].pop("canonical_source_ledger_ref")
+     legacy_decisions = load_layout6_task_identity_groups_bytes(
+         yaml.safe_dump(legacy_v2).encode("utf-8"),
+@@ -560,3 +562,243 @@ def test_layout6_attribution_template_writer_never_overwrites(
+ 
+     with pytest.raises(PlanError, match="already exists"):
+         write_layout6_attribution_template(path, "schema_version: 2\n")
++
++
++def _incomplete_identity_template(
++    task_uuid: str,
++    source_tree_sha256: str,
++) -> tuple[dict[str, object], dict[str, object]]:
++    candidate: dict[str, object] = {
++        "source_ledger_ref": "main",
++        "task_uuid": task_uuid,
++        "legacy_task_id": "task-0028",
++        "path": "/managed/tasks/incomplete",
++        "source_tree_sha256": source_tree_sha256,
++        "identity_state": "incomplete",
++        "classification": "referenced_missing_record",
++        "source_shape": {"file_count": 0, "directories": ["audit"]},
++        "reference_summary": {
++            "active_task_count": 1,
++            "event_count": 2,
++            "workspace_snapshot_count": 1,
++            "relationship_count": 0,
++            "release_count": 0,
++        },
++        "reference_examples": {
++            "active_task": [{"path": "/runtime/active-task.yaml"}],
++            "events": [{"path": "events.ndjson", "line_number": 4}],
++            "workspace_snapshots": [{"path": "task-0028/run.snapshot.json"}],
++            "relationships": [],
++            "releases": [],
++        },
++    }
++    rendered = render_layout6_attribution_template(
++        _SOURCE_FINGERPRINT,
++        [],
++        [],
++        incomplete_task_candidates=[candidate],
++    )
++    return yaml.safe_load(rendered), candidate
++
++
++def _authoritative_task_record(task_uuid: str) -> bytes:
++    return (
++        "---\n"
++        "schema_version: 1\n"
++        "object_type: task\n"
++        "id: task-0028\n"
++        "legacy_task_id: task-0028\n"
++        "title: Recovered task\n"
++        "slug: recovered-task\n"
++        "status_stage: draft\n"
++        f"task_uuid: {task_uuid}\n"
++        "---\nRecovered body.\n"
++    ).encode()
++
++
++def test_layout6_attribution_v4_binds_reviewed_incomplete_task_record(
++    tmp_path: Path,
++) -> None:
++    task_uuid = str(uuid7())
++    tree_sha256 = "d" * 64
++    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
++    record = _authoritative_task_record(task_uuid)
++    record_path = tmp_path / "authoritative-task.md"
++    record_path.write_bytes(record)
++    row = payload["incomplete_task_identities"][0]
++    row.update(
++        {
++            "decision": "restore_live",
++            "task_record_source_path": str(record_path),
++            "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
++        }
++    )
++    contents = yaml.safe_dump(payload, sort_keys=False).encode("utf-8")
++    managed_mount = tmp_path / "managed"
++    managed_mount.mkdir()
++
++    decisions = load_layout6_incomplete_task_identities_bytes(
++        contents,
++        source_label="reviewed map",
++        source_fingerprint=_SOURCE_FINGERPRINT,
++        incomplete_task_candidates=[candidate],
++        managed_mounts=(managed_mount,),
++    )
++
++    assert len(decisions) == 1
++    assert decisions[0].decision == "restore_live"
++    assert decisions[0].task_uuid == UUID(task_uuid)
++    assert decisions[0].task_record_bytes == record
++    assert decisions[0].task_record_source_sha256 == hashlib.sha256(record).hexdigest()
++    assert payload["schema_version"] == 4
++    assert set(payload) == {
++        "schema_version",
++        "kind",
++        "source_fingerprint",
++        "task_identity_groups",
++        "event_groups",
++        "events",
++        "workspace_snapshots",
++        "incomplete_task_identities",
++    }
++
++
++@pytest.mark.parametrize(
++    "invalid_case",
++    [
++        "tree_digest",
++        "record_digest",
++        "legacy_alias",
++        "record_identity",
++        "source_fingerprint",
++        "unsupported",
++        "empty_reason",
++        "unknown",
++        "duplicate",
++    ],
++)
++def test_layout6_attribution_v4_rejects_stale_or_ambiguous_incomplete_decisions(
++    tmp_path: Path, invalid_case: str
++) -> None:
++    task_uuid = str(uuid7())
++    tree_sha256 = "d" * 64
++    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
++    record = _authoritative_task_record(task_uuid)
++    record_path = tmp_path / "authoritative-task.md"
++    record_path.write_bytes(record)
++    row = payload["incomplete_task_identities"][0]
++    row.update(
++        {
++            "decision": "restore_live",
++            "task_record_source_path": str(record_path),
++            "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
++        }
++    )
++    candidates = [candidate]
++    rows = payload["incomplete_task_identities"]
++    expected_fingerprint = _SOURCE_FINGERPRINT
++    if invalid_case == "tree_digest":
++        row["source_tree_sha256"] = "e" * 64
++    elif invalid_case == "record_digest":
++        row["task_record_source_sha256"] = "f" * 64
++    elif invalid_case == "legacy_alias":
++        row["legacy_task_id"] = "task-0029"
++    elif invalid_case == "record_identity":
++        record = record.replace(b"id: task-0028", b"id: task-0029")
++        record = record.replace(
++            b"legacy_task_id: task-0028", b"legacy_task_id: task-0029"
++        )
++        record_path.write_bytes(record)
++        row["task_record_source_sha256"] = hashlib.sha256(record).hexdigest()
++    elif invalid_case == "source_fingerprint":
++        expected_fingerprint = "e" * 64
++    elif invalid_case == "unsupported":
++        row["decision"] = "guess"
++        row.pop("task_record_source_path")
++        row.pop("task_record_source_sha256")
++    elif invalid_case == "empty_reason":
++        row["decision"] = "preserve_nonlive"
++        row["reason"] = ""
++        row.pop("task_record_source_path")
++        row.pop("task_record_source_sha256")
++    elif invalid_case == "unknown":
++        candidates = []
++    else:
++        rows.append(copy.deepcopy(row))
++    managed_mount = tmp_path / "managed"
++    managed_mount.mkdir()
++
++    with pytest.raises(PlanError):
++        load_layout6_incomplete_task_identities_bytes(
++            yaml.safe_dump(payload, sort_keys=False).encode("utf-8"),
++            source_label="invalid reviewed map",
++            source_fingerprint=expected_fingerprint,
++            incomplete_task_candidates=candidates,
++            managed_mounts=(managed_mount,),
++        )
++
++
++def test_layout6_attribution_v4_rejects_symlink_and_managed_task_record_sources(
++    tmp_path: Path,
++) -> None:
++    task_uuid = str(uuid7())
++    tree_sha256 = "d" * 64
++    payload, candidate = _incomplete_identity_template(task_uuid, tree_sha256)
++    record = _authoritative_task_record(task_uuid)
++    actual_path = tmp_path / "actual-task.md"
++    actual_path.write_bytes(record)
++    linked_path = tmp_path / "linked-task.md"
++    linked_path.symlink_to(actual_path)
++    managed_mount = tmp_path / "managed"
++    managed_mount.mkdir()
++
++    for source_path in (linked_path, managed_mount / "task.md"):
++        if source_path.parent == managed_mount:
++            source_path.write_bytes(record)
++        row = payload["incomplete_task_identities"][0]
++        row.update(
++            {
++                "decision": "restore_live",
++                "task_record_source_path": str(source_path),
++                "task_record_source_sha256": hashlib.sha256(record).hexdigest(),
++            }
++        )
++        with pytest.raises(PlanError):
++            load_layout6_incomplete_task_identities_bytes(
++                yaml.safe_dump(payload, sort_keys=False).encode("utf-8"),
++                source_label="unsafe task record source",
++                source_fingerprint=_SOURCE_FINGERPRINT,
++                incomplete_task_candidates=[candidate],
++                managed_mounts=(managed_mount,),
++            )
++
++
++def test_layout6_attribution_v4_incomplete_template_order_and_evidence() -> None:
++    _, first_candidate = _incomplete_identity_template(str(uuid7()), "d" * 64)
++    _, second_candidate = _incomplete_identity_template(str(uuid7()), "e" * 64)
++    first_candidate["source_ledger_ref"] = "zeta"
++    second_candidate["source_ledger_ref"] = "alpha"
++    forward = render_layout6_attribution_template(
++        _SOURCE_FINGERPRINT,
++        [],
++        [],
++        incomplete_task_candidates=[first_candidate, second_candidate],
++    )
++    reverse = render_layout6_attribution_template(
++        _SOURCE_FINGERPRINT,
++        [],
++        [],
++        incomplete_task_candidates=[second_candidate, first_candidate],
++    )
++
++    assert forward == reverse
++    rendered_rows = yaml.safe_load(forward)["incomplete_task_identities"]
++    assert [row["source_ledger_ref"] for row in rendered_rows] == ["alpha", "zeta"]
++    for evidence_label in (
++        "active_task_references",
++        "event_references",
++        "workspace_snapshot_references",
++        "relationship_references",
++        "release_references",
++    ):
++        assert evidence_label in forward
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index e9d8b93..8fd81cf 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -4,12 +4,15 @@ import base64
+ import hashlib
+ import json
+ import os
++import shutil
+ import stat
++import subprocess
+ from dataclasses import replace
+ from pathlib import Path
+ from typing import Any
+ 
+ import pytest
++import tomllib
+ import yaml
+ from ledgercore import (
+     StorageBinding,
+@@ -155,8 +158,9 @@ def _write_task(
+     task_id: str = "task-0001",
+     *,
+     ledger_ref: str = "main",
++    task_uuid: str | None = None,
+ ) -> str:
+-    task_uuid = str(uuid7())
++    task_uuid = task_uuid or str(uuid7())
+     path = (
+         context.mounts["data"]
+         / "ledgers"
+@@ -2793,3 +2797,551 @@ def test_layout7_recovery_rejects_stale_mounts_and_resumes_interruption(
+     verified_context = provider_module.load_taskledger_context(context.project_root)
+     assert verified_context is not None
+     assert apply_module.verify_taskledger_layout7(verified_context) == []
++
++
++def _write_incomplete_identity(context: TaskledgerContext) -> tuple[str, Path]:
++    task_uuid = str(uuid7())
++    source = context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid
++    (source / "audit").mkdir(parents=True)
++    return task_uuid, source
++
++
++def test_layout6_recovery_plan_reports_reviewable_preflight_without_mutation(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    task_uuid, source = _write_incomplete_identity(context)
++    before = fingerprint_mounts(context.mounts)
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++
++    recovery_plan = provider.build_recovery_plan(plan)
++
++    assert recovery_plan["kind"] == "taskledger_layout6_preflight_recovery"
++    assert recovery_plan["status"] == "review_required"
++    assert recovery_plan["migration_plan_id"] == plan.plan_id
++    assert recovery_plan["source_fingerprint"] == plan.source_fingerprint
++    assert recovery_plan["reviewable_incomplete_identity_count"] == 1
++    assert any(item.get("task_uuid") == task_uuid for item in recovery_plan["blockers"])
++    assert before == fingerprint_mounts(context.mounts)
++    with pytest.raises(ApplyError) as failure:
++        provider.apply_recovery_plan(recovery_plan, plan)
++    assert (
++        failure.value.code == "TASKLEDGER_LAYOUT6_RECOVERY_REQUIRES_NEW_MIGRATION_PLAN"
++    )
++    assert source.is_dir()
++    assert before == fingerprint_mounts(context.mounts)
++
++
++def test_layout6_preflight_recovery_rejects_bad_plan_id_and_stale_source(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    _write_incomplete_identity(context)
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++
++    with pytest.raises(PlanError) as invalid:
++        provider.build_recovery_plan(replace(plan, plan_id="sha256:wrong"))
++    assert invalid.value.code == "TASKLEDGER_LAYOUT7_RECOVERY_PLAN_INVALID"
++
++    (context.mounts["data"] / "new-evidence.txt").write_text(
++        "changed source\n", encoding="utf-8"
++    )
++    with pytest.raises(PlanError) as stale:
++        provider.build_recovery_plan(plan)
++    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
++
++
++def test_layout6_preflight_recovery_rejects_nonreviewable_blocker(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    lock = context.mounts["runtime"] / "locks" / "active.yaml"
++    lock.parent.mkdir(parents=True)
++    lock.write_text(
++        yaml.safe_dump(
++            {
++                "object_type": "lock",
++                "schema_version": 1,
++                "file_version": "v2",
++                "stage": "implementing",
++                "lock_id": "lock-1",
++                "task_id": "task-0001",
++                "run_id": "run-1",
++                "created_at": "2025-01-01T00:00:00Z",
++                "reason": "active test lock",
++            }
++        ),
++        encoding="utf-8",
++    )
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++
++    with pytest.raises(PlanError) as unavailable:
++        provider.build_recovery_plan(plan)
++    assert unavailable.value.code == "TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE"
++
++
++def _planledger_incomplete_fixture(
++    context: TaskledgerContext,
++) -> tuple[str, str, Path, bytes, Path, bytes]:
++    live_uuids = [str(uuid7()) for _ in range(27)]
++    task_uuid = str(uuid7())
++    all_uuids = sorted((*live_uuids, task_uuid))
++    task_id = f"task-{all_uuids.index(task_uuid) + 1:04d}"
++    for number, live_uuid in enumerate(live_uuids, start=1):
++        _write_task(
++            context,
++            f"source-{number:04d}",
++            task_uuid=live_uuid,
++        )
++        if number == 1:
++            task_path = (
++                context.mounts["data"]
++                / "ledgers"
++                / "main"
++                / "tasks"
++                / live_uuid
++                / "task.md"
++            )
++            text = task_path.read_text(encoding="utf-8")
++            task_path.write_text(
++                text.replace(
++                    "status_stage: draft\n---",
++                    f"status_stage: draft\nparent_task_id: {task_id}\n---",
++                ),
++                encoding="utf-8",
++            )
++    task_dir = context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid
++    for name in ("audit", "handoffs", "questions", "requirements", "reviews"):
++        (task_dir / name).mkdir(parents=True, exist_ok=True)
++
++    active_path = context.mounts["runtime"] / "checkouts" / "main" / "active-task.yaml"
++    active_path.parent.mkdir(parents=True, exist_ok=True)
++    active_path.write_text(
++        yaml.safe_dump(
++            {
++                "object_type": "active_task",
++                "schema_version": 1,
++                "file_version": "v2",
++                "task_id": task_id,
++                "task_uuid": task_uuid,
++            },
++            sort_keys=False,
++        ),
++        encoding="utf-8",
++    )
++
++    event_path = (
++        context.mounts["logs"] / "ledgers" / "main" / "events" / "2026-11-13.ndjson"
++    )
++    event_path.parent.mkdir(parents=True, exist_ok=True)
++    event_bytes = (
++        json.dumps(
++            {
++                "schema_version": 1,
++                "object_type": "event",
++                "file_version": "v2",
++                "event_id": "evt-incomplete-identity",
++                "ts": "2026-11-13T04:05:06+00:00",
++                "event": "task.updated",
++                "task_id": task_id,
++                "task_uuid": task_uuid,
++                "actor": {"actor_type": "agent", "actor_name": "test"},
++                "harness": None,
++                "data": {},
++            },
++            sort_keys=True,
++        )
++        + "\n"
++    ).encode("utf-8")
++    event_path.write_bytes(event_bytes)
++
++    snapshot_path = (
++        context.mounts["runtime"]
++        / "checkouts"
++        / "main"
++        / "workspace-snapshots"
++        / task_id
++        / "run-0003.workspace-snapshot.json"
++    )
++    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
++    snapshot_bytes = json.dumps({"workspace": "preserve"}, sort_keys=True).encode(
++        "utf-8"
++    )
++    snapshot_path.write_bytes(snapshot_bytes)
++
++    release_path = context.mounts["data"] / "ledgers" / "main" / "releases" / "1.0.md"
++    release_path.parent.mkdir(parents=True, exist_ok=True)
++    release_path.write_text(
++        "---\n"
++        "schema_version: 1\n"
++        "object_type: release\n"
++        "version: '1.0'\n"
++        "created_at: '2026-11-13T04:05:06+00:00'\n"
++        f"boundary_task_id: {task_id}\n"
++        f"boundary_task_uuid: {task_uuid}\n"
++        "---\nRelease body.\n",
++        encoding="utf-8",
++    )
++    return task_uuid, task_id, task_dir, event_bytes, snapshot_path, snapshot_bytes
++
++
++def test_layout6_incomplete_identity_evidence_and_restore_live_migration(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    task_uuid, task_id, source_dir, event_bytes, snapshot_path, snapshot_bytes = (
++        _planledger_incomplete_fixture(context)
++    )
++    before = fingerprint_mounts(context.mounts)
++    provider = TaskledgerProvider()
++    blocked_plan = build_plan(provider, context.project_root)
++    blocker = next(
++        item
++        for item in blocked_plan.blockers
++        if item.get("code") == "incomplete_task_bundle"
++        and item.get("task_uuid") == task_uuid
++    )
++    assert blocker["classification"] == "referenced_missing_record"
++    assert blocker["reference_summary"] == {
++        "active_task_count": 1,
++        "event_count": 1,
++        "workspace_snapshot_count": 1,
++        "relationship_count": 1,
++        "release_count": 1,
++    }
++    assert blocker["review_required"] is True
++    source = blocked_plan.provider_data["migration_plan"]["source"]
++    evidence = next(
++        row
++        for row in source["incomplete_task_identity_evidence"]
++        if row["task_uuid"] == task_uuid
++    )
++    assert evidence["legacy_task_id"] == task_id
++    assert len(evidence["reference_evidence_sha256"]) == 64
++    assert blocker["reference_evidence_sha256"] == evidence["reference_evidence_sha256"]
++    assert evidence["reference_examples"]["active_task"]
++    assert evidence["reference_examples"]["events"]
++    assert evidence["reference_examples"]["workspace_snapshots"]
++    assert evidence["reference_examples"]["relationships"]
++    assert evidence["reference_examples"]["releases"]
++
++    template_path = tmp_path / "incomplete-attribution.yaml"
++    provider.write_attribution_template(context.project_root, template_path)
++    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
++    decision = next(
++        row
++        for row in template["incomplete_task_identities"]
++        if row["task_uuid"] == task_uuid
++    )
++    assert decision["decision"] == ""
++    template_text = template_path.read_text(encoding="utf-8")
++    assert "active_task_references" in template_text
++    assert "event_references" in template_text
++    assert "workspace_snapshot_references" in template_text
++    assert "relationship_references" in template_text
++    assert "release_references" in template_text
++    assert "reference_evidence_sha256" in template_text
++    assert before == fingerprint_mounts(context.mounts)
++
++    record_path = tmp_path / "authoritative-task.md"
++    record_bytes = (
++        "---\n"
++        "schema_version: 1\n"
++        "object_type: task\n"
++        f"id: {task_id}\n"
++        f"legacy_task_id: {task_id}\n"
++        "title: Recovered authoritative task\n"
++        "slug: recovered-authoritative-task\n"
++        "status_stage: draft\n"
++        "created_at: '2026-11-13T04:05:06+00:00'\n"
++        "---\nRecovered task body.\n"
++    ).encode()
++    record_path.write_bytes(record_bytes)
++    decision.update(
++        {
++            "decision": "restore_live",
++            "task_record_source_path": str(record_path),
++            "task_record_source_sha256": hashlib.sha256(record_bytes).hexdigest(),
++        }
++    )
++    reviewed_path = tmp_path / "reviewed-incomplete-attribution.yaml"
++    reviewed_path.write_text(
++        yaml.safe_dump(template, sort_keys=False), encoding="utf-8"
++    )
++
++    reviewed_plan = build_plan(
++        provider,
++        context.project_root,
++        inputs={"attribution_map": str(reviewed_path)},
++    )
++    assert not any(
++        item.get("code") == "incomplete_task_bundle" for item in reviewed_plan.blockers
++    )
++    assert not any(
++        item.get("code") == "active_task_targets_nonlive_identity"
++        for item in reviewed_plan.blockers
++    )
++    reviewed_source = reviewed_plan.provider_data["migration_plan"]["source"]
++    stored_decision = reviewed_source["incomplete_task_identity_decisions"][0]
++    assert (
++        stored_decision["task_record_source_sha256"]
++        == hashlib.sha256(record_bytes).hexdigest()
++    )
++    assert base64.b64decode(stored_decision["task_record_bytes_base64"]) == record_bytes
++
++    applied = apply_plan(provider, reviewed_plan)
++    assert applied.status == "applied"
++    assert provider.verify_local(context.project_root).status == "current"
++    output_task = context.mounts["data"] / "tasks" / task_uuid / "task.md"
++    output_metadata = yaml.safe_load(
++        output_task.read_text(encoding="utf-8").split("---", 2)[1]
++    )
++    assert output_metadata["id"] == task_id
++    assert output_metadata["task_uuid"] == task_uuid
++    assert not (source_dir / "task.md").exists()
++    physical_backups = applied.details["step_results"][0]["details"]["physical_backups"]
++    runtime_backup = next(
++        Path(item["backup"])
++        for item in physical_backups
++        if "runtime" in item["logical_roles"]
++    )
++    logs_backup = next(
++        Path(item["backup"])
++        for item in physical_backups
++        if "logs" in item["logical_roles"]
++    )
++    assert (
++        runtime_backup
++        / "checkouts"
++        / "main"
++        / "workspace-snapshots"
++        / task_id
++        / snapshot_path.name
++    ).read_bytes() == snapshot_bytes
++    assert (
++        snapshot_bytes
++        == (
++            context.mounts["runtime"]
++            / "workspace-snapshots"
++            / task_uuid
++            / snapshot_path.name
++        ).read_bytes()
++    )
++    backup_event = logs_backup / "ledgers" / "main" / "events" / "2026-11-13.ndjson"
++    assert backup_event.read_bytes() == event_bytes
++    event_files = sorted((context.mounts["logs"] / "events").rglob("*.ndjson"))
++    output_events = [
++        json.loads(line)
++        for path in event_files
++        for line in path.read_text().splitlines()
++    ]
++    recovered_event = next(
++        row for row in output_events if row["event_id"] == "evt-incomplete-identity"
++    )
++    assert recovered_event["task_uuid"] == task_uuid
++    assert event_bytes.endswith(b"\n")
++    active = yaml.safe_load(
++        (context.mounts["runtime"] / "active-task.yaml").read_text(encoding="utf-8")
++    )
++    assert active["task_id"] == task_id
++    assert active["task_uuid"] == task_uuid
++    release = yaml.safe_load(
++        (context.mounts["data"] / "releases" / "1.0.md")
++        .read_text(encoding="utf-8")
++        .split("---", 2)[1]
++    )
++    assert release["boundary_task_uuid"] == task_uuid
++    doctor = shutil.which("taskledger")
++    if doctor is not None:
++        validation = subprocess.run(
++            [doctor, "--json", "doctor"],
++            cwd=context.project_root,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        assert validation.returncode == 0, validation.stdout + validation.stderr
++
++
++@pytest.mark.parametrize("active_action", ["clear", "rebind"])
++def test_layout6_preserve_nonlive_requires_explicit_active_resolution(
++    tmp_path: Path, monkeypatch: Any, active_action: str
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    task_uuid, task_id, _source_dir, _event_bytes, _snapshot_path, snapshot_bytes = (
++        _planledger_incomplete_fixture(context)
++    )
++    provider = TaskledgerProvider()
++    template_path = tmp_path / "preserve-template.yaml"
++    provider.write_attribution_template(context.project_root, template_path)
++    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
++    decision = next(
++        row
++        for row in template["incomplete_task_identities"]
++        if row["task_uuid"] == task_uuid
++    )
++    decision.update(
++        {
++            "decision": "preserve_nonlive",
++            "reason": "Operator reviewed the historical identity as non-live.",
++        }
++    )
++    reviewed_path = tmp_path / "preserve-reviewed.yaml"
++    reviewed_path.write_text(
++        yaml.safe_dump(template, sort_keys=False), encoding="utf-8"
++    )
++    inputs: dict[str, str] = {"attribution_map": str(reviewed_path)}
++    if active_action == "rebind":
++        inputs["active_task"] = next(
++            path.name
++            for path in sorted(
++                (context.mounts["data"] / "ledgers" / "main" / "tasks").iterdir()
++            )
++            if path.name != task_uuid and (path / "task.md").is_file()
++        )
++    else:
++        inputs["active_task"] = "clear"
++
++    without_override = build_plan(
++        provider,
++        context.project_root,
++        inputs={"attribution_map": str(reviewed_path)},
++    )
++    active_blocker = next(
++        item
++        for item in without_override.blockers
++        if item.get("code") == "active_task_targets_nonlive_identity"
++    )
++    assert active_blocker["task_uuid"] == task_uuid
++    assert active_blocker["task_id"] == task_id
++    tombstone_rebind = build_plan(
++        provider,
++        context.project_root,
++        inputs={
++            "attribution_map": str(reviewed_path),
++            "active_task": task_uuid,
++        },
++    )
++    assert any(
++        item.get("code") == "active_task_targets_nonlive_identity"
++        and item.get("task_uuid") == task_uuid
++        for item in tombstone_rebind.blockers
++    )
++
++    reviewed_plan = build_plan(provider, context.project_root, inputs=inputs)
++    assert not any(
++        item.get("code") == "active_task_targets_nonlive_identity"
++        for item in reviewed_plan.blockers
++    )
++    assert not any(
++        item.get("code") == "incomplete_task_bundle" for item in reviewed_plan.blockers
++    )
++    applied = apply_plan(provider, reviewed_plan)
++    assert applied.status == "applied"
++    assert provider.verify_local(context.project_root).status == "current"
++
++    assert not (context.mounts["data"] / "tasks" / task_uuid).exists()
++    tombstone = tomllib.loads(
++        (context.mounts["data"] / "tombstones" / f"{task_uuid}.toml").read_text(
++            encoding="utf-8"
++        )
++    )
++    assert tombstone["task_uuid"] == task_uuid
++    assert tombstone["legacy_task_id"] == task_id
++    assert (
++        tombstone["reason"] == "Operator reviewed the historical identity as non-live."
++    )
++    snapshot_output = (
++        context.mounts["runtime"]
++        / "workspace-snapshots"
++        / task_uuid
++        / "run-0003.workspace-snapshot.json"
++    )
++    assert snapshot_output.read_bytes() == snapshot_bytes
++    active_path = context.mounts["runtime"] / "active-task.yaml"
++    if active_action == "clear":
++        assert not active_path.exists()
++    else:
++        active = yaml.safe_load(active_path.read_text(encoding="utf-8"))
++        assert active["task_uuid"] == inputs["active_task"]
++        assert active["task_uuid"] != task_uuid
++
++    doctor = shutil.which("taskledger")
++    if doctor is not None:
++        validation = subprocess.run(
++            [doctor, "--json", "doctor"],
++            cwd=context.project_root,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        assert validation.returncode == 0, validation.stdout + validation.stderr
++
++
++@pytest.mark.parametrize("stale_evidence", ["source_tree", "task_record"])
++def test_layout6_restore_live_rejects_stale_reviewed_evidence(
++    tmp_path: Path, monkeypatch: Any, stale_evidence: str
++) -> None:
++    context = _ledgercore_context(tmp_path, monkeypatch)
++    task_uuid, task_id, source_dir, _event_bytes, _snapshot_path, _snapshot_bytes = (
++        _planledger_incomplete_fixture(context)
++    )
++    provider = TaskledgerProvider()
++    template_path = tmp_path / "stale-template.yaml"
++    provider.write_attribution_template(context.project_root, template_path)
++    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
++    decision = next(
++        row
++        for row in template["incomplete_task_identities"]
++        if row["task_uuid"] == task_uuid
++    )
++    record_path = tmp_path / "stale-authoritative-task.md"
++    record_bytes = (
++        "---\n"
++        "schema_version: 1\n"
++        "object_type: task\n"
++        f"id: {task_id}\n"
++        f"legacy_task_id: {task_id}\n"
++        "title: Reviewed task\n"
++        "slug: reviewed-task\n"
++        "status_stage: draft\n"
++        f"task_uuid: {task_uuid}\n"
++        "---\nReviewed task body.\n"
++    ).encode()
++    record_path.write_bytes(record_bytes)
++    decision.update(
++        {
++            "decision": "restore_live",
++            "task_record_source_path": str(record_path),
++            "task_record_source_sha256": hashlib.sha256(record_bytes).hexdigest(),
++        }
++    )
++    attribution_path = tmp_path / "stale-reviewed-attribution.yaml"
++    attribution_path.write_text(
++        yaml.safe_dump(template, sort_keys=False), encoding="utf-8"
++    )
++    plan = build_plan(
++        provider,
++        context.project_root,
++        inputs={"attribution_map": str(attribution_path)},
++    )
++
++    if stale_evidence == "source_tree":
++        (source_dir / "unexpected-after-plan.txt").write_text(
++            "changed bundle", encoding="utf-8"
++        )
++    else:
++        record_path.write_bytes(record_bytes.replace(b"Reviewed task", b"Changed task"))
++    before_apply = fingerprint_mounts(context.mounts)
++
++    with pytest.raises((ApplyError, PlanError)) as failure:
++        apply_plan(provider, plan)
++
++    assert failure.value.code in {
++        "LEDGERMIGRATE_STALE_PLAN",
++        "TASKLEDGER_LAYOUT7_ATTRIBUTION_MAP_INVALID",
++    }
++    assert before_apply == fingerprint_mounts(context.mounts)

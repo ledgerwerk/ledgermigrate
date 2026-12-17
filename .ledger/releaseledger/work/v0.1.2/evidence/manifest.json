@@ -1,0 +1,128 @@
+{
+  "candidate_count": 6,
+  "candidates": [
+    {
+      "additions": 898,
+      "deletions": 99,
+      "patch_file": "b33e940ba07f492b3009bdb53d855aa649033c0b89ac626252820e4f65149bbf.patch",
+      "patch_sha256": "7a2acc37289d2c8cf72b93f107aa69cccd29d77a25516bf98fcf4eeb1cb71ee1",
+      "paths": [
+        "README.md",
+        "benchmarks/archledger.toml",
+        "docs/PORTING.md",
+        "ledgermigrate/benchmark/data/archledger.toml",
+        "ledgermigrate/tools/archledger/migrations/project_layout_v10.py",
+        "ledgermigrate/tools/archledger/provider.py",
+        "tests/test_archledger_project_layout_apply.py",
+        "tests/test_archledger_project_layout_plan.py"
+      ],
+      "sha": "b33e940ba07f492b3009bdb53d855aa649033c0b89ac626252820e4f65149bbf",
+      "short_sha": "b33e940",
+      "source_ref": "git:b33e940ba07f492b3009bdb53d855aa649033c0b89ac626252820e4f65149bbf"
+    },
+    {
+      "additions": 4838,
+      "deletions": 104,
+      "patch_file": "ac5e71c9ab060bcf08b3545a5e743346fd86ba691b4005da5582dc1c807670d0.patch",
+      "patch_sha256": "96b6e2639c6006b95b33705bf75d6122d38b6866bc5220422cef1fec742f4818",
+      "paths": [
+        "benchmarks/releaseledger.toml",
+        "docs/ARCHITECTURE.md",
+        "docs/PORTING.md",
+        "docs/REMOVAL_GATE.md",
+        "ledgermigrate/benchmark/data/releaseledger.toml",
+        "ledgermigrate/cleanup.py",
+        "ledgermigrate/cli.py",
+        "ledgermigrate/provider.py",
+        "ledgermigrate/tools/archledger/provider.py",
+        "ledgermigrate/tools/releaseledger/context.py",
+        "ledgermigrate/tools/releaseledger/inventory.py",
+        "ledgermigrate/tools/releaseledger/journal.py",
+        "ledgermigrate/tools/releaseledger/legacy_config.py",
+        "ledgermigrate/tools/releaseledger/migrations/__init__.py",
+        "ledgermigrate/tools/releaseledger/migrations/legacy_to_current.py",
+        "ledgermigrate/tools/releaseledger/provider.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_primary.py",
+        "tests/test_releaseledger_journal_recovery.py",
+        "tests/test_releaseledger_migration.py",
+        "tests/test_taskledger_layout6_primary.py"
+      ],
+      "sha": "ac5e71c9ab060bcf08b3545a5e743346fd86ba691b4005da5582dc1c807670d0",
+      "short_sha": "ac5e71c",
+      "source_ref": "git:ac5e71c9ab060bcf08b3545a5e743346fd86ba691b4005da5582dc1c807670d0"
+    },
+    {
+      "additions": 381,
+      "deletions": 251,
+      "patch_file": "907ae156f498f00ef46d33525412fd7596176316f7e14b11b8bf2157075dc6f5.patch",
+      "patch_sha256": "3c4e77719497b5fe23a33fa80f3aa5825aa98d7283e3e280089b9ad9adf23102",
+      "paths": [
+        "ledgermigrate/cleanup.py",
+        "ledgermigrate/tools/releaseledger/inventory.py",
+        "ledgermigrate/tools/releaseledger/journal.py",
+        "ledgermigrate/tools/releaseledger/migrations/legacy_to_current.py",
+        "ledgermigrate/tools/releaseledger/provider.py",
+        "tests/test_releaseledger_migration.py"
+      ],
+      "sha": "907ae156f498f00ef46d33525412fd7596176316f7e14b11b8bf2157075dc6f5",
+      "short_sha": "907ae15",
+      "source_ref": "git:907ae156f498f00ef46d33525412fd7596176316f7e14b11b8bf2157075dc6f5"
+    },
+    {
+      "additions": 1,
+      "deletions": 1,
+      "patch_file": "35cffa99f9d235119317faf483de6669216af2879f28c74bd574a7ddaa0508d8.patch",
+      "patch_sha256": "900529fd2b23fa193c619847c5cb912db4ad89229ca530f3d6ec1fd42ded1414",
+      "paths": [
+        "tests/test_releaseledger_journal_recovery.py"
+      ],
+      "sha": "35cffa99f9d235119317faf483de6669216af2879f28c74bd574a7ddaa0508d8",
+      "short_sha": "35cffa9",
+      "source_ref": "git:35cffa99f9d235119317faf483de6669216af2879f28c74bd574a7ddaa0508d8"
+    },
+    {
+      "additions": 93,
+      "deletions": 0,
+      "patch_file": "8bbb52b31b1f1f2595a428190d1ffda6ddaac9e1bf12098e06a115ef79add7b8.patch",
+      "patch_sha256": "30e68204128cd49dd76cd67d56e7210ebf5b412dd569cb779f79b7bf1eb2ca5a",
+      "paths": [
+        "ledgermigrate/tools/taskledger/migrations/layout6_apply.py",
+        "tests/test_taskledger_layout6_plan.py"
+      ],
+      "sha": "8bbb52b31b1f1f2595a428190d1ffda6ddaac9e1bf12098e06a115ef79add7b8",
+      "short_sha": "8bbb52b",
+      "source_ref": "git:8bbb52b31b1f1f2595a428190d1ffda6ddaac9e1bf12098e06a115ef79add7b8"
+    },
+    {
+      "additions": 2479,
+      "deletions": 70,
+      "patch_file": "553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50.patch",
+      "patch_sha256": "35992c54ec16ed4ca2fd33b1f7c393fc425f6da791d4b3cf401f067d595e0e6d",
+      "paths": [
+        "ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_apply.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_attribution.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_incomplete.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_plan.py",
+        "ledgermigrate/tools/taskledger/migrations/layout6_primary.py",
+        "ledgermigrate/tools/taskledger/provider.py",
+        "ledgermigrate/tools/taskledger/recovery.py",
+        "tests/test_taskledger_layout5_migration.py",
+        "tests/test_taskledger_layout6_attribution.py",
+        "tests/test_taskledger_layout6_plan.py"
+      ],
+      "sha": "553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50",
+      "short_sha": "553be92",
+      "source_ref": "git:553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50"
+    }
+  ],
+  "git_base_ref": "87e34e82565bc79ce3973e903e40e781bda1a652bd0b50e304bd49657c778399",
+  "git_base_sha": "87e34e82565bc79ce3973e903e40e781bda1a652bd0b50e304bd49657c778399",
+  "git_head_ref": "553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50",
+  "git_head_sha": "553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50",
+  "git_object_format": "sha256",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.1.2",
+  "schema_version": 1
+}

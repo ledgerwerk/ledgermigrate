@@ -1,0 +1,132 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.1.2
+git_base_ref: 87e34e82565bc79ce3973e903e40e781bda1a652bd0b50e304bd49657c778399
+git_base_sha: 87e34e82565bc79ce3973e903e40e781bda1a652bd0b50e304bd49657c778399
+git_head_ref: 553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50
+git_head_sha: 553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50
+git_object_format: sha256
+include_merges: nontrivial
+entries:
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:b33e940ba07f492b3009bdb53d855aa649033c0b89ac626252820e4f65149bbf
+  paths:
+  - README.md
+  - benchmarks/archledger.toml
+  - docs/PORTING.md
+  - ledgermigrate/benchmark/data/archledger.toml
+  - ledgermigrate/tools/archledger/migrations/project_layout_v10.py
+  - ledgermigrate/tools/archledger/provider.py
+  - tests/test_archledger_project_layout_apply.py
+  - tests/test_archledger_project_layout_plan.py
+  sources:
+  - git:b33e940ba07f492b3009bdb53d855aa649033c0b89ac626252820e4f65149bbf
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:ac5e71c9ab060bcf08b3545a5e743346fd86ba691b4005da5582dc1c807670d0
+  paths:
+  - benchmarks/releaseledger.toml
+  - docs/ARCHITECTURE.md
+  - docs/PORTING.md
+  - docs/REMOVAL_GATE.md
+  - ledgermigrate/benchmark/data/releaseledger.toml
+  - ledgermigrate/cleanup.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/archledger/provider.py
+  - ledgermigrate/tools/releaseledger/context.py
+  - ledgermigrate/tools/releaseledger/inventory.py
+  - ledgermigrate/tools/releaseledger/journal.py
+  - ledgermigrate/tools/releaseledger/legacy_config.py
+  - ledgermigrate/tools/releaseledger/migrations/__init__.py
+  - ledgermigrate/tools/releaseledger/migrations/legacy_to_current.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - tests/test_releaseledger_journal_recovery.py
+  - tests/test_releaseledger_migration.py
+  - tests/test_taskledger_layout6_primary.py
+  sources:
+  - git:ac5e71c9ab060bcf08b3545a5e743346fd86ba691b4005da5582dc1c807670d0
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: internal
+  summary: ''
+  status: draft
+  source_refs:
+  - git:907ae156f498f00ef46d33525412fd7596176316f7e14b11b8bf2157075dc6f5
+  paths:
+  - ledgermigrate/cleanup.py
+  - ledgermigrate/tools/releaseledger/inventory.py
+  - ledgermigrate/tools/releaseledger/journal.py
+  - ledgermigrate/tools/releaseledger/migrations/legacy_to_current.py
+  - ledgermigrate/tools/releaseledger/provider.py
+  - tests/test_releaseledger_migration.py
+  sources:
+  - git:907ae156f498f00ef46d33525412fd7596176316f7e14b11b8bf2157075dc6f5
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: fixed
+  summary: ''
+  status: draft
+  source_refs:
+  - git:35cffa99f9d235119317faf483de6669216af2879f28c74bd574a7ddaa0508d8
+  paths:
+  - tests/test_releaseledger_journal_recovery.py
+  sources:
+  - git:35cffa99f9d235119317faf483de6669216af2879f28c74bd574a7ddaa0508d8
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:8bbb52b31b1f1f2595a428190d1ffda6ddaac9e1bf12098e06a115ef79add7b8
+  paths:
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - tests/test_taskledger_layout6_plan.py
+  sources:
+  - git:8bbb52b31b1f1f2595a428190d1ffda6ddaac9e1bf12098e06a115ef79add7b8
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50
+  paths:
+  - ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_incomplete.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - tests/test_taskledger_layout5_migration.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  sources:
+  - git:553be92266087baca81de03021ae41220bbaeaa7d719357094a760dfe0988b50
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'

@@ -1,0 +1,119 @@
+ .../tools/taskledger/migrations/layout6_apply.py   |  1 +
+ tests/test_taskledger_layout6_plan.py              | 92 ++++++++++++++++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+index afbfff4..242ba54 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+@@ -512,6 +512,7 @@ def _copy_mount_extras(
+                     "intros",
+                     "releases",
+                     "tombstones",
++                    "task-directory-migration-v5-to-v6.json",
+                     "repos.json",
+                     "active-task.yaml",
+                 },
+diff --git a/tests/test_taskledger_layout6_plan.py b/tests/test_taskledger_layout6_plan.py
+index ffc5058..e9d8b93 100644
+--- a/tests/test_taskledger_layout6_plan.py
++++ b/tests/test_taskledger_layout6_plan.py
+@@ -230,6 +230,98 @@ def test_copy_mount_extras_skips_namespace_local_indexes(
+         ) == ref
+ 
+ 
++def test_copy_mount_extras_skips_namespace_local_task_directory_receipts(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    namespaces: list[Layout6Namespace] = []
++    receipt_bytes = {
++        "clean-start": b'{"ledger_ref":"clean-start","status":"complete"}\n',
++        "main": b'{"ledger_ref":"main","status":"complete","different":true}\n',
++    }
++    receipt_paths: dict[str, Path] = {}
++    for ref, content in receipt_bytes.items():
++        data_dir = context.mounts["data"] / "ledgers" / ref
++        data_dir.mkdir(parents=True, exist_ok=True)
++        receipt_path = data_dir / "task-directory-migration-v5-to-v6.json"
++        receipt_path.write_bytes(content)
++        receipt_paths[ref] = receipt_path
++        namespaces.append(
++            Layout6Namespace(
++                ref=ref,
++                data_dir=data_dir,
++                logs_dir=context.mounts["logs"] / "ledgers" / ref,
++                indexes_dir=context.mounts["indexes"] / "ledgers" / ref,
++                runtime_dir=context.mounts["runtime"] / "ledgers" / ref,
++            )
++        )
++
++    stage_roots = {
++        role: tmp_path / "stage" / role
++        for role in ("data", "logs", "runtime", "indexes")
++    }
++    for root in stage_roots.values():
++        root.mkdir(parents=True)
++
++    apply_module._copy_mount_extras(context, tuple(namespaces), stage_roots)
++
++    assert not (stage_roots["data"] / "task-directory-migration-v5-to-v6.json").exists()
++    for ref, path in receipt_paths.items():
++        assert path.read_bytes() == receipt_bytes[ref]
++
++
++def test_layout6_apply_preserves_divergent_namespace_task_directory_receipts_in_backup(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    context = _context(tmp_path, monkeypatch)
++    _write_task(context, "task-0001", ledger_ref="clean-start")
++    _write_task(context, "task-0002", ledger_ref="main")
++    receipts: dict[str, bytes] = {}
++    for offset, ref in enumerate(("clean-start", "main"), start=1):
++        receipt_path = (
++            context.mounts["data"]
++            / "ledgers"
++            / ref
++            / "task-directory-migration-v5-to-v6.json"
++        )
++        receipt_path.parent.mkdir(parents=True, exist_ok=True)
++        payload = {
++            "schema_version": 1,
++            "object_type": "task_directory_migration",
++            "from_layout": 5,
++            "to_layout": 6,
++            "status": "complete",
++            "completed_at": f"2025-01-0{offset}T00:00:00+00:00",
++            "task_renames": [],
++            "tombstone_renames": [],
++            "reservation_creates": [],
++        }
++        receipt_path.write_text(json.dumps(payload), encoding="utf-8")
++        receipts[ref] = receipt_path.read_bytes()
++
++    provider = TaskledgerProvider()
++    plan = build_plan(provider, context.project_root)
++    assert plan.blockers == ()
++
++    result = apply_plan(provider, plan)
++
++    assert result.status == "applied"
++    assert provider.verify_local(context.project_root).status == "current"
++    physical_backups = result.details["step_results"][0]["details"]["physical_backups"]
++    data_backup = next(
++        Path(item["backup"])
++        for item in physical_backups
++        if "data" in item["logical_roles"]
++    )
++    for ref, content in receipts.items():
++        assert (
++            data_backup / "ledgers" / ref / "task-directory-migration-v5-to-v6.json"
++        ).read_bytes() == content
++    assert not (
++        context.mounts["data"] / "task-directory-migration-v5-to-v6.json"
++    ).exists()
++
++
+ def _nonbinding_mount_fingerprint(context: TaskledgerContext) -> str:
+     digest = hashlib.sha256()
+     roots = sorted({Path(path).resolve() for path in context.mounts.values()})
