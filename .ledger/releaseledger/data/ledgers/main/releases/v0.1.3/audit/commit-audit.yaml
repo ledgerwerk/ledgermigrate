@@ -1,0 +1,56 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 3
+release_version: v0.1.3
+git_base_ref: v0.1.2
+git_base_sha: 741049ceaa863d46bd17743c75e6ac15a27929141166d1f955ed0d5959e1ee2e
+git_head_ref: HEAD
+git_head_sha: 9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+git_range: 741049ceaa863d46bd17743c75e6ac15a27929141166d1f955ed0d5959e1ee2e..9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+commit_count: 1
+rows:
+- sha: 9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+  source_ref: git:9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+  short_sha: 9ea418e
+  changed_paths:
+  - docs/PORTING.md
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  stats:
+    files_changed: 12
+    insertions: 995
+    deletions: 72
+  inspected: true
+  inspected_paths:
+  - docs/PORTING.md
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  observed_behavior: Layout 6 migration recognizes receipt-backed empty task directory
+    shells, preserves them in backups, and permits source-bound reviewed ownership
+    decisions for conflicting workspace snapshots.
+  public_impact: public
+  decision: accepted
+  stale: false
+  evidence_subject: 'feat: improve layout 6 migration'
+  target_entry_id: entry-0001
+  notes: ''

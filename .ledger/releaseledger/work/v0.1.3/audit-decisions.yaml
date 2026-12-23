@@ -1,0 +1,23 @@
+rows:
+- sha: 9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+  inspected: true
+  inspected_paths:
+  - docs/PORTING.md
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  observed_behavior: 'Layout 6 migration recognizes receipt-backed empty task directory shells, preserves them in backups, and permits source-bound reviewed ownership decisions for conflicting workspace snapshots.'
+  public_impact: public
+  decision: accepted
+  target_entry_key: null
+  target_entry_id: null
+  notes: ''
+  stale: false

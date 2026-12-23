@@ -1,0 +1,36 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.1.3
+git_base_ref: 741049ceaa863d46bd17743c75e6ac15a27929141166d1f955ed0d5959e1ee2e
+git_base_sha: 741049ceaa863d46bd17743c75e6ac15a27929141166d1f955ed0d5959e1ee2e
+git_head_ref: 9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+git_head_sha: 9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+git_object_format: sha256
+include_merges: nontrivial
+entries:
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+  paths:
+  - docs/PORTING.md
+  - ledgermigrate/tools/taskledger/migrations/layout6_apply.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_attribution.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_mixed_recovery.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_plan.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_primary.py
+  - ledgermigrate/tools/taskledger/migrations/layout6_secondary_merge.py
+  - ledgermigrate/tools/taskledger/recovery.py
+  - tests/test_taskledger_layout6_attribution.py
+  - tests/test_taskledger_layout6_plan.py
+  - tests/test_taskledger_layout6_recovery.py
+  - tests/test_taskledger_layout6_secondary_merge.py
+  sources:
+  - git:9ea418e33f16a953b8ab3c5a7ba07dcf3509df8e8a5c314adb9c03898bcfaa9e
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'
