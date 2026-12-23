@@ -22,6 +22,7 @@ from .layout6_identity_resolution import (
     relation_alias,
     rewrite_snapshot_ref,
 )
+from .layout6_mount_topology import path_digest
 
 _LEGACY_UUID7_EPOCH_MS = 946_684_800_000
 _LEGACY_TASK_ID_PATTERN = re.compile(r"^task-([0-9]{4,})$")
@@ -221,6 +222,7 @@ def _scan_task_directories(
     namespace: Layout6Namespace,
     blockers: list[dict[str, object]],
     reallocated_task_uuids: dict[Path, UUID] | None = None,
+    empty_receipt_path_fingerprints: dict[Path, str] | None = None,
 ) -> tuple[list[Layout6IdentitySource], list[Layout6TaskSource]]:
     identities: list[Layout6IdentitySource] = []
     tasks: list[Layout6TaskSource] = []
@@ -232,6 +234,23 @@ def _scan_task_directories(
         return identities, tasks
 
     for path in sorted(tasks_dir.iterdir(), key=lambda item: item.name):
+        expected_empty_fingerprint = (empty_receipt_path_fingerprints or {}).get(path)
+        if expected_empty_fingerprint is not None:
+            actual_fingerprint = path_digest(path)
+            if actual_fingerprint != expected_empty_fingerprint:
+                blockers.append(
+                    {
+                        "code": "completed_receipt_empty_path_changed",
+                        "source_ledger_ref": namespace.ref,
+                        "path": str(path),
+                        "expected_fingerprint": expected_empty_fingerprint,
+                        "actual_fingerprint": actual_fingerprint,
+                        "required_evidence": (
+                            "regenerate the plan after inspecting this changed path"
+                        ),
+                    }
+                )
+            continue
         if path.is_symlink():
             blockers.append(
                 {
@@ -412,6 +431,7 @@ def scan_layout6_tasks(
     project_uuid: str,
     reallocated_task_uuids: dict[Path, UUID] | None = None,
     uuid_alias_mappings: dict[tuple[str, UUID], UUID] | None = None,
+    empty_receipt_path_fingerprints: dict[Path, str] | None = None,
 ) -> Layout6PrimaryInventory:
     identities: list[Layout6IdentitySource] = []
     tasks: list[Layout6TaskSource] = []
@@ -419,7 +439,10 @@ def scan_layout6_tasks(
     claims: list[AliasClaim] = []
     for namespace in sorted(namespaces, key=lambda item: item.ref):
         namespace_identities, namespace_tasks = _scan_task_directories(
-            namespace, blockers, reallocated_task_uuids
+            namespace,
+            blockers,
+            reallocated_task_uuids,
+            empty_receipt_path_fingerprints,
         )
         namespace_identities.extend(_scan_tombstones(namespace, project_uuid, blockers))
         claims.extend(

@@ -428,20 +428,28 @@ def _assess_snapshot_source(
                 explicit_resolution.candidates,
             )
         if referenced_owners and explicit_resolution.task_uuid not in referenced_owners:
-            return None, _snapshot_blocker(
-                source,
-                resolver,
-                "workspace_snapshot_owner_conflict",
-                ("Explicit snapshot task_uuid conflicts with run-reference ownership."),
-                tuple(
-                    sorted(
-                        (*referenced_owners, explicit_resolution.task_uuid),
-                        key=str,
-                    )
-                ),
+            conflict_candidates = tuple(
+                sorted(
+                    (*referenced_owners, explicit_resolution.task_uuid),
+                    key=str,
+                )
             )
-        task_uuid = explicit_resolution.task_uuid
-        basis = "explicit_payload_task_uuid"
+            if reviewed_task_uuid not in conflict_candidates:
+                return None, _snapshot_blocker(
+                    source,
+                    resolver,
+                    "workspace_snapshot_owner_conflict",
+                    (
+                        "Explicit snapshot task_uuid conflicts with run-reference "
+                        "ownership."
+                    ),
+                    conflict_candidates,
+                )
+            task_uuid = reviewed_task_uuid
+            basis = "operator_reviewed_layout_migration"
+        else:
+            task_uuid = explicit_resolution.task_uuid
+            basis = "explicit_payload_task_uuid"
     elif len(referenced_owners) == 1:
         task_uuid = referenced_owners[0]
         authoritative_claims = {
@@ -452,17 +460,24 @@ def _assess_snapshot_source(
             and claim.strength == "authoritative_legacy"
         }
         if authoritative_claims and task_uuid not in authoritative_claims:
-            return None, _snapshot_blocker(
-                source,
-                resolver,
-                "workspace_snapshot_owner_conflict",
-                (
-                    "Run-reference owner conflicts with authoritative path "
-                    "identity evidence."
-                ),
-                tuple(sorted((*authoritative_claims, task_uuid), key=str)),
+            conflict_candidates = tuple(
+                sorted((*authoritative_claims, task_uuid), key=str)
             )
-        basis = "unique_run_reference_owner"
+            if reviewed_task_uuid not in conflict_candidates:
+                return None, _snapshot_blocker(
+                    source,
+                    resolver,
+                    "workspace_snapshot_owner_conflict",
+                    (
+                        "Run-reference owner conflicts with authoritative path "
+                        "identity evidence."
+                    ),
+                    conflict_candidates,
+                )
+            task_uuid = reviewed_task_uuid
+            basis = "operator_reviewed_layout_migration"
+        else:
+            basis = "unique_run_reference_owner"
     elif len(referenced_owners) > 1:
         authoritative_claims = {
             claim.task_uuid
@@ -478,13 +493,22 @@ def _assess_snapshot_source(
             task_uuid = authoritative_owners[0]
             basis = "authoritative_path_alias_and_run_references"
         elif authoritative_claims and not authoritative_owners:
-            return None, _snapshot_blocker(
-                source,
-                resolver,
-                "workspace_snapshot_owner_conflict",
-                "Authoritative path identity evidence conflicts with run references.",
-                tuple(sorted((*referenced_owners, *authoritative_claims), key=str)),
+            conflict_candidates = tuple(
+                sorted((*referenced_owners, *authoritative_claims), key=str)
             )
+            if reviewed_task_uuid not in conflict_candidates:
+                return None, _snapshot_blocker(
+                    source,
+                    resolver,
+                    "workspace_snapshot_owner_conflict",
+                    (
+                        "Authoritative path identity evidence conflicts with run "
+                        "references."
+                    ),
+                    conflict_candidates,
+                )
+            task_uuid = reviewed_task_uuid
+            basis = "operator_reviewed_layout_migration"
         else:
             if reviewed_task_uuid in referenced_owners:
                 task_uuid = reviewed_task_uuid

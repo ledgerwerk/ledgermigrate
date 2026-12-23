@@ -444,11 +444,41 @@ def build_layout6_preflight_recovery_plan(
         and item.get("review_required") is True
     ]
     if not reviewable:
+        non_reviewable_codes = sorted(
+            {
+                str(item["code"])
+                for item in blockers
+                if isinstance(item.get("code"), str)
+            }
+        )
         raise PlanError(
             "This blocked migration has no reviewable incomplete identity for "
-            "pre-layout-7 remediation.",
+            "pre-layout-7 remediation. Inspect the blocker-specific evidence; "
+            "this recovery path cannot resolve those blocker types.",
             code="TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE",
-            details={"blockers": blockers},
+            details={
+                "blockers": blockers,
+                "non_reviewable_blocker_codes": non_reviewable_codes,
+            },
+            remediation=[
+                (
+                    "Do not apply the blocked plan or manually delete or rewrite "
+                    "historical paths."
+                ),
+                (
+                    "Inspect each blocker path, completed receipt, historical owner, "
+                    "and required_evidence field without changing the source."
+                ),
+                (
+                    "An empty attribution template cannot resolve blockers that have "
+                    "no reviewable identity group. Obtain a supported, source-bound "
+                    "resolution for the listed evidence or keep the migration blocked."
+                ),
+                (
+                    "After an approved resolution, regenerate the migration plan and "
+                    "review its new plan ID before applying."
+                ),
+            ],
         )
     plan: dict[str, Any] = {
         "kind": "taskledger_layout6_preflight_recovery",

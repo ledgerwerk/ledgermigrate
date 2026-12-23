@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import UUID
 
 from ledgercore import parse_uuid7
+from ledgercore.errors import FrontMatterError
 from ledgercore.frontmatter import read_front_matter_document
 
 from .layout6_branch_layout import Layout6Namespace
@@ -56,16 +57,56 @@ class ReallocatedTask:
 
 
 @dataclass(frozen=True, slots=True)
+class EmptyReappearedTaskPath:
+    namespace: Layout6Namespace
+    path: Path
+    legacy_task_id: str
+    historical_task_uuid: UUID
+    candidate_fingerprint: str
+    owner_record_sha256: str
+    receipt_path: Path
+    receipt_sha256: str
+    completed_at: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "action": "exclude_empty_path_from_layout7_target",
+            "source_ledger_ref": self.namespace.ref,
+            "source_path": self.path.relative_to(self.namespace.data_dir).as_posix(),
+            "legacy_task_id": self.legacy_task_id,
+            "candidate_fingerprint": self.candidate_fingerprint,
+            "historical_owner": {
+                "path": f"tasks/{self.historical_task_uuid}",
+                "task_uuid": str(self.historical_task_uuid),
+                "task_record_sha256": self.owner_record_sha256,
+            },
+            "receipt_path": self.receipt_path.relative_to(
+                self.namespace.data_dir
+            ).as_posix(),
+            "receipt_sha256": self.receipt_sha256,
+            "completed_at": self.completed_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class CompletedReceiptRecovery:
     reallocated: tuple[ReallocatedTask, ...]
+    empty_paths: tuple[EmptyReappearedTaskPath, ...]
     blockers: tuple[dict[str, object], ...]
 
     @property
     def task_uuids_by_path(self) -> dict[Path, UUID]:
         return {item.path: item.task_uuid for item in self.reallocated}
 
+    @property
+    def empty_path_fingerprints(self) -> dict[Path, str]:
+        return {item.path: item.candidate_fingerprint for item in self.empty_paths}
+
     def plan_rows(self) -> list[dict[str, object]]:
         return [item.to_dict() for item in self.reallocated]
+
+    def empty_path_plan_rows(self) -> list[dict[str, object]]:
+        return [item.to_dict() for item in self.empty_paths]
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -136,7 +177,7 @@ def _task_metadata(path: Path) -> tuple[dict[str, object], str] | None:
         return None
     try:
         metadata, body = read_front_matter_document(path)
-    except (OSError, ValueError, TypeError):
+    except (FrontMatterError, OSError, ValueError, TypeError):
         return None
     if not isinstance(metadata, dict) or not isinstance(body, str):
         return None
@@ -247,6 +288,12 @@ def _read_completed_receipt(
     )
 
 
+def _empty_directory_tree(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    return all(child.is_dir() and not child.is_symlink() for child in path.rglob("*"))
+
+
 def _candidate_from_receipt(
     namespace: Layout6Namespace,
     candidate_path: Path,
@@ -254,7 +301,7 @@ def _candidate_from_receipt(
     receipt_path: Path,
     receipt_sha256: str,
     completed_at: str,
-) -> _Candidate | dict[str, object]:
+) -> _Candidate | EmptyReappearedTaskPath | dict[str, object]:
     alias = candidate_path.name
     if (
         _legacy_number(alias) is None
@@ -273,46 +320,174 @@ def _candidate_from_receipt(
             "source_ledger_ref": namespace.ref,
             "path": str(candidate_path),
             "legacy_task_id": alias,
+            "required_evidence": (
+                "a complete receipt claim for this exact legacy task ID"
+            ),
         }
     historical_uuid = UUID(row["task_uuid"])
     historical_path = namespace.tasks_dir / str(historical_uuid)
-    historical_record = _task_metadata(historical_path / "task.md")
-    candidate_record = _task_metadata(candidate_path / "task.md")
-    if (
-        historical_path.is_symlink()
-        or not historical_path.is_dir()
-        or historical_record is None
-        or candidate_record is None
-    ):
+    historical_task_path = historical_path / "task.md"
+    if historical_path.is_symlink():
+        owner_failure = "owner_directory_is_symlink"
+    elif not historical_path.is_dir():
+        owner_failure = "owner_directory_missing_or_not_directory"
+    elif historical_task_path.is_symlink():
+        owner_failure = "owner_task_record_is_symlink"
+    elif not historical_task_path.is_file():
+        owner_failure = "owner_task_record_missing_or_not_file"
+    else:
+        owner_failure = None
+    historical_record = (
+        _task_metadata(historical_task_path) if owner_failure is None else None
+    )
+    if owner_failure is None and historical_record is None:
+        owner_failure = "owner_task_record_unreadable_or_invalid"
+    if owner_failure is not None:
         return {
             "code": "completed_receipt_owner_invalid",
             "source_ledger_ref": namespace.ref,
             "path": str(candidate_path),
+            "legacy_task_id": alias,
             "historical_owner": str(historical_path),
+            "historical_task_path": str(historical_task_path),
+            "owner_failure": owner_failure,
+            "receipt_path": str(receipt_path),
+            "receipt_sha256": receipt_sha256,
+            "required_evidence": (
+                "a regular, readable historical task.md at the receipt's UUID owner"
+            ),
         }
+    assert historical_record is not None
     historical_metadata, _ = historical_record
+    owner_mismatches = {
+        "object_type": {
+            "expected": "task",
+            "actual": historical_metadata.get("object_type"),
+        },
+        "id": {"expected": alias, "actual": historical_metadata.get("id")},
+        "task_uuid": {
+            "expected": str(historical_uuid),
+            "actual": historical_metadata.get("task_uuid"),
+        },
+        "legacy_task_id": {
+            "expected": alias,
+            "actual": historical_metadata.get("legacy_task_id"),
+        },
+    }
+    owner_mismatches = {
+        field: values
+        for field, values in owner_mismatches.items()
+        if values["actual"] != values["expected"]
+        and not (field in {"task_uuid", "legacy_task_id"} and values["actual"] is None)
+    }
+    if owner_mismatches:
+        return {
+            "code": "completed_receipt_owner_identity_invalid",
+            "source_ledger_ref": namespace.ref,
+            "path": str(historical_task_path),
+            "candidate_path": str(candidate_path),
+            "legacy_task_id": alias,
+            "historical_task_uuid": str(historical_uuid),
+            "field_mismatches": owner_mismatches,
+            "receipt_path": str(receipt_path),
+            "receipt_sha256": receipt_sha256,
+        }
+
+    task_path = candidate_path / "task.md"
+    if task_path.is_symlink():
+        return {
+            "code": "unsafe_reappeared_task_path",
+            "source_ledger_ref": namespace.ref,
+            "path": str(task_path),
+            "legacy_task_id": alias,
+            "reason": "candidate_task_record_is_symlink",
+        }
+    candidate_record = _task_metadata(task_path)
+    if candidate_record is None:
+        fingerprint = path_digest(candidate_path)
+        if fingerprint is None:
+            return {
+                "code": "unsafe_reappeared_task_path",
+                "source_ledger_ref": namespace.ref,
+                "path": str(candidate_path),
+                "legacy_task_id": alias,
+                "reason": "candidate_tree_contains_symlink_or_unsupported_entry",
+            }
+        if task_path.exists():
+            return {
+                "code": "completed_receipt_candidate_record_invalid",
+                "source_ledger_ref": namespace.ref,
+                "path": str(task_path),
+                "candidate_path": str(candidate_path),
+                "legacy_task_id": alias,
+                "historical_owner": str(historical_path),
+                "candidate_fingerprint": fingerprint,
+                "required_evidence": (
+                    "a readable candidate task.md with matching identity fields"
+                ),
+            }
+        if not task_path.exists() and _empty_directory_tree(candidate_path):
+            return EmptyReappearedTaskPath(
+                namespace=namespace,
+                path=candidate_path,
+                legacy_task_id=alias,
+                historical_task_uuid=historical_uuid,
+                candidate_fingerprint=fingerprint,
+                owner_record_sha256=hashlib.sha256(
+                    historical_task_path.read_bytes()
+                ).hexdigest(),
+                receipt_path=receipt_path,
+                receipt_sha256=receipt_sha256,
+                completed_at=completed_at,
+            )
+        return {
+            "code": "completed_receipt_candidate_record_missing",
+            "source_ledger_ref": namespace.ref,
+            "path": str(candidate_path),
+            "candidate_task_path": str(task_path),
+            "legacy_task_id": alias,
+            "historical_owner": str(historical_path),
+            "candidate_fingerprint": fingerprint,
+            "candidate_entries": [
+                {
+                    "path": child.relative_to(candidate_path).as_posix(),
+                    "kind": "directory" if child.is_dir() else "file",
+                }
+                for child in sorted(candidate_path.rglob("*"))
+            ],
+            "required_evidence": (
+                "an empty directory tree with no payload, or a valid candidate task.md"
+            ),
+        }
     metadata, _ = candidate_record
-    if (
-        historical_metadata.get("object_type") != "task"
-        or historical_metadata.get("id") != alias
-        or historical_metadata.get("task_uuid") not in (None, str(historical_uuid))
-        or historical_metadata.get("legacy_task_id") not in (None, alias)
-        or metadata.get("object_type") != "task"
-        or metadata.get("id") != alias
-        or metadata.get("task_uuid") is not None
-        or metadata.get("legacy_task_id") not in (None, alias)
-    ):
+    candidate_mismatches = {
+        "object_type": {"expected": "task", "actual": metadata.get("object_type")},
+        "id": {"expected": alias, "actual": metadata.get("id")},
+        "task_uuid": {"expected": None, "actual": metadata.get("task_uuid")},
+        "legacy_task_id": {
+            "expected": alias,
+            "actual": metadata.get("legacy_task_id"),
+        },
+    }
+    candidate_mismatches = {
+        field: values
+        for field, values in candidate_mismatches.items()
+        if values["actual"] != values["expected"]
+        and not (field == "legacy_task_id" and values["actual"] is None)
+    }
+    if candidate_mismatches:
         return {
             "code": "completed_receipt_identity_invalid",
             "source_ledger_ref": namespace.ref,
-            "path": str(candidate_path / "task.md"),
+            "path": str(task_path),
             "legacy_task_id": alias,
+            "historical_owner": str(historical_path),
+            "record_role": "candidate",
+            "field_mismatches": candidate_mismatches,
         }
     candidate_created = _timestamp(metadata.get("created_at"))
     historical_created = _timestamp(historical_metadata.get("created_at"))
     receipt_boundary = _timestamp(completed_at)
-    task_path = candidate_path / "task.md"
-    historical_task_path = historical_path / "task.md"
     if (
         candidate_created is None
         or historical_created is None
@@ -326,6 +501,9 @@ def _candidate_from_receipt(
             "source_ledger_ref": namespace.ref,
             "path": str(candidate_path),
             "legacy_task_id": alias,
+            "candidate_created_at": metadata.get("created_at"),
+            "receipt_completed_at": completed_at,
+            "historical_created_at": historical_metadata.get("created_at"),
         }
     fingerprint = path_digest(candidate_path)
     created_at = metadata.get("created_at")
@@ -334,6 +512,8 @@ def _candidate_from_receipt(
             "code": "unsafe_reappeared_task_path",
             "source_ledger_ref": namespace.ref,
             "path": str(candidate_path),
+            "legacy_task_id": alias,
+            "reason": "candidate_tree_contains_symlink_or_unsupported_entry",
         }
     return _Candidate(
         namespace=namespace,
@@ -427,6 +607,7 @@ def plan_completed_receipt_recovery(
     project_root: Path | None = None,
 ) -> CompletedReceiptRecovery:
     candidates: list[_Candidate] = []
+    empty_paths: list[EmptyReappearedTaskPath] = []
     blockers: list[dict[str, object]] = []
     receipt_uuids: list[UUID] = []
     for namespace in namespaces:
@@ -456,19 +637,23 @@ def plan_completed_receipt_recovery(
                 receipt_sha256,
                 completed_at,
             )
-            if isinstance(candidate, dict):
+            if isinstance(candidate, EmptyReappearedTaskPath):
+                empty_paths.append(candidate)
+            elif isinstance(candidate, dict):
                 blockers.append(candidate)
             else:
                 candidates.append(candidate)
-    if candidates and project_root is not None:
+    if (candidates or empty_paths) and project_root is not None:
         blockers.extend(_git_conflict_blockers(project_root))
     if not candidates:
-        return CompletedReceiptRecovery((), tuple(blockers))
+        return CompletedReceiptRecovery((), tuple(empty_paths), tuple(blockers))
     try:
         project = str(UUID(project_uuid))
     except ValueError:
         return CompletedReceiptRecovery(
-            (), (*blockers, {"code": "invalid_project_uuid", "value": project_uuid})
+            (),
+            tuple(empty_paths),
+            (*blockers, {"code": "invalid_project_uuid", "value": project_uuid}),
         )
     timestamp_ms = (
         max(
@@ -518,7 +703,9 @@ def plan_completed_receipt_recovery(
                 created_at=candidate.created_at,
             )
         )
-    return CompletedReceiptRecovery(tuple(reallocated), tuple(blockers))
+    return CompletedReceiptRecovery(
+        tuple(reallocated), tuple(empty_paths), tuple(blockers)
+    )
 
 
 def _metadata_created_at(path: Path) -> str | None:

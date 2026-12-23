@@ -35,6 +35,10 @@ five exercise blocking paths. These scenarios supplement safety coverage and do 
 count as historical release-tag coverage. The historical benchmark remains the
 separate evidence for formats produced by released versions.
 
+The layout-6 empty-shell regression is separate synthetic coverage: the source has
+a completed v5-to-v6 receipt and a verified UUID owner, but no released producer
+of later empty alias shells is established. It is not historical tag coverage.
+
 ### Ledgercore mount ownership invariant
 
 A healthy Taskledger layout 7 project must validate every actual Ledgercore-declared
@@ -63,11 +67,30 @@ receipts, migration journal, backups, task content, and source remain unchanged.
 
 Recovery safety contracts:
 
+- A complete layout-5-to-6 receipt may leave numeric task-path shells after the
+  UUID owner was moved. Accept a shell only when it is a non-symlink directory
+  tree with no payload, the receipt claims that exact legacy ID, and the UUID
+  owner record is present and non-conflicting. The content-bound plan records
+  the shell, receipt, and owner hashes; apply rechecks them. The shell is
+  excluded from layout-7 tasks but retained in the pre-migration backup. Any
+  payload, unsafe entry, or conflicting owner remains blocked. An accepted
+  empty shell needs no attribution decision.
 - Relationship aliases are backfilled only when ownership is unambiguous. Multiple
   candidates block instead of choosing by ordering or timestamp.
 - Grouped event attribution is source-fingerprint-bound, records group and map
   provenance, requires exact event coverage, and preserves original event bytes.
   Stale or overlapping decisions block.
+- Workspace-snapshot owner conflicts require an explicit `workspace_snapshots[]`
+  decision in a reviewed attribution map. Write the template outside managed mounts:
+  `ledgermigrate attribution-template --tool taskledger --project PROJECT --output PATH`.
+  Fill `task_uuid` only with a listed candidate, then replan using
+  `ledgermigrate plan --tool taskledger --project PROJECT --input-file attribution_map=PATH`.
+  Review the blocker-free plan and apply that exact plan file with
+  `ledgermigrate apply --plan PLAN_PATH`, then run
+  `ledgermigrate verify --tool taskledger --project PROJECT`. The decision binds the
+  source fingerprint, ledger reference, relative path, source hash, and candidate UUID.
+  Missing, stale, and non-candidate decisions remain blockers. Apply records the selected
+  owner and review basis while copying snapshot bytes unchanged.
 - Active-task pointer recovery requires an explicit reviewed clear or UUID rebind.
   Running runs and protected symlink paths block. The transaction journal binds
   exact source/staged pointer bytes to verified runtime backups.

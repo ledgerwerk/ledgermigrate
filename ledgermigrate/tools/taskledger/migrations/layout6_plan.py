@@ -28,6 +28,7 @@ from ....errors import PlanError
 from ....models import ProviderPlanResult
 from ..context import TaskledgerContext
 from .layout6_attribution import (
+    REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES,
     ReviewedLayout6Attributions,
     ReviewedLayout6IncompleteTaskIdentity,
     load_layout6_attribution_map_bytes,
@@ -1137,7 +1138,7 @@ def _layout6_source_summary(
     reviewable_snapshots = [
         item
         for item in snapshot_assessment.blockers
-        if item.get("code") == "ambiguous_workspace_snapshot_owner"
+        if item.get("code") in REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES
     ]
     attribution_remediation = None
     if (
@@ -1408,8 +1409,12 @@ def build_layout6_provider_plan(
     reallocated_task_uuids = {
         item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
     }
+    empty_path_fingerprints = completed_receipt_recovery.empty_path_fingerprints
     initial_inventory = scan_layout6_tasks(
-        namespaces, context.project_uuid, reallocated_task_uuids
+        namespaces,
+        context.project_uuid,
+        reallocated_task_uuids,
+        empty_receipt_path_fingerprints=empty_path_fingerprints,
     )
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
     incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
@@ -1448,6 +1453,7 @@ def build_layout6_provider_plan(
                 context.project_uuid,
                 {**reallocated_task_uuids, **identity_reallocations},
                 uuid_alias_mappings,
+                empty_receipt_path_fingerprints=empty_path_fingerprints,
             )
     inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
         inventory,
@@ -1741,6 +1747,9 @@ def build_layout6_provider_plan(
     ):
         row["proposed_task_id"] = inventory.project_aliases[item.task_uuid]
     source_summary["completed_receipt_reallocations"] = recovery_rows
+    source_summary["completed_receipt_empty_paths"] = (
+        completed_receipt_recovery.empty_path_plan_rows()
+    )
     source_summary["reviewed_active_pointer_resolution"] = (
         reviewed_active_pointer_resolution
     )
@@ -1916,7 +1925,7 @@ def write_layout6_attribution_template_for_context(
             if isinstance(row, dict)
         ),
         "snapshot_decision_count": sum(
-            row.get("code") == "ambiguous_workspace_snapshot_owner"
+            row.get("code") in REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES
             for row in unresolved_snapshots
             if isinstance(row, dict)
         ),

@@ -921,6 +921,123 @@ def test_active_lock_produces_an_actionable_blocked_plan(
     assert lock_blocker["active"] == [str(lock_path)]
 
 
+def test_attribution_template_includes_snapshot_owner_conflicts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    old_owner_uuid = _write_task(context, "task-0003")
+    old_task_record = (
+        context.mounts["data"]
+        / "ledgers"
+        / "main"
+        / "tasks"
+        / old_owner_uuid
+        / "task.md"
+    )
+    old_task_record.write_text(
+        old_task_record.read_text(encoding="utf-8").replace(
+            "slug: task-0003\n",
+            "slug: task-0003\nlegacy_task_id: task-0003\n",
+        ),
+        encoding="utf-8",
+    )
+    run_owner_uuid = _write_task(context, "task-0057")
+    run_path = (
+        context.mounts["data"]
+        / "ledgers"
+        / "main"
+        / "tasks"
+        / run_owner_uuid
+        / "runs"
+        / "run-0003.md"
+    )
+    run_path.parent.mkdir()
+    snapshot_ref = (
+        "runtime/checkouts/main/workspace-snapshots/"
+        "task-0003/run-0003.workspace-snapshot.json"
+    )
+    run_path.write_text(
+        "---\nschema_version: 1\nobject_type: run\n"
+        "run_id: run-0003\ntask_id: task-0057\n"
+        f"workspace_snapshot_ref: {snapshot_ref}\n---\n",
+        encoding="utf-8",
+    )
+    snapshot_path = context.mounts["runtime"] / snapshot_ref.removeprefix("runtime/")
+    snapshot_path.parent.mkdir(parents=True)
+    snapshot_bytes = b'{"entries":[]}\n'
+    snapshot_path.write_bytes(snapshot_bytes)
+
+    provider = TaskledgerProvider()
+    blocked = build_plan(provider, context.project_root)
+    blockers = blocked.provider_data["migration_plan"]["blockers"]
+    assert (
+        blocked.provider_data["migration_plan"]["source"]["workspace_snapshot_count"]
+        == 1
+    )
+    assert any(
+        item["code"] == "workspace_snapshot_owner_conflict" for item in blockers
+    ), blockers
+    blocker = next(
+        item for item in blockers if item["code"] == "workspace_snapshot_owner_conflict"
+    )
+    assert blocker["candidate_task_uuids"] == sorted((old_owner_uuid, run_owner_uuid))
+    assert (
+        blocked.provider_data["migration_plan"]["source"]["attribution_remediation"][
+            "workspace_snapshot_count"
+        ]
+        == 1
+    )
+
+    template_path = tmp_path / "snapshot-attribution-template.yaml"
+    result = provider.write_attribution_template(context.project_root, template_path)
+    template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+    assert result["snapshot_decision_count"] == 1
+    decision = template["workspace_snapshots"][0]
+    assert decision["relative_path"] == ("task-0003/run-0003.workspace-snapshot.json")
+    assert decision["source_sha256"] == hashlib.sha256(snapshot_bytes).hexdigest()
+    assert decision["task_uuid"] == ""
+    assert old_owner_uuid in template_path.read_text(encoding="utf-8")
+    assert run_owner_uuid in template_path.read_text(encoding="utf-8")
+    decision["task_uuid"] = run_owner_uuid
+    reviewed_path = tmp_path / "reviewed-snapshot-attribution.yaml"
+    reviewed_path.write_text(
+        yaml.safe_dump(template, sort_keys=False), encoding="utf-8"
+    )
+    reviewed = build_plan(
+        provider,
+        context.project_root,
+        inputs={"attribution_map": str(reviewed_path)},
+    )
+    migration_plan = reviewed.provider_data["migration_plan"]
+    assert migration_plan["blockers"] == []
+    source = migration_plan["source"]
+    assert source["reviewed_attribution"]["snapshot_decision_count"] == 1
+    resolution = source["workspace_snapshot_resolutions"][0]
+    assert resolution["task_uuid"] == run_owner_uuid
+    assert resolution["basis"] == "operator_reviewed_layout_migration"
+    assert resolution["referenced_by"][0]["owner_task_uuid"] == run_owner_uuid
+
+    applied = apply_plan(provider, reviewed)
+    assert applied.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    migrated_snapshot = (
+        context.mounts["runtime"]
+        / "workspace-snapshots"
+        / run_owner_uuid
+        / snapshot_path.name
+    )
+    assert migrated_snapshot.read_bytes() == snapshot_bytes
+    receipt = json.loads(
+        Path(applied.provider_receipt_path).read_text(encoding="utf-8")
+    )
+    assert receipt["reviewed_attribution"]["snapshot_decision_count"] == 1
+    assert receipt["workspace_snapshot_resolutions"][0]["task_uuid"] == run_owner_uuid
+    assert (
+        receipt["workspace_snapshot_resolutions"][0]["basis"]
+        == "operator_reviewed_layout_migration"
+    )
+
+
 def test_attribution_template_is_written_outside_mounts(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -2175,6 +2292,81 @@ def test_apply_does_not_overwrite_unmanaged_targets(
     assert metadata["storage_layout_version"] == 6
 
 
+def test_empty_reappeared_completed_receipt_path_migrates_with_backup(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    historical_uuid = str(uuid7())
+    _write_task(context, "task-0001", task_uuid=historical_uuid)
+    tasks = context.mounts["data"] / "ledgers" / "main" / "tasks"
+    candidate = tasks / "task-0001"
+    for name in (
+        "audit",
+        "handoffs",
+        "links",
+        "questions",
+        "requirements",
+        "reviews",
+    ):
+        (candidate / name).mkdir(parents=True)
+    receipt = {
+        "schema_version": 1,
+        "object_type": "task_directory_migration",
+        "from_layout": 5,
+        "to_layout": 6,
+        "status": "complete",
+        "completed_at": "2025-01-02T00:00:00+00:00",
+        "task_renames": [
+            {
+                "old": "tasks/task-0001",
+                "new": f"tasks/{historical_uuid}",
+                "legacy_task_id": "task-0001",
+                "task_uuid": historical_uuid,
+            }
+        ],
+        "tombstone_renames": [],
+        "reservation_creates": [],
+    }
+    receipt_path = tasks.parent / "task-directory-migration-v5-to-v6.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    receipt_bytes = receipt_path.read_bytes()
+    provider = TaskledgerProvider()
+
+    plan = build_plan(provider, context.project_root)
+
+    assert plan.blockers == ()
+    source = plan.provider_data["migration_plan"]["source"]
+    empty_paths = source["completed_receipt_empty_paths"]
+    assert len(empty_paths) == 1
+    assert empty_paths[0]["legacy_task_id"] == "task-0001"
+    data_backup = next(
+        Path(item["backup"])
+        for item in plan.provider_data["migration_plan"]["physical_backups"]
+        if "data" in item["logical_roles"]
+    )
+    assert not data_backup.exists()
+    stale_payload = candidate / "audit" / "new-evidence.md"
+    stale_payload.write_text("source changed after planning\n", encoding="utf-8")
+    with pytest.raises(ApplyError) as stale:
+        apply_plan(provider, plan)
+    assert stale.value.code == "LEDGERMIGRATE_STALE_PLAN"
+    assert not data_backup.exists()
+    stale_payload.unlink()
+    result = apply_plan(provider, plan)
+
+    assert result.status == "applied"
+    assert provider.verify_local(context.project_root).status == "current"
+    assert not candidate.exists()
+    target_task_path = context.mounts["data"] / "tasks" / historical_uuid / "task.md"
+    target_text = target_task_path.read_text(encoding="utf-8")
+    target_metadata = yaml.safe_load(target_text.split("---", 2)[1])
+    assert target_metadata["id"] == "task-0001"
+    assert "Task body." in target_text
+    assert (data_backup / "ledgers" / "main" / "tasks" / "task-0001" / "audit").is_dir()
+    receipt_backup = data_backup / "ledgers" / "main" / receipt_path.name
+    assert receipt_backup.read_bytes() == receipt_bytes
+
+
 def test_completed_receipt_reallocation_is_planned_and_applied(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -2881,6 +3073,67 @@ def test_layout6_preflight_recovery_rejects_nonreviewable_blocker(
     with pytest.raises(PlanError) as unavailable:
         provider.build_recovery_plan(plan)
     assert unavailable.value.code == "TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE"
+    assert unavailable.value.details["non_reviewable_blocker_codes"] == [
+        "locks_block_migration"
+    ]
+    assert unavailable.value.details["blockers"]
+    assert any("Do not apply" in item for item in unavailable.value.remediation)
+
+
+def test_layout6_recovery_error_explains_unreviewable_receipt_candidate(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    context = _context(tmp_path, monkeypatch)
+    historical_uuid = str(uuid7())
+    _write_task(context, "task-0001", task_uuid=historical_uuid)
+    tasks = context.mounts["data"] / "ledgers" / "main" / "tasks"
+    candidate = tasks / "task-0001"
+    payload = candidate / "audit" / "event.md"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("unattributed payload\n", encoding="utf-8")
+    receipt = {
+        "schema_version": 1,
+        "object_type": "task_directory_migration",
+        "from_layout": 5,
+        "to_layout": 6,
+        "status": "complete",
+        "completed_at": "2025-01-02T00:00:00+00:00",
+        "task_renames": [
+            {
+                "old": "tasks/task-0001",
+                "new": f"tasks/{historical_uuid}",
+                "legacy_task_id": "task-0001",
+                "task_uuid": historical_uuid,
+            }
+        ],
+        "tombstone_renames": [],
+        "reservation_creates": [],
+    }
+    (tasks.parent / "task-directory-migration-v5-to-v6.json").write_text(
+        json.dumps(receipt), encoding="utf-8"
+    )
+    provider = TaskledgerProvider()
+    plan = build_plan(provider, context.project_root)
+
+    with pytest.raises(PlanError) as unavailable:
+        provider.build_recovery_plan(plan)
+
+    assert unavailable.value.code == "TASKLEDGER_LAYOUT7_RECOVERY_UNAVAILABLE"
+    assert (
+        "completed_receipt_candidate_record_missing"
+        in unavailable.value.details["non_reviewable_blocker_codes"]
+    )
+    blocker = next(
+        item
+        for item in unavailable.value.details["blockers"]
+        if item.get("code") == "completed_receipt_candidate_record_missing"
+    )
+    assert blocker["candidate_entries"] == [
+        {"path": "audit", "kind": "directory"},
+        {"path": "audit/event.md", "kind": "file"},
+    ]
+    assert unavailable.value.remediation
+    assert any("Do not apply" in item for item in unavailable.value.remediation)
 
 
 def _planledger_incomplete_fixture(

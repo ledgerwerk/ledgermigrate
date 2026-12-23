@@ -95,6 +95,10 @@ _SNAPSHOT_KEYS = {
     "source_sha256",
     "task_uuid",
 }
+
+REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES = frozenset(
+    {"ambiguous_workspace_snapshot_owner", "workspace_snapshot_owner_conflict"}
+)
 _TASK_IDENTITY_KEYS_V2 = {"task_id", "candidate_sources", "canonical_task_uuid"}
 _TASK_IDENTITY_KEYS_V3 = _TASK_IDENTITY_KEYS_V2 | {"canonical_source_ledger_ref"}
 _CANDIDATE_SOURCE_KEYS = {"source_ledger_ref", "task_uuid"}
@@ -349,7 +353,7 @@ def _unresolved_snapshot_index(
 ) -> dict[tuple[str, str, str], dict[str, object]]:
     index: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in unresolved_snapshots:
-        if row.get("code") != "ambiguous_workspace_snapshot_owner":
+        if row.get("code") not in REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES:
             continue
         source_ref = row.get("source_ledger_ref")
         relative_path = row.get("relative_path")
@@ -1523,7 +1527,7 @@ def render_layout6_attribution_template(
         (
             row
             for row in unresolved_snapshots
-            if row.get("code") == "ambiguous_workspace_snapshot_owner"
+            if row.get("code") in REVIEWABLE_WORKSPACE_SNAPSHOT_BLOCKER_CODES
         ),
         key=lambda row: (
             _comment(row.get("source_ledger_ref")),

@@ -292,8 +292,12 @@ def _migration_sources(
     reallocated_task_uuids = {
         item.path: item.task_uuid for item in completed_receipt_recovery.reallocated
     }
+    empty_path_fingerprints = completed_receipt_recovery.empty_path_fingerprints
     initial_inventory = scan_layout6_tasks(
-        namespaces, context.project_uuid, reallocated_task_uuids
+        namespaces,
+        context.project_uuid,
+        reallocated_task_uuids,
+        empty_receipt_path_fingerprints=empty_path_fingerprints,
     )
     task_identity_candidates = reviewable_task_identity_groups(initial_inventory)
     incomplete_task_candidates = incomplete_identity_candidates(initial_inventory)
@@ -332,6 +336,7 @@ def _migration_sources(
                 context.project_uuid,
                 {**reallocated_task_uuids, **identity_reallocations},
                 uuid_alias_mappings,
+                empty_receipt_path_fingerprints=empty_path_fingerprints,
             )
     inventory, unresolved_incomplete_identities = resolve_incomplete_task_identities(
         inventory,
@@ -418,6 +423,8 @@ def _migration_sources(
     if (
         not isinstance(stored_source, dict)
         or stored_source.get("completed_receipt_reallocations") != recovery_rows
+        or stored_source.get("completed_receipt_empty_paths")
+        != completed_receipt_recovery.empty_path_plan_rows()
         or stored_source.get("completed_receipt_relationship_backfills")
         != completed_receipt_relationships
     ):

@@ -58,10 +58,12 @@ def _unresolved_events() -> list[dict[str, object]]:
     ]
 
 
-def _unresolved_snapshots() -> list[dict[str, object]]:
+def _unresolved_snapshots(
+    code: str = "ambiguous_workspace_snapshot_owner",
+) -> list[dict[str, object]]:
     return [
         {
-            "code": "ambiguous_workspace_snapshot_owner",
+            "code": code,
             "source_ledger_ref": "clean-start",
             "relative_path": "task-0003/run-0003.workspace-snapshot.json",
             "source_sha256": _SNAPSHOT_HASH,
@@ -117,6 +119,7 @@ def _load_map(
     payload: dict[str, object],
     *,
     fingerprint: str = _SOURCE_FINGERPRINT,
+    snapshot_code: str = "ambiguous_workspace_snapshot_owner",
 ) -> ReviewedLayout6Attributions:
     path = tmp_path / "attributions.yaml"
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -124,7 +127,7 @@ def _load_map(
         path,
         source_fingerprint=fingerprint,
         unresolved_events=_unresolved_events(),
-        unresolved_snapshots=_unresolved_snapshots(),
+        unresolved_snapshots=_unresolved_snapshots(snapshot_code),
     )
 
 
@@ -141,6 +144,32 @@ def test_layout6_attribution_loader_normalizes_and_hashes_reviewed_decisions(
     assert loaded.workspace_snapshots[0].task_uuid == UUID(_SECOND_UUID)
     assert loaded.summary()["event_decision_count"] == 1
     assert loaded.summary()["snapshot_decision_count"] == 1
+
+
+def test_layout6_attribution_loader_accepts_reviewed_snapshot_owner_conflict(
+    tmp_path: Path,
+) -> None:
+    snapshot_code = "workspace_snapshot_owner_conflict"
+    loaded = _load_map(tmp_path, _map_payload(), snapshot_code=snapshot_code)
+    assert loaded.workspace_snapshots[0].task_uuid == UUID(_SECOND_UUID)
+
+    payload = _map_payload()
+    payload["workspace_snapshots"][0]["source_sha256"] = "d" * 64
+    with pytest.raises(PlanError, match="currently unresolved snapshot"):
+        _load_map(tmp_path, payload, snapshot_code=snapshot_code)
+
+    payload = _map_payload()
+    payload["workspace_snapshots"][0]["task_uuid"] = str(uuid7())
+    with pytest.raises(PlanError, match="not a current candidate"):
+        _load_map(tmp_path, payload, snapshot_code=snapshot_code)
+
+    with pytest.raises(PlanError, match="source fingerprint is stale"):
+        _load_map(
+            tmp_path,
+            _map_payload(),
+            fingerprint="d" * 64,
+            snapshot_code=snapshot_code,
+        )
 
 
 def test_layout6_attribution_bytes_loader_uses_shared_validation(
@@ -293,10 +322,16 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
             "line_number": 8,
         }
     )
+    snapshots = _unresolved_snapshots()
+    conflict = _unresolved_snapshots("workspace_snapshot_owner_conflict")[0]
+    conflict["relative_path"] = "task-0004/run-0003.workspace-snapshot.json"
+    conflict["source_sha256"] = "d" * 64
+    snapshots.append(conflict)
+
     rendered = render_layout6_attribution_template(
         _SOURCE_FINGERPRINT,
         events,
-        _unresolved_snapshots(),
+        snapshots,
     )
     payload = yaml.safe_load(rendered)
 
@@ -308,12 +343,18 @@ def test_layout6_attribution_template_contains_all_reviewable_records() -> None:
     assert all(row["task_uuid"] == "" for row in payload["events"])
     assert payload["schema_version"] == 4
     assert payload["task_identity_groups"] == []
-    assert len(payload["workspace_snapshots"]) == 1
-    assert payload["workspace_snapshots"][0]["task_uuid"] == ""
+    assert len(payload["workspace_snapshots"]) == 2
+    assert [row["relative_path"] for row in payload["workspace_snapshots"]] == [
+        "task-0003/run-0003.workspace-snapshot.json",
+        "task-0004/run-0003.workspace-snapshot.json",
+    ]
+    assert all(row["task_uuid"] == "" for row in payload["workspace_snapshots"])
+    assert payload["workspace_snapshots"][1]["source_sha256"] == "d" * 64
     assert "claim_strengths" in rendered
     assert "run-0003.md" in rendered
     assert _EVENT_HASH in rendered
     assert _SNAPSHOT_HASH in rendered
+    assert "d" * 64 in rendered
 
 
 def test_layout6_attribution_reviews_cross_namespace_task_identities() -> None:
