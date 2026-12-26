@@ -1,0 +1,1738 @@
+ docs/PORTING.md                                    |  11 +
+ ledgermigrate/benchmark/runner.py                  |   1 +
+ ledgermigrate/cli.py                               |  22 +
+ ledgermigrate/provider.py                          |   9 +
+ .../taskledger/migrations/layout5_lock_review.py   | 584 +++++++++++++++++++++
+ .../migrations/layout5_uuid_migration.py           | 435 ++++++++++++++-
+ ledgermigrate/tools/taskledger/provider.py         | 117 ++++-
+ tests/test_benchmark.py                            |   1 +
+ tests/test_cli.py                                  |  35 ++
+ tests/test_taskledger_layout5_migration.py         | 236 ++++++++-
+ 10 files changed, 1410 insertions(+), 41 deletions(-)
+
+diff --git a/docs/PORTING.md b/docs/PORTING.md
+index d8a1844..dbcc196 100644
+--- a/docs/PORTING.md
++++ b/docs/PORTING.md
+@@ -91,6 +91,17 @@ Recovery safety contracts:
+   source fingerprint, ledger reference, relative path, source hash, and candidate UUID.
+   Missing, stale, and non-candidate decisions remain blockers. Apply records the selected
+   owner and review basis while copying snapshot bytes unchanged.
++- Layout-5 checkout locks are read from authoritative runtime lock files. A nonempty
++  `active_locks.json` is only a derived-index warning. Generate a source-bound
++  review template with `ledgermigrate lock-resolution-template`, passing
++  `--tool taskledger`, `--project PROJECT`, and `--output PATH`.
++  stopped. Only an expired lock paired with the latest running implementation can
++  be reviewed. Confirm that the holder is inactive and implementation is complete,
++  then provide concrete activity-check evidence, reviewer, timestamp, and reason.
++  Replan with `--input-file lock_resolution=PATH`. Active or malformed locks remain
++  blockers. Apply archives the exact lock bytes under the migration data mount and
++  removes the lock from the active runtime path. Inspect the plan and archive
++  evidence before applying.
+ - Active-task pointer recovery requires an explicit reviewed clear or UUID rebind.
+   Running runs and protected symlink paths block. The transaction journal binds
+   exact source/staged pointer bytes to verified runtime backups.
+diff --git a/ledgermigrate/benchmark/runner.py b/ledgermigrate/benchmark/runner.py
+index 7b1d680..95c0e30 100644
+--- a/ledgermigrate/benchmark/runner.py
++++ b/ledgermigrate/benchmark/runner.py
+@@ -75,6 +75,7 @@ def _case_environment(case_root: Path) -> dict[str, str]:
+     env = os.environ.copy()
+     env.update(
+         {
++            "PWD": str(case_root / "workspace"),
+             "HOME": str(home),
+             "XDG_CONFIG_HOME": str(home / ".config"),
+             "XDG_DATA_HOME": str(home / ".local" / "share"),
+diff --git a/ledgermigrate/cli.py b/ledgermigrate/cli.py
+index bbce391..0aed7a0 100644
+--- a/ledgermigrate/cli.py
++++ b/ledgermigrate/cli.py
+@@ -197,6 +197,28 @@ def attribution_template_command(
+         raise typer.Exit(2) from exc
+ 
+ 
++@app.command("lock-resolution-template")
++def lock_resolution_template_command(
++    tool: str = typer.Option(..., "--tool"),
++    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
++    output: Path = typer.Option(..., "--output"),  # noqa: B008
++    as_json: bool = typer.Option(False, "--json"),
++) -> None:
++    try:
++        template = get_provider(tool).build_lock_resolution_template(project)
++        write_json(output, template)
++        _emit({"ok": True, "output": str(output), "template": template}, as_json)
++    except LedgerMigrateError as exc:
++        _emit_error(exc, as_json)
++        raise typer.Exit(2) from exc
++    except KeyError as exc:
++        error = LedgerMigrateError(
++            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
++        )
++        _emit_error(error, as_json)
++        raise typer.Exit(2) from exc
++
++
+ @app.command("apply")
+ def apply_command(
+     plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008
+diff --git a/ledgermigrate/provider.py b/ledgermigrate/provider.py
+index 1e223c6..9ac35c4 100644
+--- a/ledgermigrate/provider.py
++++ b/ledgermigrate/provider.py
+@@ -80,6 +80,15 @@ class ToolProvider(ABC):
+             code="LEDGERMIGRATE_ATTRIBUTION_TEMPLATE_UNSUPPORTED",
+         )
+ 
++    def build_lock_resolution_template(
++        self, project_root: Path
++    ) -> Mapping[str, object]:
++        del project_root
++        raise PlanError(
++            f"Provider {self.name} does not support lock-resolution templates.",
++            code="LEDGERMIGRATE_LOCK_RESOLUTION_TEMPLATE_UNSUPPORTED",
++        )
++
+     def apply_step(
+         self, context: MigrationContext, step: StepSpec
+     ) -> StepApplyResult | None:
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout5_lock_review.py b/ledgermigrate/tools/taskledger/migrations/layout5_lock_review.py
+new file mode 100644
+index 0000000..e1db7f2
+--- /dev/null
++++ b/ledgermigrate/tools/taskledger/migrations/layout5_lock_review.py
+@@ -0,0 +1,584 @@
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any
++
++import yaml
++from ledgercore.frontmatter import (
++    read_front_matter_document,
++    render_front_matter_text,
++    split_front_matter_text,
++)
++
++from ....errors import PlanError
++from ..context import TaskledgerContext, fingerprint_mounts
++
++
++def _sha256(path: Path) -> str:
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def _read_record(path: Path, object_type: str) -> dict[str, Any]:
++    if path.is_symlink() or not path.is_file():
++        raise ValueError(f"missing or unsafe {object_type} record")
++    metadata, _body = read_front_matter_document(path)
++    if not isinstance(metadata, dict) or metadata.get("object_type") != object_type:
++        raise ValueError(f"invalid {object_type} record")
++    return dict(metadata)
++
++
++def _lock_paths(context: TaskledgerContext) -> list[tuple[str, Path]]:
++    checkouts = context.mounts["runtime"] / "checkouts"
++    if not checkouts.is_dir() or checkouts.is_symlink():
++        return []
++    return sorted(
++        ((path.parents[1].name, path) for path in checkouts.glob("*/locks/*.yaml")),
++        key=lambda item: str(item[1]),
++    )
++
++
++def scan_legacy_locks(
++    context: TaskledgerContext,
++) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
++    blockers: list[dict[str, Any]] = []
++    candidates: list[dict[str, Any]] = []
++    now = datetime.now(timezone.utc)
++
++    for ledger_ref, lock_path in _lock_paths(context):
++        if lock_path.is_symlink():
++            blockers.append(
++                {"code": "invalid_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++        try:
++            lock = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
++        except (OSError, UnicodeError, yaml.YAMLError):
++            blockers.append(
++                {"code": "invalid_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++        required = ("lock_id", "task_id", "run_id", "stage", "created_at", "reason")
++        holder = lock.get("holder") if isinstance(lock, dict) else None
++        if (
++            not isinstance(lock, dict)
++            or lock.get("object_type") != "lock"
++            or lock.get("schema_version") not in (1, 2)
++            or any(
++                not isinstance(lock.get(key), str) or not lock[key] for key in required
++            )
++            or not isinstance(holder, dict)
++        ):
++            blockers.append(
++                {"code": "invalid_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++
++        task_id = lock["task_id"]
++        run_id = lock["run_id"]
++        if (
++            lock_path.parent.name == "locks"
++            and lock_path.stem.startswith("task-")
++            and lock_path.stem != task_id
++        ):
++            blockers.append(
++                {
++                    "code": "legacy_task_lock_identity_mismatch",
++                    "path": str(lock_path),
++                    "task_id": task_id,
++                }
++            )
++            continue
++        task_path = (
++            context.mounts["data"]
++            / "ledgers"
++            / ledger_ref
++            / "tasks"
++            / task_id
++            / "task.md"
++        )
++        run_path = task_path.parent / "runs" / f"{run_id}.md"
++        try:
++            task = _read_record(task_path, "task")
++            run = _read_record(run_path, "run")
++        except (OSError, ValueError, TypeError, UnicodeError, yaml.YAMLError) as exc:
++            blockers.append(
++                {
++                    "code": "legacy_task_lock_record_unverifiable",
++                    "ledger_ref": ledger_ref,
++                    "path": str(lock_path),
++                    "task_id": task_id,
++                    "run_id": run_id,
++                    "message": str(exc),
++                }
++            )
++            continue
++        if (
++            task.get("id") != task_id
++            or run.get("task_id") != task_id
++            or run.get("run_id") != run_id
++            or run.get("run_type") != lock.get("run_type")
++        ):
++            blockers.append(
++                {
++                    "code": "legacy_task_lock_run_identity_mismatch",
++                    "ledger_ref": ledger_ref,
++                    "path": str(lock_path),
++                    "task_id": task_id,
++                    "run_id": run_id,
++                }
++            )
++            continue
++
++        expires_at = lock.get("expires_at")
++        if not isinstance(expires_at, str):
++            blockers.append(
++                {"code": "unverifiable_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++        try:
++            expiration = datetime.fromisoformat(expires_at)
++        except ValueError:
++            blockers.append(
++                {"code": "invalid_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++        if expiration.tzinfo is None:
++            blockers.append(
++                {"code": "invalid_legacy_task_lock", "path": str(lock_path)}
++            )
++            continue
++        if expiration > now:
++            blockers.append(
++                {
++                    "code": "active_legacy_task_lock",
++                    "ledger_ref": ledger_ref,
++                    "path": str(lock_path),
++                    "task_id": task_id,
++                    "run_id": run_id,
++                    "lock_id": lock["lock_id"],
++                }
++            )
++            continue
++
++        if run.get("status") == "running":
++            if (
++                lock.get("stage") != "implementing"
++                or run.get("run_type") != "implementation"
++                or task.get("status_stage") != "implementing"
++                or task.get("latest_implementation_run") != run_id
++            ):
++                blockers.append(
++                    {
++                        "code": "legacy_task_lock_run_state_mismatch",
++                        "ledger_ref": ledger_ref,
++                        "path": str(lock_path),
++                        "task_id": task_id,
++                        "run_id": run_id,
++                    }
++                )
++                continue
++            candidates.append(
++                {
++                    "ledger_ref": ledger_ref,
++                    "task_id": task_id,
++                    "run_id": run_id,
++                    "lock_id": lock["lock_id"],
++                    "lock_path": lock_path,
++                    "task_path": task_path,
++                    "run_path": run_path,
++                    "lock_sha256": _sha256(lock_path),
++                    "task_sha256": _sha256(task_path),
++                    "run_sha256": _sha256(run_path),
++                }
++            )
++        elif task.get("status_stage") == "implementing":
++            blockers.append(
++                {
++                    "code": "legacy_task_lock_run_state_mismatch",
++                    "ledger_ref": ledger_ref,
++                    "path": str(lock_path),
++                    "task_id": task_id,
++                    "run_id": run_id,
++                }
++            )
++
++    return blockers, candidates
++
++
++def active_lock_index_findings(
++    index_root: Path,
++) -> tuple[list[dict[str, Any]], list[str]]:
++    blockers: list[dict[str, Any]] = []
++    warnings: list[str] = []
++    if not index_root.exists():
++        return blockers, warnings
++    for path in sorted(index_root.rglob("active_locks.json")):
++        if path.is_symlink():
++            blockers.append({"code": "symlink_active_lock_index", "path": str(path)})
++            continue
++        try:
++            value = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, UnicodeError, json.JSONDecodeError):
++            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
++            continue
++        entries = (
++            value
++            if isinstance(value, list)
++            else value.get("locks")
++            if isinstance(value, dict)
++            else None
++        )
++        if not isinstance(entries, list):
++            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
++        elif entries:
++            warnings.append(
++                f"Derived active-lock index {path} contains {len(entries)} entries; "
++                "authoritative lock records were inspected; the index will be rebuilt."
++            )
++    return blockers, warnings
++
++
++def lock_resolution_template(context: TaskledgerContext) -> dict[str, Any]:
++    blockers, candidates = scan_legacy_locks(context)
++    index_blockers, index_warnings = active_lock_index_findings(
++        context.mounts["indexes"]
++    )
++    blockers.extend(index_blockers)
++    return {
++        "schema_version": 1,
++        "object_type": "taskledger_layout5_lock_resolution",
++        "project_uuid": context.project_uuid,
++        "source_fingerprint": fingerprint_mounts(context.mounts),
++        "review_instructions": (
++            "Only expired locks paired with the latest running implementation can be "
++            "reviewed. Expiry alone does not prove that the worker is inactive. Verify "
++            "the exact holder/process state and confirm implementation completion. "
++            "Active or malformed locks cannot be overridden. Provide reviewer, time, "
++            "evidence, and reason for the decision."
++        ),
++        "blockers": blockers,
++        "warnings": index_warnings,
++        "decisions": [
++            {
++                "ledger_ref": item["ledger_ref"],
++                "task_id": item["task_id"],
++                "run_id": item["run_id"],
++                "lock_id": item["lock_id"],
++                "lock_sha256": item["lock_sha256"],
++                "task_sha256": item["task_sha256"],
++                "run_sha256": item["run_sha256"],
++                "action": "finish_implementation",
++                "implementation_complete": False,
++                "holder_inactive_confirmed": False,
++                "activity_check_evidence": "",
++                "reviewed_by": "",
++                "reviewed_at": "",
++                "reason": "",
++            }
++            for item in candidates
++        ],
++    }
++
++
++def reviewed_lock_decisions(
++    context: TaskledgerContext,
++    candidates: list[dict[str, Any]],
++    content: str | None,
++) -> list[dict[str, Any]]:
++    if content is None:
++        return []
++    try:
++        document = json.loads(content)
++    except json.JSONDecodeError as exc:
++        raise PlanError(
++            "Taskledger legacy lock resolution must be valid JSON.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++        ) from exc
++    if (
++        not isinstance(document, dict)
++        or set(document)
++        != {
++            "schema_version",
++            "object_type",
++            "project_uuid",
++            "source_fingerprint",
++            "review_instructions",
++            "blockers",
++            "warnings",
++            "decisions",
++        }
++        or document.get("schema_version") != 1
++        or document.get("object_type") != "taskledger_layout5_lock_resolution"
++        or document.get("project_uuid") != context.project_uuid
++        or document.get("source_fingerprint") != fingerprint_mounts(context.mounts)
++        or not isinstance(document.get("blockers"), list)
++        or not isinstance(document.get("warnings"), list)
++        or not isinstance(document.get("decisions"), list)
++    ):
++        raise PlanError(
++            "Taskledger legacy lock resolution is invalid or stale. "
++            "Regenerate its template.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++        )
++    decisions = document["decisions"]
++    expected = {
++        (item["ledger_ref"], item["task_id"], item["run_id"]): item
++        for item in candidates
++    }
++    decision_keys = {
++        "ledger_ref",
++        "task_id",
++        "run_id",
++        "lock_id",
++        "lock_sha256",
++        "task_sha256",
++        "run_sha256",
++        "action",
++        "implementation_complete",
++        "holder_inactive_confirmed",
++        "activity_check_evidence",
++        "reviewed_by",
++        "reviewed_at",
++        "reason",
++    }
++    received: dict[tuple[str, str, str], dict[str, Any]] = {}
++    for decision in decisions:
++        if not isinstance(decision, dict) or set(decision) != decision_keys:
++            raise PlanError(
++                "Taskledger legacy lock resolution contains an invalid decision.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            )
++        key = (
++            decision.get("ledger_ref"),
++            decision.get("task_id"),
++            decision.get("run_id"),
++        )
++        if key in received or key not in expected:
++            raise PlanError(
++                "Taskledger legacy lock resolution does not match the current "
++                "lock/run records.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        candidate = expected[key]
++        if any(
++            decision.get(field) != candidate[field]
++            for field in ("lock_id", "lock_sha256", "task_sha256", "run_sha256")
++        ):
++            raise PlanError(
++                "Taskledger legacy lock resolution does not match the current "
++                "source bytes.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        reviewed_by = decision.get("reviewed_by")
++        reviewed_at = decision.get("reviewed_at")
++        reason = decision.get("reason")
++        activity_check_evidence = decision.get("activity_check_evidence")
++        if (
++            decision.get("action") != "finish_implementation"
++            or decision.get("implementation_complete") is not True
++            or decision.get("holder_inactive_confirmed") is not True
++            or not isinstance(activity_check_evidence, str)
++            or not activity_check_evidence.strip()
++            or not isinstance(reviewed_by, str)
++            or not reviewed_by.strip()
++            or not isinstance(reason, str)
++            or not reason.strip()
++            or not isinstance(reviewed_at, str)
++        ):
++            raise PlanError(
++                "Each decision requires confirmed completion and inactive holder, "
++                "reviewer, time, activity evidence, and reason.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            )
++        try:
++            timestamp = datetime.fromisoformat(reviewed_at)
++        except ValueError as exc:
++            raise PlanError(
++                "Legacy lock review timestamp must be an ISO-8601 timestamp "
++                "with timezone.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            ) from exc
++        if timestamp.tzinfo is None:
++            raise PlanError(
++                "Legacy lock review timestamp must include a timezone.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            )
++        received[key] = {
++            "implementation_complete": True,
++            "holder_inactive_confirmed": True,
++            "activity_check_evidence": activity_check_evidence.strip(),
++            **candidate,
++            "reviewed_by": reviewed_by.strip(),
++            "reviewed_at": timestamp.isoformat(),
++            "reason": reason.strip(),
++        }
++    if set(received) != set(expected):
++        raise PlanError(
++            "Taskledger legacy lock resolution must decide every "
++            "reviewable lock/run pair.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            details={"missing": sorted(set(expected) - set(received))},
++        )
++    return [received[key] for key in sorted(received)]
++
++
++def build_layout5_resolution_actions(
++    context: TaskledgerContext,
++    migration_plan: dict[str, Any],
++    decisions: list[dict[str, Any]],
++) -> list[dict[str, Any]]:
++    actions: list[dict[str, Any]] = []
++    ledgers = migration_plan.get("ledgers")
++    if not isinstance(ledgers, list):
++        raise PlanError(
++            "Taskledger layout-5 migration plan has invalid ledgers.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    for decision in decisions:
++        ledger = next(
++            (
++                item
++                for item in ledgers
++                if isinstance(item, dict)
++                and item.get("ledger_ref") == decision["ledger_ref"]
++            ),
++            None,
++        )
++        if ledger is None or not isinstance(ledger.get("task_renames"), list):
++            raise PlanError(
++                "Reviewed Taskledger lock task is missing from the migration plan.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        rename = next(
++            (
++                item
++                for item in ledger["task_renames"]
++                if isinstance(item, dict)
++                and item.get("legacy_task_id") == decision["task_id"]
++            ),
++            None,
++        )
++        if rename is None:
++            raise PlanError(
++                "Reviewed Taskledger lock task is missing from the migration plan.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        ledger_relative = Path(str(ledger["ledger_relative_path"]))
++        old_task = str(rename["old"])
++        new_task = str(rename["new"])
++        task_path = context.mounts["data"] / ledger_relative / old_task / "task.md"
++        run_path = task_path.parent / "runs" / f"{decision['run_id']}.md"
++        task_original = task_path.read_bytes()
++        run_original = run_path.read_bytes()
++        if (
++            hashlib.sha256(task_original).hexdigest() != decision["task_sha256"]
++            or hashlib.sha256(run_original).hexdigest() != decision["run_sha256"]
++        ):
++            raise PlanError(
++                "Reviewed Taskledger task or run changed while building the plan.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        task_new_relative = Path(new_task) / "task.md"
++        relation_updates = ledger.get("relation_updates", [])
++        task_before_resolution = task_original
++        if isinstance(relation_updates, list):
++            update = next(
++                (
++                    item
++                    for item in relation_updates
++                    if isinstance(item, dict)
++                    and item.get("path") == task_new_relative.as_posix()
++                ),
++                None,
++            )
++            if update is not None:
++                task_before_resolution = base64.b64decode(
++                    str(update["updated_contents_base64"]), validate=True
++                )
++        task_metadata, task_body = split_front_matter_text(
++            task_before_resolution.decode("utf-8")
++        )
++        run_metadata, run_body = split_front_matter_text(run_original.decode("utf-8"))
++        task_metadata = dict(task_metadata)
++        run_metadata = dict(run_metadata)
++        task_metadata["status_stage"] = "implemented"
++        if "status" in task_metadata:
++            task_metadata["status"] = "implemented"
++        task_metadata["updated_at"] = decision["reviewed_at"]
++        run_metadata["status"] = "finished"
++        run_metadata["finished_at"] = decision["reviewed_at"]
++        run_metadata["summary"] = (
++            "Implementation marked complete by reviewed layout migration: "
++            + decision["reason"]
++        )
++        task_target = render_front_matter_text(task_metadata, task_body).encode("utf-8")
++        run_target = render_front_matter_text(run_metadata, run_body).encode("utf-8")
++        lock_relative = (
++            Path(decision["lock_path"])
++            .relative_to(context.mounts["runtime"])
++            .as_posix()
++        )
++        lock_path = Path(decision["lock_path"])
++        lock_bytes = lock_path.read_bytes()
++        if hashlib.sha256(lock_bytes).hexdigest() != decision["lock_sha256"]:
++            raise PlanError(
++                "Reviewed Taskledger lock changed while building the migration plan.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE",
++            )
++        archive_identity = "/".join(
++            (
++                decision["ledger_ref"],
++                decision["task_id"],
++                decision["lock_id"],
++                decision["lock_sha256"],
++            )
++        )
++        archive_name = hashlib.sha256(archive_identity.encode("utf-8")).hexdigest()
++        lock_archive_relative = (
++            Path("migrations")
++            / "taskledger-layout5-lock-review"
++            / f"{archive_name}.yaml"
++        )
++        actions.append(
++            {
++                **{
++                    key: decision[key]
++                    for key in (
++                        "ledger_ref",
++                        "task_id",
++                        "run_id",
++                        "lock_id",
++                        "reviewed_by",
++                        "reviewed_at",
++                        "reason",
++                        "implementation_complete",
++                        "holder_inactive_confirmed",
++                        "activity_check_evidence",
++                        "lock_sha256",
++                    )
++                },
++                "lock_path": lock_relative,
++                "lock_archive_path": lock_archive_relative.as_posix(),
++                "lock_original_base64": base64.b64encode(lock_bytes).decode("ascii"),
++                "task_source_path": (ledger_relative / old_task / "task.md").as_posix(),
++                "run_source_path": (
++                    ledger_relative / old_task / "runs" / f"{decision['run_id']}.md"
++                ).as_posix(),
++                "task_path": (ledger_relative / new_task / "task.md").as_posix(),
++                "run_path": (
++                    ledger_relative / new_task / "runs" / f"{decision['run_id']}.md"
++                ).as_posix(),
++                "task_original_base64": base64.b64encode(task_original).decode("ascii"),
++                "task_before_resolution_base64": base64.b64encode(
++                    task_before_resolution
++                ).decode("ascii"),
++                "task_target_base64": base64.b64encode(task_target).decode("ascii"),
++                "run_original_base64": base64.b64encode(run_original).decode("ascii"),
++                "run_target_base64": base64.b64encode(run_target).decode("ascii"),
++            }
++        )
++    return actions
+diff --git a/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py b/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+index bc53b7c..3d96f57 100644
+--- a/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
++++ b/ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+@@ -24,6 +24,12 @@ from ..context import (
+     fingerprint_mounts,
+     load_taskledger_context,
+ )
++from .layout5_lock_review import (
++    active_lock_index_findings,
++    build_layout5_resolution_actions,
++    reviewed_lock_decisions,
++    scan_legacy_locks,
++)
+ from .layout6_mount_topology import (
+     backup_physical_mount_groups,
+     discover_physical_mount_groups,
+@@ -918,29 +924,10 @@ def _resume_provider_result(journal: dict[str, Any]) -> ProviderPlanResult | Non
+     )
+ 
+ 
+-def _active_lock_blockers(index_root: Path) -> list[dict[str, Any]]:
+-    blockers: list[dict[str, Any]] = []
+-    if not index_root.exists():
+-        return blockers
+-    for path in sorted(index_root.rglob("active_locks.json")):
+-        if path.is_symlink():
+-            blockers.append({"code": "symlink_active_lock_index", "path": str(path)})
+-            continue
+-        try:
+-            value = json.loads(path.read_text(encoding="utf-8"))
+-        except (OSError, json.JSONDecodeError):
+-            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
+-            continue
+-        if isinstance(value, list):
+-            active = bool(value)
+-        elif isinstance(value, dict):
+-            active = bool(value.get("locks", value))
+-        else:
+-            blockers.append({"code": "invalid_active_lock_index", "path": str(path)})
+-            continue
+-        if active:
+-            blockers.append({"code": "active_or_unverified_locks", "path": str(path)})
+-    return blockers
++def _active_lock_index_findings(
++    index_root: Path,
++) -> tuple[list[dict[str, Any]], list[str]]:
++    return active_lock_index_findings(index_root)
+ 
+ 
+ def _task_bundle_lock_blockers(
+@@ -1097,7 +1084,10 @@ def _git_conflict_blockers(project_root: Path) -> list[dict[str, Any]]:
+ 
+ 
+ def build_layout5_provider_plan(
+-    context: TaskledgerContext, *, expected_layout_version: int = 5
++    context: TaskledgerContext,
++    *,
++    expected_layout_version: int = 5,
++    lock_resolution_content: str | None = None,
+ ) -> ProviderPlanResult:
+     if (
+         expected_layout_version not in (4, 5)
+@@ -1133,16 +1123,54 @@ def build_layout5_provider_plan(
+     lock_root = context.mounts["runtime"] / "locks"
+     if lock_root.exists() and any(lock_root.rglob("*")):
+         blockers.append({"code": "active_or_unverified_locks", "path": str(lock_root)})
+-    blockers.extend(_active_lock_blockers(context.mounts["indexes"]))
++
++    lock_blockers, lock_candidates = scan_legacy_locks(context)
++    blockers.extend(lock_blockers)
++    index_blockers, index_warnings = _active_lock_index_findings(
++        context.mounts["indexes"]
++    )
++    blockers.extend(index_blockers)
++    decisions = reviewed_lock_decisions(
++        context, lock_candidates, lock_resolution_content
++    )
++    decided = {
++        (item["ledger_ref"], item["task_id"], item["run_id"]) for item in decisions
++    }
++    for candidate in lock_candidates:
++        key = (candidate["ledger_ref"], candidate["task_id"], candidate["run_id"])
++        if key not in decided:
++            blockers.append(
++                {
++                    "code": "legacy_lock_resolution_required",
++                    "ledger_ref": candidate["ledger_ref"],
++                    "task_id": candidate["task_id"],
++                    "run_id": candidate["run_id"],
++                    "lock_id": candidate["lock_id"],
++                    "path": str(candidate["lock_path"]),
++                }
++            )
++    resolution_actions = build_layout5_resolution_actions(
++        context, layout_plan, decisions
++    )
++    layout_plan["reviewed_lock_resolutions"] = resolution_actions
+     provider_data = {
+         "ledger_project_uuid": context.project_uuid,
+         "mounts": {name: str(path) for name, path in context.mounts.items()},
+         "storage_meta": str(context.storage_path),
+         "layout5_migration_plan": layout_plan,
++        "plan_inputs": {
++            "lock_resolution_content": lock_resolution_content,
++            "lock_resolution_sha256": (
++                None
++                if lock_resolution_content is None
++                else hashlib.sha256(lock_resolution_content.encode("utf-8")).hexdigest()
++            ),
++        },
+     }
+     return ProviderPlanResult(
+         source_fingerprint=fingerprint_mounts(context.mounts),
+         blockers=tuple(blockers),
++        warnings=tuple(index_warnings),
+         provider_data=provider_data,
+         backup_mode="provider",
+     )
+@@ -1475,6 +1503,203 @@ def _update_storage_metadata(context: TaskledgerContext, plan: dict[str, Any]) -
+     atomic_write_text(path, target.decode("utf-8"))
+ 
+ 
++def _reviewed_lock_archive_state(
++    context: TaskledgerContext, action: dict[str, Any]
++) -> tuple[Path, Path, bytes]:
++    lock_path = _safe_ledger_path(context.mounts["runtime"], action.get("lock_path"))
++    archive_path = _safe_ledger_path(
++        context.mounts["data"], action.get("lock_archive_path")
++    )
++    expected = _decode_base64(action.get("lock_original_base64"), "original lock")
++    if hashlib.sha256(expected).hexdigest() != action.get("lock_sha256"):
++        raise ApplyError(
++            "Reviewed Taskledger lock receipt is invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    lock_exists = lock_path.exists()
++    archive_exists = archive_path.exists()
++    if lock_path.is_symlink() or archive_path.is_symlink():
++        raise ApplyError(
++            "Reviewed Taskledger lock or archive is a symlink.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++        )
++    if lock_exists and (not lock_path.is_file() or lock_path.read_bytes() != expected):
++        raise ApplyError(
++            "Reviewed Taskledger lock changed after planning.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={"path": str(lock_path)},
++        )
++    if archive_exists and (
++        not archive_path.is_file() or archive_path.read_bytes() != expected
++    ):
++        raise ApplyError(
++            "Reviewed Taskledger lock archive changed after planning.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={"path": str(archive_path)},
++        )
++    if not lock_exists and not archive_exists:
++        raise ApplyError(
++            "Reviewed Taskledger lock and its archive are both missing.",
++            code="LEDGERMIGRATE_STALE_PLAN",
++            details={"path": str(lock_path)},
++        )
++    return lock_path, archive_path, expected
++
++
++def _apply_reviewed_lock_resolutions(
++    context: TaskledgerContext,
++    plan: dict[str, Any],
++    journal: dict[str, Any],
++) -> None:
++    actions = plan.get("reviewed_lock_resolutions", [])
++    if not isinstance(actions, list):
++        raise ApplyError(
++            "Taskledger reviewed lock resolutions are invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    for index, action in enumerate(actions):
++        if not isinstance(action, dict):
++            raise ApplyError(
++                "Taskledger reviewed lock resolution entry is invalid.",
++                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++            )
++        lock_path, archive_path, lock_original = _reviewed_lock_archive_state(
++            context, action
++        )
++        task_path = _safe_ledger_path(context.mounts["data"], action.get("task_path"))
++        run_path = _safe_ledger_path(context.mounts["data"], action.get("run_path"))
++        task_allowed = {
++            _decode_base64(action.get("task_original_base64"), "original task"),
++            _decode_base64(
++                action.get("task_before_resolution_base64"), "task before resolution"
++            ),
++            _decode_base64(action.get("task_target_base64"), "resolved task"),
++        }
++        run_original = _decode_base64(action.get("run_original_base64"), "original run")
++        run_target = _decode_base64(action.get("run_target_base64"), "resolved run")
++        if not task_path.is_file() or task_path.read_bytes() not in task_allowed:
++            raise ApplyError(
++                "Reviewed Taskledger task changed after planning.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"path": str(task_path)},
++            )
++        if not run_path.is_file() or run_path.read_bytes() not in {
++            run_original,
++            run_target,
++        }:
++            raise ApplyError(
++                "Reviewed Taskledger run changed after planning.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"path": str(run_path)},
++            )
++
++        history = journal.setdefault("operation_history", [])
++        if not isinstance(history, list):
++            raise ApplyError(
++                "Taskledger migration journal operation history is invalid.",
++                code="TASKLEDGER_LAYOUT5_JOURNAL_INVALID",
++            )
++        for kind, path, target in (
++            (
++                "reviewed_lock_task",
++                task_path,
++                _decode_base64(action.get("task_target_base64"), "resolved task"),
++            ),
++            ("reviewed_lock_run", run_path, run_target),
++        ):
++            if path.read_bytes() != target:
++                atomic_write_text(path, target.decode("utf-8"))
++                history.append(
++                    {
++                        "kind": kind,
++                        "index": index,
++                        "phase": "reviewed_resolution_applied",
++                        "reviewed_by": action.get("reviewed_by"),
++                        "reason": action.get("reason"),
++                    }
++                )
++                journal["last_operation"] = {
++                    "kind": kind,
++                    "index": index,
++                    "phase": "reviewed_resolution_applied",
++                }
++                _write_journal(context, journal)
++        if not archive_path.exists():
++            archive_path.parent.mkdir(parents=True, exist_ok=True)
++            atomic_write_text(archive_path, lock_original.decode("utf-8"))
++            history.append(
++                {
++                    "kind": "reviewed_lock_archived",
++                    "index": index,
++                    "phase": "reviewed_resolution_applied",
++                    "reviewed_by": action.get("reviewed_by"),
++                }
++            )
++            journal["last_operation"] = {
++                "kind": "reviewed_lock_archived",
++                "index": index,
++                "phase": "reviewed_resolution_applied",
++            }
++            _write_journal(context, journal)
++        if lock_path.exists():
++            if lock_path.is_symlink() or lock_path.read_bytes() != lock_original:
++                raise ApplyError(
++                    "Reviewed Taskledger lock changed before archival.",
++                    code="LEDGERMIGRATE_STALE_PLAN",
++                    details={"path": str(lock_path)},
++                )
++            lock_path.unlink()
++            history.append(
++                {
++                    "kind": "reviewed_lock_removed_from_runtime",
++                    "index": index,
++                    "phase": "reviewed_resolution_applied",
++                    "reviewed_by": action.get("reviewed_by"),
++                }
++            )
++            journal["last_operation"] = {
++                "kind": "reviewed_lock_removed_from_runtime",
++                "index": index,
++                "phase": "reviewed_resolution_applied",
++            }
++            _write_journal(context, journal)
++
++
++def _reviewed_task_targets(
++    ledger: dict[str, Any], plan: dict[str, Any]
++) -> dict[str, bytes]:
++    actions = plan.get("reviewed_lock_resolutions", [])
++    if not isinstance(actions, list):
++        raise ApplyError(
++            "Taskledger reviewed lock resolutions are invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    ledger_relative = Path(str(ledger.get("ledger_relative_path")))
++    targets: dict[str, bytes] = {}
++    for action in actions:
++        if not isinstance(action, dict) or action.get("ledger_ref") != ledger.get(
++            "ledger_ref"
++        ):
++            continue
++        raw_path = action.get("task_path")
++        if not isinstance(raw_path, str):
++            raise ApplyError(
++                "Reviewed Taskledger task path is invalid.",
++                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++            )
++        try:
++            relative_path = Path(raw_path).relative_to(ledger_relative).as_posix()
++        except ValueError as exc:
++            raise ApplyError(
++                "Reviewed Taskledger task path escaped its ledger.",
++                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++            ) from exc
++        targets[relative_path] = _decode_base64(
++            action.get("task_target_base64"), "resolved task"
++        )
++    return targets
++
++
+ def _apply_plan_operations(
+     context: TaskledgerContext,
+     plan: dict[str, Any],
+@@ -1495,6 +1720,7 @@ def _apply_plan_operations(
+         ledger_dir = _safe_ledger_path(
+             context.mounts["data"], ledger.get("ledger_relative_path")
+         )
++        reviewed_task_targets = _reviewed_task_targets(ledger, plan)
+         for key, operation in (
+             ("task_renames", _apply_rename),
+             ("tombstone_renames", _apply_tombstone_rename),
+@@ -1526,6 +1752,15 @@ def _apply_plan_operations(
+                     )
+                 else:
+                     assert operation is not None
++                    if key == "relation_updates":
++                        target = reviewed_task_targets.get(str(item.get("path")))
++                        path = _safe_ledger_path(ledger_dir, item.get("path"))
++                        if (
++                            path.is_file()
++                            and target is not None
++                            and path.read_bytes() == target
++                        ):
++                            continue
+                     operation(ledger_dir, item)
+                 journal["last_operation"] = {
+                     "ledger_ref": ledger.get("ledger_ref"),
+@@ -1533,6 +1768,7 @@ def _apply_plan_operations(
+                     "index": index,
+                 }
+                 _write_journal(context, journal)
++    _apply_reviewed_lock_resolutions(context, plan, journal)
+     _update_storage_metadata(context, plan)
+     journal["last_operation"] = {"kind": "storage_metadata"}
+     _write_journal(context, journal)
+@@ -1554,6 +1790,7 @@ def _validate_task_renames(
+     ledger_dir: Path,
+     renames: list[dict[str, Any]],
+     relations: list[dict[str, Any]],
++    reviewed_actions: list[dict[str, Any]] | None = None,
+ ) -> None:
+     for item in renames:
+         source = _safe_ledger_path(ledger_dir, item.get("old"))
+@@ -1567,6 +1804,37 @@ def _validate_task_renames(
+                 details={"source": str(source), "destination": str(destination)},
+             )
+         actual = source if source_exists else destination
++        resolution_contents: dict[Path, tuple[bytes, bytes]] = {}
++        for action in reviewed_actions or []:
++            for source_key, target_key, original_key, resolved_key, label in (
++                (
++                    "task_source_path",
++                    "task_path",
++                    "task_original_base64",
++                    "task_target_base64",
++                    "resolved task",
++                ),
++                (
++                    "run_source_path",
++                    "run_path",
++                    "run_original_base64",
++                    "run_target_base64",
++                    "resolved run",
++                ),
++            ):
++                relative = (
++                    action.get(source_key) if source_exists else action.get(target_key)
++                )
++                path = _safe_ledger_path(ledger_dir, relative)
++                try:
++                    path.relative_to(actual)
++                except ValueError:
++                    continue
++                resolution_contents[path] = (
++                    _decode_base64(action.get(original_key), f"original {label}"),
++                    _decode_base64(action.get(resolved_key), label),
++                )
++
+         replacements: dict[Path, bytes] = {}
+         for relation in relations:
+             relation_source = _safe_ledger_path(ledger_dir, relation.get("source_path"))
+@@ -1583,13 +1851,26 @@ def _validate_task_renames(
+                 relation.get("updated_contents_base64"), "relation target"
+             )
+             allowed = {original} if source_exists else {original, updated}
++            if not source_exists and relation_path in resolution_contents:
++                allowed.add(resolution_contents[relation_path][1])
+             if not relation_path.is_file() or relation_path.read_bytes() not in allowed:
+                 raise ApplyError(
+-                    f"Taskledger relation source changed after planning: "
++                    "Taskledger relation source changed after planning: "
+                     f"{relation_path}.",
+                     code="LEDGERMIGRATE_STALE_PLAN",
+                 )
+             replacements[relation_path] = original
++
++        for path, (original, resolved) in resolution_contents.items():
++            if path in replacements:
++                continue
++            allowed = {original} if source_exists else {original, resolved}
++            if not path.is_file() or path.read_bytes() not in allowed:
++                raise ApplyError(
++                    f"Reviewed Taskledger record changed during recovery: {path}.",
++                    code="LEDGERMIGRATE_STALE_PLAN",
++                )
++            replacements[path] = original
+         try:
+             actual_digest = _tree_sha256(actual, replacements)
+         except (OSError, ValueError) as exc:
+@@ -1704,6 +1985,59 @@ def _validate_storage_state(context: TaskledgerContext, plan: dict[str, Any]) ->
+         )
+ 
+ 
++def _validate_reviewed_lock_resolution_state(
++    context: TaskledgerContext, plan: dict[str, Any]
++) -> None:
++    actions = plan.get("reviewed_lock_resolutions", [])
++    if not isinstance(actions, list):
++        raise ApplyError(
++            "Taskledger reviewed lock resolutions are invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
++    for action in actions:
++        if not isinstance(action, dict):
++            raise ApplyError(
++                "Taskledger reviewed lock resolution entry is invalid.",
++                code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++            )
++        _reviewed_lock_archive_state(context, action)
++        task_paths = (
++            _safe_ledger_path(context.mounts["data"], action.get("task_source_path")),
++            _safe_ledger_path(context.mounts["data"], action.get("task_path")),
++        )
++        run_paths = (
++            _safe_ledger_path(context.mounts["data"], action.get("run_source_path")),
++            _safe_ledger_path(context.mounts["data"], action.get("run_path")),
++        )
++        task_allowed = {
++            _decode_base64(action.get("task_original_base64"), "original task"),
++            _decode_base64(
++                action.get("task_before_resolution_base64"), "task before resolution"
++            ),
++            _decode_base64(action.get("task_target_base64"), "resolved task"),
++        }
++        run_allowed = {
++            _decode_base64(action.get("run_original_base64"), "original run"),
++            _decode_base64(action.get("run_target_base64"), "resolved run"),
++        }
++        if not any(
++            path.is_file() and path.read_bytes() in task_allowed for path in task_paths
++        ):
++            raise ApplyError(
++                "Reviewed Taskledger task changed during migration recovery.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"paths": [str(path) for path in task_paths]},
++            )
++        if not any(
++            path.is_file() and path.read_bytes() in run_allowed for path in run_paths
++        ):
++            raise ApplyError(
++                "Reviewed Taskledger run changed during migration recovery.",
++                code="LEDGERMIGRATE_STALE_PLAN",
++                details={"paths": [str(path) for path in run_paths]},
++            )
++
++
+ def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) -> None:
+     ledgers = plan.get("ledgers")
+     if not isinstance(ledgers, list) or not all(
+@@ -1713,6 +2047,12 @@ def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) ->
+             "Taskledger layout-5 migration plan has invalid ledgers.",
+             code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
+         )
++    reviewed_lock_resolutions = plan.get("reviewed_lock_resolutions", [])
++    if not isinstance(reviewed_lock_resolutions, list):
++        raise ApplyError(
++            "Taskledger reviewed lock resolutions are invalid.",
++            code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++        )
+     for ledger in ledgers:
+         ledger_dir = _safe_ledger_path(
+             context.mounts["data"], ledger.get("ledger_relative_path")
+@@ -1722,11 +2062,50 @@ def _validate_resume_state(context: TaskledgerContext, plan: dict[str, Any]) ->
+         reservations = _migration_entries(ledger, "reservation_creates")
+         conversions = _migration_entries(ledger, "reservation_conversions")
+         relations = _migration_entries(ledger, "relation_updates")
+-        _validate_task_renames(ledger_dir, renames, relations)
++        reviewed_actions: list[dict[str, Any]] = []
++        ledger_relative = Path(str(ledger.get("ledger_relative_path")))
++        for action in reviewed_lock_resolutions:
++            if not isinstance(action, dict) or action.get("ledger_ref") != ledger.get(
++                "ledger_ref"
++            ):
++                continue
++            projected = dict(action)
++            for path_key in (
++                "task_source_path",
++                "task_path",
++                "run_source_path",
++                "run_path",
++            ):
++                raw_path = action.get(path_key)
++                if not isinstance(raw_path, str):
++                    raise ApplyError(
++                        "Reviewed Taskledger resolution paths are invalid.",
++                        code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++                    )
++                try:
++                    projected[path_key] = (
++                        Path(raw_path).relative_to(ledger_relative).as_posix()
++                    )
++                except ValueError as exc:
++                    raise ApplyError(
++                        "Reviewed Taskledger resolution path escaped its ledger.",
++                        code="TASKLEDGER_LAYOUT5_PLAN_INVALID",
++                    ) from exc
++            reviewed_actions.append(projected)
++        _validate_task_renames(ledger_dir, renames, relations, reviewed_actions)
+         _validate_tombstone_renames(ledger_dir, tombstones)
+         _validate_reservations(ledger_dir, reservations)
+         _validate_reservation_conversions(ledger_dir, conversions)
+-        _validate_relation_updates(ledger_dir, relations)
++        reviewed_task_targets = _reviewed_task_targets(ledger, plan)
++        pending_relations = []
++        for relation in relations:
++            path = _safe_ledger_path(ledger_dir, relation.get("path"))
++            target = reviewed_task_targets.get(str(relation.get("path")))
++            if path.is_file() and target is not None and path.read_bytes() == target:
++                continue
++            pending_relations.append(relation)
++        _validate_relation_updates(ledger_dir, pending_relations)
++    _validate_reviewed_lock_resolution_state(context, plan)
+     _validate_storage_state(context, plan)
+ 
+ 
+diff --git a/ledgermigrate/tools/taskledger/provider.py b/ledgermigrate/tools/taskledger/provider.py
+index a7205d5..56f698a 100644
+--- a/ledgermigrate/tools/taskledger/provider.py
++++ b/ledgermigrate/tools/taskledger/provider.py
+@@ -31,6 +31,7 @@ from .migrations.layout4_topology_migration import (
+     apply_layout4_to_layout5,
+     build_layout4_topology_plan,
+ )
++from .migrations.layout5_lock_review import lock_resolution_template
+ from .migrations.layout5_uuid_migration import (
+     apply_layout5_to_layout6,
+     build_layout5_provider_plan,
+@@ -165,6 +166,51 @@ def _read_attribution_map(value: object, mounts: Mapping[str, Path]) -> bytes:
+         ) from exc
+ 
+ 
++def _read_lock_resolution(value: object, mounts: Mapping[str, Path]) -> str:
++    if not isinstance(value, (str, Path)):
++        raise PlanError(
++            "Taskledger lock_resolution input must be a file path.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++        )
++    path = Path(value).expanduser()
++    if path.is_symlink():
++        raise PlanError(
++            "Taskledger lock resolution must not be a symlink.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            details={"path": str(path)},
++        )
++    try:
++        resolved = path.resolve(strict=True)
++    except (OSError, RuntimeError) as exc:
++        raise PlanError(
++            f"Cannot resolve Taskledger lock resolution {path}: {exc}",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            details={"path": str(path)},
++        ) from exc
++    if not resolved.is_file():
++        raise PlanError(
++            "Taskledger lock resolution must be a regular file.",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            details={"path": str(resolved)},
++        )
++    for mount in mounts.values():
++        managed_root = mount.resolve(strict=False)
++        if resolved == managed_root or managed_root in resolved.parents:
++            raise PlanError(
++                "Taskledger lock resolution must be outside managed mounts.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_IN_MOUNT",
++                details={"path": str(resolved), "mount": str(managed_root)},
++            )
++    try:
++        return resolved.read_text(encoding="utf-8")
++    except (OSError, UnicodeError) as exc:
++        raise PlanError(
++            f"Cannot read Taskledger lock resolution {resolved}: {exc}",
++            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
++            details={"path": str(resolved)},
++        ) from exc
++
++
+ class TaskledgerProvider(ToolProvider):
+     name = "taskledger"
+     current_format = "taskledger:layout-7"
+@@ -394,13 +440,22 @@ class TaskledgerProvider(ToolProvider):
+             downstream = build_layout5_provider_plan(context, expected_layout_version=4)
+             return build_layout4_topology_plan(context, downstream)
+         if _is_layout5_route(route):
+-            if inputs:
++            unknown = set(inputs) - {"lock_resolution"}
++            if unknown:
+                 raise PlanError(
+-                    "Taskledger layout-5 plans do not accept provider inputs.",
++                    "Taskledger layout-5 plan received unknown inputs.",
+                     code="LEDGERMIGRATE_UNKNOWN_PLAN_INPUT",
+-                    details={"keys": sorted(inputs)},
++                    details={"keys": sorted(unknown)},
+                 )
+-            return build_layout5_provider_plan(_context_for_plan(project_root))
++            context = _context_for_plan(project_root)
++            lock_resolution_content = (
++                _read_lock_resolution(inputs["lock_resolution"], context.mounts)
++                if "lock_resolution" in inputs
++                else None
++            )
++            return build_layout5_provider_plan(
++                context, lock_resolution_content=lock_resolution_content
++            )
+         if not _is_layout6_route(route) or not isinstance(
+             detection.details.get("mounts"), dict
+         ):
+@@ -495,7 +550,46 @@ class TaskledgerProvider(ToolProvider):
+             downstream = build_layout5_provider_plan(context, expected_layout_version=4)
+             return build_layout4_topology_plan(context, downstream)
+         if _is_layout5_route(route):
+-            return build_layout5_provider_plan(_context_for_plan(project_root))
++            plan_inputs = provider_data.get("plan_inputs")
++            if not isinstance(plan_inputs, Mapping) or set(plan_inputs) != {
++                "lock_resolution_content",
++                "lock_resolution_sha256",
++            }:
++                raise PlanError(
++                    "Stored Taskledger layout-5 plan inputs are invalid.",
++                    code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
++                )
++            content = plan_inputs["lock_resolution_content"]
++            digest = plan_inputs["lock_resolution_sha256"]
++            if content is None:
++                if digest is not None:
++                    raise PlanError(
++                        "Stored Taskledger lock resolution digest has no content.",
++                        code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
++                    )
++            elif (
++                not isinstance(content, str)
++                or not isinstance(digest, str)
++                or hashlib.sha256(content.encode("utf-8")).hexdigest() != digest
++            ):
++                raise PlanError(
++                    "Stored Taskledger lock resolution content is invalid.",
++                    code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
++                )
++            try:
++                return build_layout5_provider_plan(
++                    _context_for_plan(project_root),
++                    lock_resolution_content=content,
++                )
++            except PlanError as exc:
++                if exc.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE":
++                    raise ApplyError(
++                        "Reviewed Taskledger lock resolution is stale; "
++                        "regenerate the plan.",
++                        code="LEDGERMIGRATE_STALE_PLAN",
++                        details=exc.details,
++                    ) from exc
++                raise
+         if not _is_layout6_route(route) or not isinstance(
+             detection.details.get("mounts"), dict
+         ):
+@@ -573,6 +667,19 @@ class TaskledgerProvider(ToolProvider):
+             _context_for_plan(project_root), output
+         )
+ 
++    def build_lock_resolution_template(
++        self, project_root: Path
++    ) -> Mapping[str, object]:
++        context = _context_for_plan(project_root)
++        if context.layout_version != 5:
++            raise PlanError(
++                "Legacy lock resolution templates are available only for "
++                "Taskledger layout 5.",
++                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_UNAVAILABLE",
++                details={"layout_version": context.layout_version},
++            )
++        return lock_resolution_template(context)
++
+     def steps(self) -> tuple[StepSpec, ...]:
+         # These explicit boundaries are the first porting targets from the current
+         # Taskledger migration subsystem. Split/refine as historical benchmarks prove
+diff --git a/tests/test_benchmark.py b/tests/test_benchmark.py
+index 65dc2d5..43d7fdf 100644
+--- a/tests/test_benchmark.py
++++ b/tests/test_benchmark.py
+@@ -44,6 +44,7 @@ def test_case_environment_redirects_taskledger_user_mounts(
+     env = _case_environment(case_root)
+ 
+     home = case_root / "home"
++    assert env["PWD"] == str(case_root / "workspace")
+     assert env["HOME"] == str(home)
+     assert env["XDG_CONFIG_HOME"] == str(home / ".config")
+     assert env["XDG_DATA_HOME"] == str(home / ".local" / "share")
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 12121ab..2289b1b 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -131,3 +131,38 @@ def test_attribution_template_cli_dispatches_to_provider(
+         "event_decision_count": 2,
+     }
+     assert captured == {"project": tmp_path, "output": output}
++
++
++def test_lock_resolution_template_cli_writes_and_dispatches(
++    tmp_path: Path, monkeypatch: Any
++) -> None:
++    captured: dict[str, object] = {}
++
++    class Provider:
++        def build_lock_resolution_template(self, project: Path) -> dict[str, object]:
++            captured["project"] = project
++            return {"project_uuid": "project-uuid", "decisions": []}
++
++    monkeypatch.setattr(cli, "get_provider", lambda _name: Provider())
++    output = tmp_path / "lock-review.json"
++    result = CliRunner().invoke(
++        cli.app,
++        [
++            "lock-resolution-template",
++            "--tool",
++            "taskledger",
++            "--project",
++            str(tmp_path),
++            "--output",
++            str(output),
++            "--json",
++        ],
++    )
++
++    assert result.exit_code == 0, result.output
++    payload = json.loads(result.stdout)
++    assert payload["ok"] is True
++    assert payload["output"] == str(output)
++    assert payload["template"]["project_uuid"] == "project-uuid"
++    assert json.loads(output.read_text(encoding="utf-8")) == payload["template"]
++    assert captured == {"project": tmp_path}
+diff --git a/tests/test_taskledger_layout5_migration.py b/tests/test_taskledger_layout5_migration.py
+index 1fcd6a0..36ceedd 100644
+--- a/tests/test_taskledger_layout5_migration.py
++++ b/tests/test_taskledger_layout5_migration.py
+@@ -11,9 +11,9 @@ import pytest
+ import tomllib
+ import yaml
+ from ledgercore import uuid7
+-from ledgercore.frontmatter import read_front_matter_document
++from ledgercore.frontmatter import read_front_matter_document, render_front_matter_text
+ 
+-from ledgermigrate.errors import ApplyError
++from ledgermigrate.errors import ApplyError, PlanError
+ from ledgermigrate.models import (
+     MigrationContext,
+     MigrationPlan,
+@@ -24,10 +24,10 @@ from ledgermigrate.tools.taskledger.context import (
+     TaskledgerContext,
+     fingerprint_mounts,
+ )
++from ledgermigrate.tools.taskledger.migrations import layout5_lock_review, layout6_plan
+ from ledgermigrate.tools.taskledger.migrations import (
+     layout5_uuid_migration as migration,
+ )
+-from ledgermigrate.tools.taskledger.migrations import layout6_plan
+ 
+ _PROJECT_UUID = "5c7db1cc-1b4e-4ab8-9d8a-f270695846ad"
+ 
+@@ -92,6 +92,66 @@ def _write_task(
+     return task_path
+ 
+ 
++def _write_reviewable_checkout_lock(
++    context: TaskledgerContext, *, expired: bool = True
++) -> tuple[Path, Path, Path]:
++    _write_task(context, "task-0002")
++    task_path = _write_task(context, "task-0001", parent_task_id="task-0002")
++    task_metadata, task_body = read_front_matter_document(task_path)
++    task_metadata.update(
++        {
++            "status_stage": "implementing",
++            "accepted_plan_version": 1,
++            "latest_implementation_run": "run-0001",
++        }
++    )
++    task_path.write_text(
++        render_front_matter_text(task_metadata, task_body), encoding="utf-8"
++    )
++    run_path = task_path.parent / "runs" / "run-0001.md"
++    run_path.parent.mkdir()
++    run_metadata = {
++        "schema_version": 1,
++        "object_type": "run",
++        "run_id": "run-0001",
++        "task_id": "task-0001",
++        "run_type": "implementation",
++        "status": "running",
++        "started_at": "2020-01-01T00:00:00+00:00",
++        "finished_at": None,
++    }
++    run_path.write_text(
++        render_front_matter_text(run_metadata, "Implementation run body."),
++        encoding="utf-8",
++    )
++    lock_path = (
++        context.mounts["runtime"] / "checkouts" / "main" / "locks" / "task-0001.yaml"
++    )
++    lock_path.parent.mkdir(parents=True)
++    lock = {
++        "schema_version": 1,
++        "object_type": "lock",
++        "lock_id": "lock-legacy-0001",
++        "task_id": "task-0001",
++        "stage": "implementing",
++        "run_type": "implementation",
++        "run_id": "run-0001",
++        "created_at": "2020-01-01T00:00:00+00:00",
++        "expires_at": (
++            "2000-01-01T02:00:00+00:00" if expired else "2999-01-01T02:00:00+00:00"
++        ),
++        "reason": "approved implementation",
++        "holder": {
++            "actor_type": "agent",
++            "actor_name": "historical worker",
++            "host": "unverifiable-host",
++            "pid_scope": "unverifiable_harness",
++        },
++    }
++    lock_path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
++    return lock_path, task_path, run_path
++
++
+ def _write_requirement(context: TaskledgerContext) -> Path:
+     requirement_path = (
+         context.mounts["data"]
+@@ -370,19 +430,179 @@ def test_layout5_plan_blocks_ambiguous_relationships_and_mixed_directories(
+     )
+ 
+ 
+-def test_layout5_plan_blocks_active_lock_indexes(tmp_path: Path) -> None:
++def test_layout5_plan_rebuilds_nonempty_derived_lock_index(tmp_path: Path) -> None:
+     context = _context(tmp_path)
+     lock_index = context.mounts["indexes"] / "ledgers" / "main" / "active_locks.json"
+     lock_index.parent.mkdir(parents=True)
+-    lock_index.write_text('[{"lock_id":"active"}]\n', encoding="utf-8")
++    lock_index.write_text('[{"lock_id":"expired-cache-entry"}]\n', encoding="utf-8")
+ 
+     plan = migration.build_layout5_provider_plan(context)
+ 
++    assert plan.blockers == ()
++    assert len(plan.warnings) == 1
++    assert "Derived active-lock index" in plan.warnings[0]
++    assert "will be rebuilt" in plan.warnings[0]
++
++
++def test_layout5_reviewed_expired_checkout_lock_closes_run_with_receipt(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    context = _context(tmp_path)
++    lock_path, task_path, run_path = _write_reviewable_checkout_lock(context)
++    index_path = context.mounts["indexes"] / "ledgers" / "main" / "active_locks.json"
++    index_path.parent.mkdir(parents=True)
++    index_path.write_text(
++        json.dumps([yaml.safe_load(lock_path.read_text(encoding="utf-8"))]) + "\n",
++        encoding="utf-8",
++    )
++    original_lock = lock_path.read_bytes()
++    original_task = task_path.read_bytes()
++    original_run = run_path.read_bytes()
++
++    blocked = migration.build_layout5_provider_plan(context)
+     assert any(
+-        blocker["code"] == "active_or_unverified_locks"
+-        and blocker["path"] == str(lock_index)
+-        for blocker in plan.blockers
++        item["code"] == "legacy_lock_resolution_required" for item in blocked.blockers
++    )
++    template = layout5_lock_review.lock_resolution_template(context)
++    with pytest.raises(PlanError) as incomplete_review:
++        migration.build_layout5_provider_plan(
++            context, lock_resolution_content=json.dumps(template, sort_keys=True)
++        )
++    assert incomplete_review.value.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID"
++    decision = template["decisions"][0]
++    decision.update(
++        {
++            "reviewed_by": "project-owner",
++            "implementation_complete": True,
++            "holder_inactive_confirmed": True,
++            "activity_check_evidence": "Verified no worker remains.",
++            "reviewed_at": "2026-12-26T12:00:00+00:00",
++            "reason": "Owner confirmed this implementation is complete.",
++        }
+     )
++    provider_plan = migration.build_layout5_provider_plan(
++        context, lock_resolution_content=json.dumps(template, sort_keys=True)
++    )
++    assert provider_plan.blockers == ()
++    actions = provider_plan.provider_data["layout5_migration_plan"][
++        "reviewed_lock_resolutions"
++    ]
++    assert len(actions) == 1
++    assert actions[0]["lock_id"] == "lock-legacy-0001"
++
++    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
++    task_rename = next(
++        item
++        for item in ledger_plan["task_renames"]
++        if item["legacy_task_id"] == "task-0001"
++    )
++    task_uuid = task_rename["task_uuid"]
++    migrated_task = (
++        context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid / "task.md"
++    )
++    monkeypatch.setattr(migration, "load_taskledger_context", lambda _root: context)
++    original_atomic_write = migration.atomic_write_text
++    resolved_task = base64.b64decode(actions[0]["task_target_base64"]).decode("utf-8")
++    fail_after_task_update = True
++
++    def write_then_fail(path: Path, content: str) -> None:
++        nonlocal fail_after_task_update
++        original_atomic_write(path, content)
++        if (
++            path == migrated_task
++            and content == resolved_task
++            and fail_after_task_update
++        ):
++            fail_after_task_update = False
++            raise OSError("injected crash after reviewed task update")
++
++    monkeypatch.setattr(migration, "atomic_write_text", write_then_fail)
++    with pytest.raises(
++        ApplyError, match="injected crash after reviewed task update"
++    ) as failure:
++        migration.apply_layout5_to_layout6(_migration_context(context, provider_plan))
++    assert failure.value.code == "TASKLEDGER_LAYOUT5_MIGRATION_INTERRUPTED"
++
++    monkeypatch.setattr(migration, "atomic_write_text", original_atomic_write)
++    result = migration.apply_layout5_to_layout6(
++        _migration_context(context, provider_plan)
++    )
++    assert result.status == "applied"
++    assert result.details["recovered"] is True
++    assert not lock_path.exists()
++    lock_archive = context.mounts["data"] / actions[0]["lock_archive_path"]
++    assert lock_archive.read_bytes() == original_lock
++    migrated_run = migrated_task.parent / "runs" / "run-0001.md"
++    task_metadata, _ = read_front_matter_document(migrated_task)
++    run_metadata, _ = read_front_matter_document(migrated_run)
++    assert task_metadata["status_stage"] == "implemented"
++    assert run_metadata["status"] == "finished"
++    assert run_metadata["finished_at"] == "2026-12-26T12:00:00+00:00"
++
++    journal_path = (
++        context.mounts["data"] / "migrations" / "taskledger-layout5-to-layout6.json"
++    )
++    journal = json.loads(journal_path.read_text(encoding="utf-8"))
++    stored_action = journal["provider_plan"]["provider_data"]["layout5_migration_plan"][
++        "reviewed_lock_resolutions"
++    ][0]
++    assert base64.b64decode(stored_action["task_original_base64"]) == original_task
++    assert base64.b64decode(stored_action["run_original_base64"]) == original_run
++    assert stored_action["reviewed_by"] == "project-owner"
++
++
++def test_layout5_active_checkout_lock_cannot_be_overridden(
++    tmp_path: Path,
++) -> None:
++    context = _context(tmp_path)
++    _write_reviewable_checkout_lock(context, expired=False)
++    template = layout5_lock_review.lock_resolution_template(context)
++
++    plan = migration.build_layout5_provider_plan(
++        context, lock_resolution_content=json.dumps(template, sort_keys=True)
++    )
++
++    assert any(item["code"] == "active_legacy_task_lock" for item in plan.blockers)
++    assert template["decisions"] == []
++
++
++def test_layout5_reviewed_lock_resolution_rejects_changed_run(
++    tmp_path: Path,
++) -> None:
++    context = _context(tmp_path)
++    _lock_path, _task_path, run_path = _write_reviewable_checkout_lock(context)
++    template = layout5_lock_review.lock_resolution_template(context)
++    template["decisions"][0].update(
++        {
++            "reviewed_by": "project-owner",
++            "implementation_complete": True,
++            "holder_inactive_confirmed": True,
++            "activity_check_evidence": "Verified no worker remains.",
++            "reviewed_at": "2026-12-26T12:00:00+00:00",
++            "reason": "Reviewed implementation completion.",
++        }
++    )
++    run_path.write_text(
++        run_path.read_text(encoding="utf-8") + "Run changed after review.\n",
++        encoding="utf-8",
++    )
++
++    with pytest.raises(PlanError) as failure:
++        migration.build_layout5_provider_plan(
++            context, lock_resolution_content=json.dumps(template, sort_keys=True)
++        )
++
++    assert failure.value.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE"
++
++
++def test_layout5_malformed_checkout_lock_remains_blocked(tmp_path: Path) -> None:
++    context = _context(tmp_path)
++    lock_path, _task_path, _run_path = _write_reviewable_checkout_lock(context)
++    lock_path.write_text("object_type: [broken\n", encoding="utf-8")
++
++    plan = migration.build_layout5_provider_plan(context)
++
++    assert any(item["code"] == "invalid_legacy_task_lock" for item in plan.blockers)
+ 
+ 
+ def test_layout5_stale_source_is_rejected_before_backup_or_mutation(

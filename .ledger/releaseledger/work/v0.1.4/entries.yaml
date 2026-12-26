@@ -1,0 +1,34 @@
+schema: releaseledger.entry-batch.v1
+operation: create
+schema_version: 1
+object_type: release_entry_batch
+release_version: v0.1.4
+git_base_ref: 0c3d0255628108a7a40c325a9107b72038b519d008dfad62f4f4b04eb7e5e3c1
+git_base_sha: 0c3d0255628108a7a40c325a9107b72038b519d008dfad62f4f4b04eb7e5e3c1
+git_head_ref: 7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013
+git_head_sha: 7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013
+git_object_format: sha256
+include_merges: nontrivial
+entries:
+- kind: added
+  summary: ''
+  status: draft
+  source_refs:
+  - git:7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013
+  paths:
+  - docs/PORTING.md
+  - ledgermigrate/benchmark/runner.py
+  - ledgermigrate/cli.py
+  - ledgermigrate/provider.py
+  - ledgermigrate/tools/taskledger/migrations/layout5_lock_review.py
+  - ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py
+  - ledgermigrate/tools/taskledger/provider.py
+  - tests/test_benchmark.py
+  - tests/test_cli.py
+  - tests/test_taskledger_layout5_migration.py
+  sources:
+  - git:7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013
+  prs: []
+  issues: []
+  contributors:
+  - '@holgern'

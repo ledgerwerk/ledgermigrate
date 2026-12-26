@@ -1,0 +1,35 @@
+{
+  "candidate_count": 1,
+  "candidates": [
+    {
+      "additions": 1410,
+      "deletions": 41,
+      "patch_file": "7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013.patch",
+      "patch_sha256": "a26424843a3da5665dea558a814a3de6421e038f815ca2f508aa9e96a1aa707b",
+      "paths": [
+        "docs/PORTING.md",
+        "ledgermigrate/benchmark/runner.py",
+        "ledgermigrate/cli.py",
+        "ledgermigrate/provider.py",
+        "ledgermigrate/tools/taskledger/migrations/layout5_lock_review.py",
+        "ledgermigrate/tools/taskledger/migrations/layout5_uuid_migration.py",
+        "ledgermigrate/tools/taskledger/provider.py",
+        "tests/test_benchmark.py",
+        "tests/test_cli.py",
+        "tests/test_taskledger_layout5_migration.py"
+      ],
+      "sha": "7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013",
+      "short_sha": "7af161f",
+      "source_ref": "git:7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013"
+    }
+  ],
+  "git_base_ref": "0c3d0255628108a7a40c325a9107b72038b519d008dfad62f4f4b04eb7e5e3c1",
+  "git_base_sha": "0c3d0255628108a7a40c325a9107b72038b519d008dfad62f4f4b04eb7e5e3c1",
+  "git_head_ref": "7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013",
+  "git_head_sha": "7af161f702be82c24ef1e025c6258ee996d26b500ea8c69fcae45fcc7d4ba013",
+  "git_object_format": "sha256",
+  "include_merges": "nontrivial",
+  "object_type": "git_evidence_manifest",
+  "release_version": "v0.1.4",
+  "schema_version": 1
+}
