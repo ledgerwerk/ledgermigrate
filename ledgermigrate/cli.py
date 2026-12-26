@@ -197,6 +197,28 @@ def attribution_template_command(
         raise typer.Exit(2) from exc
 
 
+@app.command("lock-resolution-template")
+def lock_resolution_template_command(
+    tool: str = typer.Option(..., "--tool"),
+    project: Path = typer.Option(Path("."), "--project"),  # noqa: B008
+    output: Path = typer.Option(..., "--output"),  # noqa: B008
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        template = get_provider(tool).build_lock_resolution_template(project)
+        write_json(output, template)
+        _emit({"ok": True, "output": str(output), "template": template}, as_json)
+    except LedgerMigrateError as exc:
+        _emit_error(exc, as_json)
+        raise typer.Exit(2) from exc
+    except KeyError as exc:
+        error = LedgerMigrateError(
+            str(exc), code="LEDGERMIGRATE_UNKNOWN_TOOL", details={"tool": str(exc)}
+        )
+        _emit_error(error, as_json)
+        raise typer.Exit(2) from exc
+
+
 @app.command("apply")
 def apply_command(
     plan_path: Path = typer.Option(..., "--plan"),  # noqa: B008

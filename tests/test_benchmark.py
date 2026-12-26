@@ -44,6 +44,7 @@ def test_case_environment_redirects_taskledger_user_mounts(
     env = _case_environment(case_root)
 
     home = case_root / "home"
+    assert env["PWD"] == str(case_root / "workspace")
     assert env["HOME"] == str(home)
     assert env["XDG_CONFIG_HOME"] == str(home / ".config")
     assert env["XDG_DATA_HOME"] == str(home / ".local" / "share")

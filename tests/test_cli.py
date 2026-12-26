@@ -131,3 +131,38 @@ def test_attribution_template_cli_dispatches_to_provider(
         "event_decision_count": 2,
     }
     assert captured == {"project": tmp_path, "output": output}
+
+
+def test_lock_resolution_template_cli_writes_and_dispatches(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    captured: dict[str, object] = {}
+
+    class Provider:
+        def build_lock_resolution_template(self, project: Path) -> dict[str, object]:
+            captured["project"] = project
+            return {"project_uuid": "project-uuid", "decisions": []}
+
+    monkeypatch.setattr(cli, "get_provider", lambda _name: Provider())
+    output = tmp_path / "lock-review.json"
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "lock-resolution-template",
+            "--tool",
+            "taskledger",
+            "--project",
+            str(tmp_path),
+            "--output",
+            str(output),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["output"] == str(output)
+    assert payload["template"]["project_uuid"] == "project-uuid"
+    assert json.loads(output.read_text(encoding="utf-8")) == payload["template"]
+    assert captured == {"project": tmp_path}

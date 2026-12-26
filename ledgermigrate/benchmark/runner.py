@@ -75,6 +75,7 @@ def _case_environment(case_root: Path) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
+            "PWD": str(case_root / "workspace"),
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local" / "share"),

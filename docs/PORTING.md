@@ -91,6 +91,17 @@ Recovery safety contracts:
   source fingerprint, ledger reference, relative path, source hash, and candidate UUID.
   Missing, stale, and non-candidate decisions remain blockers. Apply records the selected
   owner and review basis while copying snapshot bytes unchanged.
+- Layout-5 checkout locks are read from authoritative runtime lock files. A nonempty
+  `active_locks.json` is only a derived-index warning. Generate a source-bound
+  review template with `ledgermigrate lock-resolution-template`, passing
+  `--tool taskledger`, `--project PROJECT`, and `--output PATH`.
+  stopped. Only an expired lock paired with the latest running implementation can
+  be reviewed. Confirm that the holder is inactive and implementation is complete,
+  then provide concrete activity-check evidence, reviewer, timestamp, and reason.
+  Replan with `--input-file lock_resolution=PATH`. Active or malformed locks remain
+  blockers. Apply archives the exact lock bytes under the migration data mount and
+  removes the lock from the active runtime path. Inspect the plan and archive
+  evidence before applying.
 - Active-task pointer recovery requires an explicit reviewed clear or UUID rebind.
   Running runs and protected symlink paths block. The transaction journal binds
   exact source/staged pointer bytes to verified runtime backups.

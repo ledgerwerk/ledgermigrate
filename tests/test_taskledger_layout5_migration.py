@@ -11,9 +11,9 @@ import pytest
 import tomllib
 import yaml
 from ledgercore import uuid7
-from ledgercore.frontmatter import read_front_matter_document
+from ledgercore.frontmatter import read_front_matter_document, render_front_matter_text
 
-from ledgermigrate.errors import ApplyError
+from ledgermigrate.errors import ApplyError, PlanError
 from ledgermigrate.models import (
     MigrationContext,
     MigrationPlan,
@@ -24,10 +24,10 @@ from ledgermigrate.tools.taskledger.context import (
     TaskledgerContext,
     fingerprint_mounts,
 )
+from ledgermigrate.tools.taskledger.migrations import layout5_lock_review, layout6_plan
 from ledgermigrate.tools.taskledger.migrations import (
     layout5_uuid_migration as migration,
 )
-from ledgermigrate.tools.taskledger.migrations import layout6_plan
 
 _PROJECT_UUID = "5c7db1cc-1b4e-4ab8-9d8a-f270695846ad"
 
@@ -90,6 +90,66 @@ def _write_task(
         newline="\n",
     )
     return task_path
+
+
+def _write_reviewable_checkout_lock(
+    context: TaskledgerContext, *, expired: bool = True
+) -> tuple[Path, Path, Path]:
+    _write_task(context, "task-0002")
+    task_path = _write_task(context, "task-0001", parent_task_id="task-0002")
+    task_metadata, task_body = read_front_matter_document(task_path)
+    task_metadata.update(
+        {
+            "status_stage": "implementing",
+            "accepted_plan_version": 1,
+            "latest_implementation_run": "run-0001",
+        }
+    )
+    task_path.write_text(
+        render_front_matter_text(task_metadata, task_body), encoding="utf-8"
+    )
+    run_path = task_path.parent / "runs" / "run-0001.md"
+    run_path.parent.mkdir()
+    run_metadata = {
+        "schema_version": 1,
+        "object_type": "run",
+        "run_id": "run-0001",
+        "task_id": "task-0001",
+        "run_type": "implementation",
+        "status": "running",
+        "started_at": "2020-01-01T00:00:00+00:00",
+        "finished_at": None,
+    }
+    run_path.write_text(
+        render_front_matter_text(run_metadata, "Implementation run body."),
+        encoding="utf-8",
+    )
+    lock_path = (
+        context.mounts["runtime"] / "checkouts" / "main" / "locks" / "task-0001.yaml"
+    )
+    lock_path.parent.mkdir(parents=True)
+    lock = {
+        "schema_version": 1,
+        "object_type": "lock",
+        "lock_id": "lock-legacy-0001",
+        "task_id": "task-0001",
+        "stage": "implementing",
+        "run_type": "implementation",
+        "run_id": "run-0001",
+        "created_at": "2020-01-01T00:00:00+00:00",
+        "expires_at": (
+            "2000-01-01T02:00:00+00:00" if expired else "2999-01-01T02:00:00+00:00"
+        ),
+        "reason": "approved implementation",
+        "holder": {
+            "actor_type": "agent",
+            "actor_name": "historical worker",
+            "host": "unverifiable-host",
+            "pid_scope": "unverifiable_harness",
+        },
+    }
+    lock_path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+    return lock_path, task_path, run_path
 
 
 def _write_requirement(context: TaskledgerContext) -> Path:
@@ -370,19 +430,179 @@ def test_layout5_plan_blocks_ambiguous_relationships_and_mixed_directories(
     )
 
 
-def test_layout5_plan_blocks_active_lock_indexes(tmp_path: Path) -> None:
+def test_layout5_plan_rebuilds_nonempty_derived_lock_index(tmp_path: Path) -> None:
     context = _context(tmp_path)
     lock_index = context.mounts["indexes"] / "ledgers" / "main" / "active_locks.json"
     lock_index.parent.mkdir(parents=True)
-    lock_index.write_text('[{"lock_id":"active"}]\n', encoding="utf-8")
+    lock_index.write_text('[{"lock_id":"expired-cache-entry"}]\n', encoding="utf-8")
 
     plan = migration.build_layout5_provider_plan(context)
 
-    assert any(
-        blocker["code"] == "active_or_unverified_locks"
-        and blocker["path"] == str(lock_index)
-        for blocker in plan.blockers
+    assert plan.blockers == ()
+    assert len(plan.warnings) == 1
+    assert "Derived active-lock index" in plan.warnings[0]
+    assert "will be rebuilt" in plan.warnings[0]
+
+
+def test_layout5_reviewed_expired_checkout_lock_closes_run_with_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    lock_path, task_path, run_path = _write_reviewable_checkout_lock(context)
+    index_path = context.mounts["indexes"] / "ledgers" / "main" / "active_locks.json"
+    index_path.parent.mkdir(parents=True)
+    index_path.write_text(
+        json.dumps([yaml.safe_load(lock_path.read_text(encoding="utf-8"))]) + "\n",
+        encoding="utf-8",
     )
+    original_lock = lock_path.read_bytes()
+    original_task = task_path.read_bytes()
+    original_run = run_path.read_bytes()
+
+    blocked = migration.build_layout5_provider_plan(context)
+    assert any(
+        item["code"] == "legacy_lock_resolution_required" for item in blocked.blockers
+    )
+    template = layout5_lock_review.lock_resolution_template(context)
+    with pytest.raises(PlanError) as incomplete_review:
+        migration.build_layout5_provider_plan(
+            context, lock_resolution_content=json.dumps(template, sort_keys=True)
+        )
+    assert incomplete_review.value.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID"
+    decision = template["decisions"][0]
+    decision.update(
+        {
+            "reviewed_by": "project-owner",
+            "implementation_complete": True,
+            "holder_inactive_confirmed": True,
+            "activity_check_evidence": "Verified no worker remains.",
+            "reviewed_at": "2026-12-26T12:00:00+00:00",
+            "reason": "Owner confirmed this implementation is complete.",
+        }
+    )
+    provider_plan = migration.build_layout5_provider_plan(
+        context, lock_resolution_content=json.dumps(template, sort_keys=True)
+    )
+    assert provider_plan.blockers == ()
+    actions = provider_plan.provider_data["layout5_migration_plan"][
+        "reviewed_lock_resolutions"
+    ]
+    assert len(actions) == 1
+    assert actions[0]["lock_id"] == "lock-legacy-0001"
+
+    ledger_plan = provider_plan.provider_data["layout5_migration_plan"]["ledgers"][0]
+    task_rename = next(
+        item
+        for item in ledger_plan["task_renames"]
+        if item["legacy_task_id"] == "task-0001"
+    )
+    task_uuid = task_rename["task_uuid"]
+    migrated_task = (
+        context.mounts["data"] / "ledgers" / "main" / "tasks" / task_uuid / "task.md"
+    )
+    monkeypatch.setattr(migration, "load_taskledger_context", lambda _root: context)
+    original_atomic_write = migration.atomic_write_text
+    resolved_task = base64.b64decode(actions[0]["task_target_base64"]).decode("utf-8")
+    fail_after_task_update = True
+
+    def write_then_fail(path: Path, content: str) -> None:
+        nonlocal fail_after_task_update
+        original_atomic_write(path, content)
+        if (
+            path == migrated_task
+            and content == resolved_task
+            and fail_after_task_update
+        ):
+            fail_after_task_update = False
+            raise OSError("injected crash after reviewed task update")
+
+    monkeypatch.setattr(migration, "atomic_write_text", write_then_fail)
+    with pytest.raises(
+        ApplyError, match="injected crash after reviewed task update"
+    ) as failure:
+        migration.apply_layout5_to_layout6(_migration_context(context, provider_plan))
+    assert failure.value.code == "TASKLEDGER_LAYOUT5_MIGRATION_INTERRUPTED"
+
+    monkeypatch.setattr(migration, "atomic_write_text", original_atomic_write)
+    result = migration.apply_layout5_to_layout6(
+        _migration_context(context, provider_plan)
+    )
+    assert result.status == "applied"
+    assert result.details["recovered"] is True
+    assert not lock_path.exists()
+    lock_archive = context.mounts["data"] / actions[0]["lock_archive_path"]
+    assert lock_archive.read_bytes() == original_lock
+    migrated_run = migrated_task.parent / "runs" / "run-0001.md"
+    task_metadata, _ = read_front_matter_document(migrated_task)
+    run_metadata, _ = read_front_matter_document(migrated_run)
+    assert task_metadata["status_stage"] == "implemented"
+    assert run_metadata["status"] == "finished"
+    assert run_metadata["finished_at"] == "2026-12-26T12:00:00+00:00"
+
+    journal_path = (
+        context.mounts["data"] / "migrations" / "taskledger-layout5-to-layout6.json"
+    )
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    stored_action = journal["provider_plan"]["provider_data"]["layout5_migration_plan"][
+        "reviewed_lock_resolutions"
+    ][0]
+    assert base64.b64decode(stored_action["task_original_base64"]) == original_task
+    assert base64.b64decode(stored_action["run_original_base64"]) == original_run
+    assert stored_action["reviewed_by"] == "project-owner"
+
+
+def test_layout5_active_checkout_lock_cannot_be_overridden(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _write_reviewable_checkout_lock(context, expired=False)
+    template = layout5_lock_review.lock_resolution_template(context)
+
+    plan = migration.build_layout5_provider_plan(
+        context, lock_resolution_content=json.dumps(template, sort_keys=True)
+    )
+
+    assert any(item["code"] == "active_legacy_task_lock" for item in plan.blockers)
+    assert template["decisions"] == []
+
+
+def test_layout5_reviewed_lock_resolution_rejects_changed_run(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _lock_path, _task_path, run_path = _write_reviewable_checkout_lock(context)
+    template = layout5_lock_review.lock_resolution_template(context)
+    template["decisions"][0].update(
+        {
+            "reviewed_by": "project-owner",
+            "implementation_complete": True,
+            "holder_inactive_confirmed": True,
+            "activity_check_evidence": "Verified no worker remains.",
+            "reviewed_at": "2026-12-26T12:00:00+00:00",
+            "reason": "Reviewed implementation completion.",
+        }
+    )
+    run_path.write_text(
+        run_path.read_text(encoding="utf-8") + "Run changed after review.\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PlanError) as failure:
+        migration.build_layout5_provider_plan(
+            context, lock_resolution_content=json.dumps(template, sort_keys=True)
+        )
+
+    assert failure.value.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE"
+
+
+def test_layout5_malformed_checkout_lock_remains_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    lock_path, _task_path, _run_path = _write_reviewable_checkout_lock(context)
+    lock_path.write_text("object_type: [broken\n", encoding="utf-8")
+
+    plan = migration.build_layout5_provider_plan(context)
+
+    assert any(item["code"] == "invalid_legacy_task_lock" for item in plan.blockers)
 
 
 def test_layout5_stale_source_is_rejected_before_backup_or_mutation(

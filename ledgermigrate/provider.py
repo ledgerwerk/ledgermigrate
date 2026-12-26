@@ -80,6 +80,15 @@ class ToolProvider(ABC):
             code="LEDGERMIGRATE_ATTRIBUTION_TEMPLATE_UNSUPPORTED",
         )
 
+    def build_lock_resolution_template(
+        self, project_root: Path
+    ) -> Mapping[str, object]:
+        del project_root
+        raise PlanError(
+            f"Provider {self.name} does not support lock-resolution templates.",
+            code="LEDGERMIGRATE_LOCK_RESOLUTION_TEMPLATE_UNSUPPORTED",
+        )
+
     def apply_step(
         self, context: MigrationContext, step: StepSpec
     ) -> StepApplyResult | None:

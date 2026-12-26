@@ -31,6 +31,7 @@ from .migrations.layout4_topology_migration import (
     apply_layout4_to_layout5,
     build_layout4_topology_plan,
 )
+from .migrations.layout5_lock_review import lock_resolution_template
 from .migrations.layout5_uuid_migration import (
     apply_layout5_to_layout6,
     build_layout5_provider_plan,
@@ -161,6 +162,51 @@ def _read_attribution_map(value: object, mounts: Mapping[str, Path]) -> bytes:
         raise PlanError(
             f"Cannot read Taskledger attribution map {resolved}: {exc}",
             code="TASKLEDGER_INVALID_ATTRIBUTION_MAP_INPUT",
+            details={"path": str(resolved)},
+        ) from exc
+
+
+def _read_lock_resolution(value: object, mounts: Mapping[str, Path]) -> str:
+    if not isinstance(value, (str, Path)):
+        raise PlanError(
+            "Taskledger lock_resolution input must be a file path.",
+            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
+        )
+    path = Path(value).expanduser()
+    if path.is_symlink():
+        raise PlanError(
+            "Taskledger lock resolution must not be a symlink.",
+            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
+            details={"path": str(path)},
+        )
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise PlanError(
+            f"Cannot resolve Taskledger lock resolution {path}: {exc}",
+            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
+            details={"path": str(path)},
+        ) from exc
+    if not resolved.is_file():
+        raise PlanError(
+            "Taskledger lock resolution must be a regular file.",
+            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
+            details={"path": str(resolved)},
+        )
+    for mount in mounts.values():
+        managed_root = mount.resolve(strict=False)
+        if resolved == managed_root or managed_root in resolved.parents:
+            raise PlanError(
+                "Taskledger lock resolution must be outside managed mounts.",
+                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_IN_MOUNT",
+                details={"path": str(resolved), "mount": str(managed_root)},
+            )
+    try:
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise PlanError(
+            f"Cannot read Taskledger lock resolution {resolved}: {exc}",
+            code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_INVALID",
             details={"path": str(resolved)},
         ) from exc
 
@@ -394,13 +440,22 @@ class TaskledgerProvider(ToolProvider):
             downstream = build_layout5_provider_plan(context, expected_layout_version=4)
             return build_layout4_topology_plan(context, downstream)
         if _is_layout5_route(route):
-            if inputs:
+            unknown = set(inputs) - {"lock_resolution"}
+            if unknown:
                 raise PlanError(
-                    "Taskledger layout-5 plans do not accept provider inputs.",
+                    "Taskledger layout-5 plan received unknown inputs.",
                     code="LEDGERMIGRATE_UNKNOWN_PLAN_INPUT",
-                    details={"keys": sorted(inputs)},
+                    details={"keys": sorted(unknown)},
                 )
-            return build_layout5_provider_plan(_context_for_plan(project_root))
+            context = _context_for_plan(project_root)
+            lock_resolution_content = (
+                _read_lock_resolution(inputs["lock_resolution"], context.mounts)
+                if "lock_resolution" in inputs
+                else None
+            )
+            return build_layout5_provider_plan(
+                context, lock_resolution_content=lock_resolution_content
+            )
         if not _is_layout6_route(route) or not isinstance(
             detection.details.get("mounts"), dict
         ):
@@ -495,7 +550,46 @@ class TaskledgerProvider(ToolProvider):
             downstream = build_layout5_provider_plan(context, expected_layout_version=4)
             return build_layout4_topology_plan(context, downstream)
         if _is_layout5_route(route):
-            return build_layout5_provider_plan(_context_for_plan(project_root))
+            plan_inputs = provider_data.get("plan_inputs")
+            if not isinstance(plan_inputs, Mapping) or set(plan_inputs) != {
+                "lock_resolution_content",
+                "lock_resolution_sha256",
+            }:
+                raise PlanError(
+                    "Stored Taskledger layout-5 plan inputs are invalid.",
+                    code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+                )
+            content = plan_inputs["lock_resolution_content"]
+            digest = plan_inputs["lock_resolution_sha256"]
+            if content is None:
+                if digest is not None:
+                    raise PlanError(
+                        "Stored Taskledger lock resolution digest has no content.",
+                        code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+                    )
+            elif (
+                not isinstance(content, str)
+                or not isinstance(digest, str)
+                or hashlib.sha256(content.encode("utf-8")).hexdigest() != digest
+            ):
+                raise PlanError(
+                    "Stored Taskledger lock resolution content is invalid.",
+                    code="LEDGERMIGRATE_INVALID_PROVIDER_PLAN",
+                )
+            try:
+                return build_layout5_provider_plan(
+                    _context_for_plan(project_root),
+                    lock_resolution_content=content,
+                )
+            except PlanError as exc:
+                if exc.code == "TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_STALE":
+                    raise ApplyError(
+                        "Reviewed Taskledger lock resolution is stale; "
+                        "regenerate the plan.",
+                        code="LEDGERMIGRATE_STALE_PLAN",
+                        details=exc.details,
+                    ) from exc
+                raise
         if not _is_layout6_route(route) or not isinstance(
             detection.details.get("mounts"), dict
         ):
@@ -572,6 +666,19 @@ class TaskledgerProvider(ToolProvider):
         return write_layout6_attribution_template_for_context(
             _context_for_plan(project_root), output
         )
+
+    def build_lock_resolution_template(
+        self, project_root: Path
+    ) -> Mapping[str, object]:
+        context = _context_for_plan(project_root)
+        if context.layout_version != 5:
+            raise PlanError(
+                "Legacy lock resolution templates are available only for "
+                "Taskledger layout 5.",
+                code="TASKLEDGER_LAYOUT5_LOCK_RESOLUTION_UNAVAILABLE",
+                details={"layout_version": context.layout_version},
+            )
+        return lock_resolution_template(context)
 
     def steps(self) -> tuple[StepSpec, ...]:
         # These explicit boundaries are the first porting targets from the current
